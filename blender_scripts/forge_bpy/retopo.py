@@ -687,6 +687,7 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
             backup.transform(Matrix.Translation((-shift, 0.0, 0.0)))
             backup.update()
         ids = _dens.read_split(backup) if args.get("split_thin", True) else None
+        guard_kept = ""                             # why the limb guard kept a one-sided part
         if mirror and not backup.get("forge_onesided_planned"):
             # (normally the parts plan made this decision and the director saw it; this is
             # for a body that never had a plan) whatever mirroring would copy or delete is
@@ -696,17 +697,14 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
             if extra.any():
                 # the limb guard has the last word, as in the plan: a region it refuses is
                 # not cut, and as the mirror would copy or delete it, the body is not mirrored
+                # (said once, with the guard's reason, in the 'not mirrored' row below)
                 from .limb_guard import Guard
                 guard = Guard(backup)
-                kept = []
                 for k in [int(x) for x in np.unique(extra) if x > 0]:
                     ok, why = guard.check(extra == k, "cut")
                     if not ok:
                         extra[extra == k] = 0
-                        kept.append(why)
-                if kept:
-                    backup["forge_mirror_blocked"] = "one-sided part"
-                    split_report.append((0, f"a one-sided part was not cut: {kept[0]}"))
+                        guard_kept = guard_kept or why
                 ids = np.where(extra > 0, extra, ids if ids is not None else 0).astype(np.int32)
                 if not ids.any():
                     ids = None
@@ -727,14 +725,17 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
             # a part kept with the body that is its own mirror image (a fin on the middle line)
             # is left as it is by the mirror: only a one-sided one blocks it
             lopsided = [k for k, _w in split_report if k and not _symmetric_part(full_backup, ids, k)]
-            if mirror and (lopsided or blocked):
+            if mirror and (lopsided or blocked or guard_kept):
                 # a one-sided part that could not be cut would be copied or deleted by the
                 # mirror: this body is NOT mirrored (the director is told why)
                 mirror = False
                 obj["forge_symmetry_x"] = False
-                what = ", ".join("the " + plain_name(n.strip()) for n in str(blocked).split(",") if n.strip()) \
-                    if blocked else ", ".join(names.get(str(k)) or "a one-sided part" for k in lopsided)
-                split_report.append((0, f"not mirrored: {what} could not be cut off"))
+                if blocked or lopsided:
+                    what = ", ".join("the " + plain_name(n.strip()) for n in str(blocked).split(",") if n.strip()) \
+                        if blocked else ", ".join(names.get(str(k)) or "a one-sided part" for k in lopsided)
+                    split_report.append((0, f"not mirrored: {what} could not be cut off"))
+                if guard_kept:
+                    split_report.append((0, f"not mirrored: a one-sided part was not cut ({guard_kept})"))
             elif mirror and split_report:
                 split_report.append((0, "still mirrored: the part kept with the body is symmetric"))
             uneven = _lids_mirror_onto_skin(backup, side) if mirror and split_pieces else []

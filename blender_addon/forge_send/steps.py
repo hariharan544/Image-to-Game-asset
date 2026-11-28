@@ -338,10 +338,11 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
       curling to one side) are cut the same way; pairs in another pose are not parts;
     - thick rigid parts (horns) get fewer quads, as far as their curve allows (the root keeps
       the body's density); ears stay with the body;
-    - the limb guard has the last word on every one of them: a region that reaches the ground
-      or is the body itself (limb_guard) is not a part. It is not cut, painted or kept apart,
-      and is listed as ignored with the reason; if the mirror would copy or delete it, the body
-      is not mirrored (less change, never more).
+    - the limb guard has the last word on every one of them: a region it refuses for what the
+      plan would do with it (a cut, a lighter paint or a part's name, for a region that reaches
+      the ground, lies across a leg or is the body) is not a part. It is not cut, painted or
+      kept apart, and is listed as ignored with the reason; if the mirror would copy or delete
+      it, the body is not mirrored (less change, never more).
     Stored on the body mesh (forge_split + forge_plan); the panel lists it in Step 4."""
     import numpy as np
     dens = _mod("density")
@@ -375,8 +376,12 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
             thick = a.get("thickness", a["width"])
             twin = parts_mod.has_twin(arr, m, thick)
             one_sided = bool(a.get("thin") and not twin and a["kind"] not in ("ear", "horn"))
-            what = ("cut" if a.get("cut_ok", True) else "row") if one_sided else \
-                "paint" if a["kind"] == "horn" else "row"
+            # what the plan would do with it: cut it off, paint it lighter (a horn), or name it a
+            # part (left with the body, or kept as it is when it has no clean cut). A leg found
+            # as a part is not one; the plan keeps it with the body all the same, and stops the
+            # mirror below only if the mirror would change it
+            what = "cut" if one_sided and a.get("cut_ok", True) else \
+                "paint" if a["kind"] == "horn" else "part"
             ok, why = guard.check(m, what)
             if not ok:
                 # not a part: nothing is done to it. Kept with the body as it is, so a region
@@ -1174,8 +1179,10 @@ def save_painted() -> int:
 
 def _guarded_parts(body, apps) -> tuple:
     """The parts found on the new body mesh that the limb guard lets Step 8 rig (a chain) or
-    keep rigid (a horn), and {name: why} for those it refuses: a region that reaches the ground
-    or is the body itself is not a part (no tail chain along the legs, no rigid head)."""
+    keep rigid (a horn), and {name: why} for those it refuses. A chain is refused only when it
+    is the body itself or lies across a leg (no tail chain over the hips and both thighs); a
+    tentacle or a coil the body stands on is still rigged. A rigid part is refused also when
+    it reaches the ground (no stiff leg, no rigid head)."""
     import numpy as np
     if not apps:
         return apps, {}
@@ -1185,7 +1192,7 @@ def _guarded_parts(body, apps) -> tuple:
     guard = _mod("limb_guard").Guard(arr=arr)
     keep, ignored = [], {}
     for a in apps:
-        ok, why = guard.check(np.asarray(a["vert_idx"], np.int64), "rigid" if a["kind"] == "horn" else "row")
+        ok, why = guard.check(np.asarray(a["vert_idx"], np.int64), "rigid" if a["kind"] == "horn" else "chain")
         if ok:
             keep.append(a)
         else:
