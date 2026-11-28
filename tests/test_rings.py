@@ -5,11 +5,16 @@ Pure numpy first: the loop measures on synthetic loops reproduce the table the p
 them on (the plan's ring_check table: round, oval, slot, ragged, crescent, a root leaving
 sideways), the verdict's reasons come in the plan's order, and whole meshes built here (a body
 narrowing into a tube, a rod fused through a fist, a low dome, a tube bent over along the body,
-a thick tube on a thin plate, a shell of its own) give the expected verdict at x0.01 and x100;
-a ragged ring is cut at the fold, a clean one where it is. Then the zoo, in Blender: the
-verdict the product reads agrees with rescue.split_off's own outcome, no cut holds a limb end
-or the body's core, today's welded tails stay plugs, a sword judged on itself is cut at the
-fist, and the verdict is the same on every run.
+a thick tube on a thin plate, a ring round a tube that goes on, a fist between a rod and a thin
+strand, a shell of its own) give the expected verdict at x0.01 and x100; a ragged ring is cut at
+the fold, a clean one where it is; without the limb guard a cut never reaches the ground, and a
+limb guard that fails cuts nothing. Then the zoo, in Blender: the
+verdict the product reads agrees with rescue.split_off's own outcome on the parts, no cut holds
+a leg, the ground or a piece of an arm (checked against the zoo's ground truth, not against what
+the verdict was given), today's welded tails stay plugs (plain and +ai), a sword grown into the
+hand is never cut and the parts plan leaves the hand on the arm, a limb in another pose is a
+pair while two fused tentacles are kept, a sword judged on itself is cut at the fist (through
+the fist: 'it passes through the hand'), and the verdict is the same on every run.
 """
 
 import math
@@ -57,7 +62,10 @@ def test_loop_measures_reproduce_the_ring_check_table():
     o = R.measure(OVAL, flow=UP)
     assert o["Q"] > 0.85 and 0.5 < o["aspect"] < 0.6 and o["star"] and o["monotone"]
     g = R.measure(RAGGED, flow=UP)
-    assert g["Q"] < 0.25 and not g["monotone"] and g["turns"] > 2
+    # the table's Q (4 pi A / L^2 on the loop as it is) is 0.15; the verdict reads Q on the loop
+    # smoothed SMOOTH_ROUNDS times in its own plane (an edge zigzag is no ragged root), 0.22
+    assert g["Q_raw"] == pytest.approx(0.15, abs=0.005) and g["Q"] == pytest.approx(0.22, abs=0.01)
+    assert g["Q"] < R.PLUG_Q and not g["monotone"] and g["turns"] > 2
     c = R.measure(CRESCENT, flow=UP)
     assert not c["star"] and not c["star_raw"] and c["monotone"]
     w = R.measure(ROUND, flow=SIDEWAYS)
@@ -99,10 +107,13 @@ def _met(P, **kw):
     (ROUND, {"room": 0.8}, "none", R.WHY_ROOM),
     (SLOT, {"room_slot": 0.8}, "none", R.WHY_ROOM),
     (ROUND, {"core": True}, "none", R.WHY_CORE),
+    (ROUND, {"core": True, "limb_check_failed": True}, "none", R.WHY_LIMB_CHECK),
+    (ROUND, {"girth": 1.1}, "none", R.WHY_ACROSS),
+    (ROUND, {"girth": 2.5}, "plug", ""),
     (ROUND, {"loops": 2, "through": True}, "none", R.WHY_THROUGH),
     (ROUND, {"loops": 3}, "none", "it is joined to the body in 3 places"),
     (ROUND, {"loops": 0}, "shell", ""),
-    (ROUND, {"closed": False}, "none", R.WHY_RAGGED),
+    (ROUND, {"closed": False}, "none", R.WHY_OPEN),
 ])
 def test_the_verdict_and_its_first_failing_reason(loop, kw, kind, reason):
     assert R.decide(_met(loop, **kw)) == (kind, reason)
@@ -113,6 +124,8 @@ def test_reasons_come_in_the_plans_order():
     joined, before a root along the body, before no neck, before too little room."""
     m = _met(ROUND, flow=SIDEWAYS, neck=0.1, room=0.1)
     assert R.decide(m)[1] == R.WHY_ALONG
+    assert R.decide(dict(m, girth=1.1))[1] == R.WHY_ACROSS
+    assert R.decide(dict(m, girth=1.1, loops=2))[1] == "it is joined to the body in 2 places"
     assert R.decide(dict(m, loops=2))[1] == "it is joined to the body in 2 places"
     assert R.decide(dict(m, loops=2, core=True))[1] == R.WHY_CORE
     assert R.decide(_met(ROUND, neck=0.1, room=0.1))[1] == R.WHY_FLAT
@@ -164,9 +177,11 @@ def bottle(neck_r=0.05, neck_len=0.4, body_h=0.6, body_r=0.3, bend=None):
                     bend=bend), zf[-1]
 
 
-def grip(rod_r=0.03, fist_r=0.09, fist_h=0.12, rod_len=0.3, ramp=0.03):
+def grip(rod_r=0.03, fist_r=0.09, fist_h=0.12, rod_len=0.3, ramp=0.03, rod2_r=None):
     """A rod fused through a fist: rod, a short cone out to the fist, the fist, a cone back,
-    rod again (one surface). Returns ((V, F), (z where the rod enters, z where it leaves))."""
+    rod again (one surface; rod2_r: the second rod's radius, else rod_r). Returns ((V, F), (z
+    where the rod enters, z where it leaves))."""
+    rod2_r = rod_r if rod2_r is None else rod2_r
     z1 = np.linspace(0, rod_len, 20)
     zc1 = rod_len + np.linspace(0, ramp, 6)[1:]
     zm = zc1[-1] + np.linspace(0, fist_h, 12)[1:]
@@ -175,7 +190,7 @@ def grip(rod_r=0.03, fist_r=0.09, fist_h=0.12, rod_len=0.3, ramp=0.03):
     t = np.linspace(0, 1, 6)[1:]
     z = np.concatenate([z1, zc1, zm, zc2, z2])
     r = np.concatenate([np.full(len(z1), rod_r), rod_r + (fist_r - rod_r) * t, np.full(len(zm), fist_r),
-                        fist_r - (fist_r - rod_r) * t, np.full(len(z2), rod_r)])
+                        fist_r - (fist_r - rod2_r) * t, np.full(len(z2), rod2_r)])
     return _revolve(z, r), (rod_len, zc2[-1])
 
 
@@ -289,6 +304,73 @@ def test_a_thick_tube_on_a_thin_plate_has_no_room_for_a_plug():
     assert (v["kind"], v["reason"]) == ("none", R.WHY_ROOM)
 
 
+@pytest.mark.parametrize("scale", [1.0, 0.01, 100.0])
+def test_a_ring_round_a_limb_that_goes_on_is_not_a_root(scale):
+    """A ring half way along the tube: the body under it goes on as thin as the ring (the
+    forearm under a hand cut off with its sword), so it is a cut across a limb, not a root -
+    at any scale. The whole tube, cut where it meets the round body, is a root (the slice
+    under its ring is the body, far wider)."""
+    VF, z0 = bottle()
+    z = VF[0][:, 2]
+    v = _verdict(VF, z > z0 + 0.2, scale)
+    assert (v["kind"], v["reason"]) == ("none", R.WHY_ACROSS)
+    assert v["metrics"]["girth"] == pytest.approx(1.0, abs=0.15)
+    assert R.WHY_ACROSS in R.NOT_A_PART
+    w = _verdict(VF, z > z0 + 0.03, scale)
+    assert w["kind"] == "plug" and w["metrics"]["girth"] >= R.GIRTH_JUMP
+
+
+def test_a_thin_strand_on_to_the_body_is_a_second_place_it_is_joined():
+    """A fist between a rod and a strand a fifth as thick that runs on: the strand still holds
+    the part on, however short its ring - 'joined in 2 places', never a one-ring plug (split_off
+    refuses such a piece: its root is two rings)."""
+    VF, (z_in, z_out) = grip(rod2_r=0.006)
+    z = VF[0][:, 2]
+    v = _verdict(VF, (z > z_in + 0.01) & (z < z_out + 0.03))
+    assert v["metrics"]["loops"] == 2
+    assert (v["kind"], v["reason"]) == ("none", "it is joined to the body in 2 places")
+
+
+def _no_limb_guard(monkeypatch):
+    import forge_bpy
+    monkeypatch.setitem(sys.modules, "forge_bpy.limb_guard", None)      # (import raises ImportError)
+    monkeypatch.delattr(forge_bpy, "limb_guard", raising=False)
+
+
+def test_without_the_limb_guard_a_cut_never_reaches_the_ground(monkeypatch):
+    """No limb guard: the verdict stands in for its ground contacts with the band within
+    GROUND_BAND of the height above the lowest point. A region reaching the ground is the body
+    (a leg, what it stands on); the tube on top is still a plug."""
+    _no_limb_guard(monkeypatch)
+    VF, z0 = bottle()
+    m = R.Mesh.of(VF)
+    z = VF[0][:, 2]
+    low = R.verdict(m, z < 0.04, snap=False)
+    assert (low["kind"], low["reason"]) == ("none", R.WHY_CORE) and low["metrics"]["terminals"] == ["ground"]
+    assert R.verdict(m, z > z0 + 0.03)["kind"] == "plug"
+    (kind, idx), = R.limb_ends(m)
+    assert kind == "ground" and (z[idx] <= z.min() + R.GROUND_BAND * np.ptp(z)).all()
+
+
+def test_a_limb_guard_that_fails_cuts_nothing(monkeypatch):
+    """The limb guard is there but fails on this body: nothing is cut, and the reason says so
+    (never a silent 'plug' without the limb check)."""
+    import types
+
+    import forge_bpy
+    fake = types.ModuleType("forge_bpy.limb_guard")
+
+    def terminals(*_a, **_k):
+        raise RuntimeError("no ground")
+    fake.terminals = terminals
+    monkeypatch.setitem(sys.modules, "forge_bpy.limb_guard", fake)
+    monkeypatch.setattr(forge_bpy, "limb_guard", fake, raising=False)
+    VF, z0 = bottle()
+    v = R.verdict(R.Mesh.of(VF), VF[0][:, 2] > z0 + 0.03)
+    assert (v["kind"], v["reason"]) == ("none", R.WHY_LIMB_CHECK)
+    assert [k for k, _v in R.limb_ends(R.Mesh.of(VF))] == [R.LIMB_CHECK_FAILED]
+
+
 def test_a_shell_of_its_own_and_the_whole_mesh():
     VF, z0 = bottle()
     V, F = VF
@@ -337,110 +419,121 @@ def test_the_verdict_does_not_depend_on_the_order_it_is_asked_in():
 # ---------------------------------------------------------------------------------------
 # the zoo, in Blender: the verdict the product reads (parts.grow_parts) against split_off
 
-ZOO = ["two_tails", "trunk", "dragon", "quadruped", "weapon_up", "one_wing", "tail_spikes", "dorsal_fin_quadruped",
-       "bat_wings", "winged_tail", "cape", "hair_spikes", "one_wing_bat", "bat_wings_shells"]
-TAILS = {"two_tails": ["tail_l", "tail_r"], "trunk": ["trunk"], "dragon": ["tail"], "quadruped": ["tail"]}
+# plain bodies, and the AI-like surface (+ai) of the welded tails closest to the cut-offs and of
+# the one body whose verdict split_off overrules (dorsal_fin_quadruped+ai's tail)
+ZOO = ["two_tails", "trunk", "dragon", "quadruped", "weapon_up", "weapon_in_hand", "one_wing", "tail_spikes",
+       "dorsal_fin_quadruped", "bat_wings", "winged_tail", "cape", "hair_spikes", "one_wing_bat",
+       "two_tails+ai", "quadruped+ai", "quadruped_shells+ai", "dorsal_fin_quadruped+ai", "trunk+ai"]
+TAILS = {"two_tails": ["tail_l", "tail_r"], "trunk": ["trunk"], "dragon": ["tail"], "quadruped": ["tail"],
+         "two_tails+ai": ["tail_l", "tail_r"], "trunk+ai": ["trunk"], "quadruped+ai": ["tail"],
+         "quadruped_shells+ai": ["tail"]}
+GROUND = 0.03          # the test's own ground band (a share of the height), never handed to the verdict
 
 
 def _build(name, **opts):
-    """A zoo body by its zoo_baseline name (a variant such as weapon_up is a generator with
-    its own arguments)."""
-    import bodies_zoo as Z
+    """A zoo body by its zoo_baseline name, "+ai" for the AI-like surface (a variant such as
+    weapon_up is a generator with its own arguments)."""
     import zoo_baseline as ZB
-    _n, gen, kw = next(b for b in ZB.BODIES if b[0] == name)
-    return Z.ZOO[gen](**kw, **opts)
-
-
-def _ground(arr):
-    """The ground contacts the limb guard (limb_guard.terminals) reads, or until it is there a
-    stand-in: the surface within 3% of the body's height above its lowest point."""
-    try:
-        from forge_bpy import limb_guard
-        return limb_guard.terminals(None, arr=arr)
-    except ImportError:
-        z = arr.co[:, 2]
-        return [("ground", np.nonzero(z < z.min() + 0.03 * (z.max() - z.min()))[0])]
+    key, ai = name.split("+")[0], name.endswith("+ai")
+    _n, gen, kw = next(b for b in ZB.BODIES + ZB.BODIES_V2 if b[0] == key)
+    return ZB.generator(gen)(**kw, **(ZB.AI if ai else {}), **opts)
 
 
 @pytest.fixture(scope="module")
 def zoo_candidates():
     """Every region the product grows on the zoo bodies (appendages.find and one_sided_parts,
-    through parts.grow_parts) with the verdict it read, and split_off's own outcome on it."""
+    through parts.grow_parts) with the verdict it read on its own limb ends (rings.limb_ends:
+    nothing is handed to it here), split_off's own outcome on it, and the zoo's ground truth."""
     bpy = pytest.importorskip("bpy")
     from forge_bpy import appendages, joints, parts, rescue
-    import forge_bpy.rings as rings_mod
     seen = []
-    real_grow, real_terms = parts.grow_parts, rings_mod._terminals_of
-    terms_now = {}
+    real_grow = parts.grow_parts
 
     def grow(arr, seeds, *a, **k):
         res = real_grow(arr, seeds, *a, **k)
         seen.extend((arr, r) for r in res if r is not None)
         return res
     parts.grow_parts = grow
-    rings_mod._terminals_of = lambda me, terminals: terminals if terminals is not None else terms_now["t"]
     out = {}
     try:
         for name in ZOO:
             ob, info = _build(name)
             me = ob.data
-            arr = parts.MeshArrays(me)
-            arr.to_world(np.array(ob.matrix_world))
-            terms_now["t"] = _ground(arr)
             seen.clear()
             appendages.from_object(ob, joints.estimate(ob))
             parts.one_sided_parts(me)
+            lab, labels = info["truth"], info["labels"]
             rows = []
-            for a, r in seen:
+            for arr, r in seen:
                 m = r["mask"]
+                if r.get("verdict") is None:
+                    continue                          # (grew over the body: the grow step refuses it)
                 m2 = me.copy()
                 rep = []
                 pieces = rescue.split_off(m2, m.astype(np.int32), rep)
                 for _k, pm, _p in pieces:
                     bpy.data.meshes.remove(pm)
                 bpy.data.meshes.remove(m2)
-                lab, labels = info["truth"], info["labels"]
                 vals, cnt = np.unique(lab[m], return_counts=True)
-                rows.append({"mask": m, "ok": r["ok"], "why": r["why"], "verdict": r.get("verdict"),
-                             "taken": len(pieces) == 1, "terms": terms_now["t"], "arr": arr,
+                z = arr.co[:, 2]
+                rows.append({"mask": m, "ok": r["ok"], "why": r["why"], "verdict": r["verdict"],
+                             "taken": len(pieces) == 1, "arr": arr, "lab": lab, "labels": list(labels),
+                             "ground": z <= z.min() + GROUND * np.ptp(z),
                              "truth": {labels[int(v)]: int(c) / int(m.sum()) for v, c in zip(vals, cnt)}})
             out[name] = rows
             bpy.ops.wm.read_homefile(use_empty=True)
     finally:
-        parts.grow_parts, rings_mod._terminals_of = real_grow, real_terms
+        parts.grow_parts = real_grow
     return out
 
 
-def _decided_by_the_ring(row) -> bool:
-    v = row["verdict"]
-    return v is not None and not v["metrics"].get("core")
-
-
 def test_the_verdict_agrees_with_split_off(zoo_candidates):
-    """On every region the product grows (a part refused as the body itself or a limb aside:
-    split_off cuts legs, the limb guard does not), the verdict says 'cut' exactly when split_off
-    takes the piece, in 95% of the cases; and every disagreement fails safe but one at most."""
-    rows = [r for rs in zoo_candidates.values() for r in rs if _decided_by_the_ring(r)]
-    agree = sum(r["ok"] == r["taken"] for r in rows)
+    """On every region the product grows and the verdict reads as a part (not the body or a
+    limb: split_off would cut a leg or a hand with its sword, the verdict does not), the verdict
+    says 'cut' exactly when split_off takes the piece. At most one disagreement cuts what
+    split_off refuses; every other one is a safe refusal of a long thin root ('slot': split_off's
+    narrower cone takes some, the plan waits for the wedge plug) or of a pad with no neck, and
+    on the other parts 95% agree. (Over the whole zoo, plain and +ai: 210 of 220 parts agree;
+    over every region, limbs included, 227 of 334 - see rings.CALIBRATION.)"""
+    from forge_bpy import rings
+    allr = [r for rs in zoo_candidates.values() for r in rs]
+    rows = [r for r in allr if r["verdict"]["reason"] not in rings.NOT_A_PART]
     unsafe = [(r["why"], r["truth"]) for r in rows if r["ok"] and not r["taken"]]
+    safe = [(r["why"], r["truth"]) for r in rows if not r["ok"] and r["taken"]]
     assert len(rows) >= 30
-    assert agree >= 0.95 * len(rows), (agree, len(rows), unsafe)
     assert len(unsafe) <= 1, unsafe
+    assert all(w in (rings.WHY_SLOT, rings.WHY_FLAT) for w, _t in safe), safe
+    rest = [r for r in rows if r["verdict"]["kind"] != "slot"]
+    agree = sum(r["ok"] == r["taken"] for r in rest)
+    assert agree >= 0.95 * len(rest), (agree, len(rest), unsafe, safe)
 
 
-def test_no_cut_holds_a_limb_end_or_the_core(zoo_candidates):
+def test_no_cut_holds_a_leg_the_ground_or_part_of_an_arm(zoo_candidates):
+    """Checked against the zoo's own ground truth and a ground band of the test's own, never
+    against what the verdict was given: no region the verdict lets through holds a vertex of a
+    leg or of the ground, nor a piece of an arm cut across it (a whole arm at its shoulder is a
+    twin, which Step 4 never cuts)."""
+    bad = []
     for name, rows in zoo_candidates.items():
         for r in rows:
-            if not r["ok"] or r["verdict"] is None:
+            if not r["ok"]:
                 continue
-            assert not r["verdict"]["metrics"].get("core"), (name, r["truth"])
-            for _k, idx in r["terms"]:
-                assert not r["mask"][np.asarray(idx, np.int64)].any(), (name, r["truth"])
+            m, lab, labels = r["mask"], r["lab"], r["labels"]
+            for i, l in enumerate(labels):
+                share = float((m & (lab == i)).sum()) / max(int((lab == i).sum()), 1)
+                if l.startswith("leg") and share > 0:
+                    bad.append((name, "leg", l, share, r["truth"]))
+                if l.startswith("arm") and 0.01 < share < 0.95:
+                    bad.append((name, "arm cut across", l, share, r["truth"]))
+            if (m & r["ground"]).any():
+                bad.append((name, "ground", r["truth"]))
+    assert not bad, bad
 
 
 def test_todays_welded_tails_stay_plugs(zoo_candidates):
-    """The tails Step 4 cuts and welds back today (two_tails, trunk, dragon, quadruped) still
-    read 'plug', and split_off takes them."""
+    """The tails Step 4 cuts and welds back today (two_tails, trunk, dragon, quadruped, and the
+    AI-like surfaces whose tail roots lie nearest the slant cut-off) still read 'plug', and
+    split_off takes them."""
     for name, tails in TAILS.items():
         for t in tails:
             got = [r for r in zoo_candidates[name] if r["truth"].get(t, 0) > 0.9]
@@ -449,12 +542,72 @@ def test_todays_welded_tails_stay_plugs(zoo_candidates):
                 assert r["verdict"]["kind"] == "plug" and r["ok"] and r["taken"], (name, t, r["why"])
 
 
+def test_a_sword_grown_into_the_hand_is_not_cut(zoo_candidates):
+    """weapon_up and weapon_in_hand: the regions grown from the sword reach past the fist onto
+    the forearm. Their ring goes round the forearm, which goes on past it as thin as the ring:
+    'its ring cuts across a limb', or they are refused otherwise - never cut, so the hand stays
+    on the arm."""
+    from forge_bpy import rings
+    for name in ("weapon_up", "weapon_in_hand"):
+        grown = [r for r in zoo_candidates[name] if r["truth"].get("sword_r", 0) > 0.5]
+        assert grown, name
+        assert not any(r["ok"] for r in grown), [(r["why"], r["truth"]) for r in grown]
+        assert any(r["verdict"]["reason"] == rings.WHY_ACROSS for r in grown), [r["why"] for r in grown]
+
+
+@pytest.mark.parametrize("name", ["weapon_up", "weapon_in_hand"])
+def test_the_plan_never_cuts_the_hand_with_the_sword(name):
+    """The parts plan (steps.plan_parts) for Symmetry Left and Right: no planned cut holds a
+    vertex of an arm. On weapon_up the sword's own region is refused at the fist, and the mirror
+    test's wider region from the same sword (the hand with it) is not cut either."""
+    pytest.importorskip("bpy")
+    import bpy
+    import zoo_baseline as ZB
+    from forge_bpy import density
+    ob, info = _build(name)
+    try:
+        me = ob.data
+        lab, labels = info["truth"], info["labels"]
+        arm = np.isin(lab, [i for i, l in enumerate(labels) if l.startswith("arm")])
+        S = ZB.as_forge_body(ob)
+        for side in ("left", "right"):
+            S.plan_parts(recompute=True, side=side)
+            ids = density.read_split(me)
+            assert ids is None or not (ids[arm] > 0).any(), (side, dict(ob["forge_plan"]))
+    finally:
+        bpy.ops.wm.read_homefile(use_empty=True)
+
+
+@pytest.mark.parametrize("name, mirrored", [("humanoid_raised_arm", True), ("tentacles", False)])
+def test_a_limb_in_another_pose_is_a_pair_a_fused_one_is_kept(name, mirrored):
+    """The cut and the mirror are two decisions. The raised arm's one-sided region holds its
+    shoulder: never cut ('it takes part of the body itself'), but joined in one place with a
+    twin, it is a pair in another pose and the chosen side wins (the body is mirrored). Two
+    tentacles fused into one on one side reach the ground and have twins too, but are joined
+    in two places: their shape differs, not only their pose, so they are kept and the body is
+    not mirrored - for that reason, whatever order the verdict reads its reasons in."""
+    pytest.importorskip("bpy")
+    import bpy
+    import zoo_baseline as ZB
+    ob, _info = _build(name)
+    try:
+        S = ZB.as_forge_body(ob)
+        for side in ("left", "right"):
+            S.plan_parts(recompute=True, side=side)
+            plan = dict(ob["forge_plan"])
+            blocked = ob.data.get("forge_mirror_blocked")
+            assert (not blocked) == mirrored, (side, plan)
+            if not mirrored:
+                assert any("joined to the body in 2 places" in str(w) for w in plan.values()), plan
+    finally:
+        bpy.ops.wm.read_homefile(use_empty=True)
+
+
 def test_a_sword_judged_on_itself_is_cut_at_the_fist(zoo_candidates):
     """weapon_up: a sword fused into the fist, its grip ending inside the hand (one ring, not
-    two: there is no 'passes through' here). The regions grown from it today reach past the fist
-    onto the wrist; judged on the sword itself - the part of the body that has no mirror image,
-    as the mirror-difference islands will hand it over - the verdict is a plug at the fist, and
-    nothing of the hand or the arm is in it."""
+    two: there is no 'passes through' here). Judged on the sword itself - the part of the body
+    that has no mirror image, as the mirror-difference islands will hand it over - the verdict
+    is a plug at the fist, and nothing of the hand or the arm is in it."""
     from forge_bpy import parts
     ob, info = _build("weapon_up")
     try:
@@ -462,7 +615,7 @@ def test_a_sword_judged_on_itself_is_cut_at_the_fist(zoo_candidates):
         arr.to_world(np.array(ob.matrix_world))
         lab, labels = info["truth"], info["labels"]
         sword = lab == labels.index("sword_r")
-        v = R.verdict(arr, sword, terminals=_ground(arr))
+        v = R.verdict(arr, sword)
         assert v["kind"] == "plug" and v["metrics"]["loops"] == 1, v["reason"]
         assert not (v["region"] & (lab == labels.index("arm_r"))).any()
     finally:
@@ -470,11 +623,35 @@ def test_a_sword_judged_on_itself_is_cut_at_the_fist(zoo_candidates):
         bpy.ops.wm.read_homefile(use_empty=True)
 
 
+@pytest.mark.parametrize("point", ["up", "forward"])
+def test_a_sword_through_the_fist_judged_on_itself_passes_through_the_hand(point):
+    """The zoo's sword with its grip running on through the fist to a pommel (bodies_zoo.weapon
+    through=True). Judged on the sword itself (blade side and pommel side: two rings on one
+    axis, the sword leaving each away from the other) the verdict reads 'it passes through the
+    hand', and the hand stays. (The finders today grow either the blade side alone - cut at
+    the fist, the pommel left in the hand - or the sword with the hand, refused; the through-
+    hand cut with a rebuilt grip is the held-prop work's.)"""
+    pytest.importorskip("bpy")
+    import bpy
+    import bodies_zoo as Z
+    from forge_bpy import parts
+    ob, info = Z.ZOO["weapon_in_hand"](point=point, through=True)
+    try:
+        arr = parts.MeshArrays(ob.data)
+        arr.to_world(np.array(ob.matrix_world))
+        lab, labels = info["truth"], info["labels"]
+        v = R.verdict(arr, lab == labels.index("sword_r"))
+        assert v["metrics"]["loops"] == 2 and v["metrics"].get("through"), v["reason"]
+        assert (v["kind"], v["reason"]) == ("none", R.WHY_THROUGH)
+    finally:
+        bpy.ops.wm.read_homefile(use_empty=True)
+
+
 def test_the_verdict_is_the_same_on_every_run(zoo_candidates):
     for name in ("two_tails", "weapon_up"):
         for r in zoo_candidates[name]:
-            v = R.verdict(r["arr"], r["mask"], terminals=r["terms"])
-            again = R.verdict(r["arr"], r["mask"], terminals=r["terms"])
+            v = R.verdict(r["arr"], r["mask"])
+            again = R.verdict(r["arr"], r["mask"])
             assert (v["kind"], v["reason"]) == (again["kind"], again["reason"])
             assert {k: x for k, x in v["metrics"].items() if isinstance(x, float)} == \
                 {k: x for k, x in again["metrics"].items() if isinstance(x, float)}

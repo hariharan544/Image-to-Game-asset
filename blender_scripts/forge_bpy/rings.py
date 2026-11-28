@@ -17,12 +17,19 @@ How:
      that also passes where the region ends stays there (it is never moved for nothing: the
      plug and the weld were made and checked on such rings); a ragged ring that fails where it
      is but passes at the fold is cut at the fold. When the band is not a clean ring round the
-     part, the ring where the region ends is read (fall back to the unsnapped loop).
+     part, the ring where the region ends is read (fall back to the unsnapped loop). The band
+     is counted in rings of edges, so on a very fine mesh it is narrow against the part: there
+     the fold is found only close to the ring, and a ragged ring further from it is refused
+     (less change, never more).
   3. The measures of each loop (sections.loop_props for the loop's own properties):
-       loops      how many attachment loops (0: a shell of its own; 2 facing away from each
-                  other on one axis: the part passes through something, like a grip)
-       Q          4 pi area / perimeter^2 seen along the loop's normal: 1 for a round root,
-                  small for a slot or a ragged one
+       loops      how many places the region is joined to the rest: every loop counts, however
+                  short (a thin strand on to the body still holds the part on); 0: a shell of
+                  its own; 2 facing away from each other on one axis: the part passes through
+                  something, like a grip
+       Q          4 pi area / perimeter^2 of the loop smoothed SMOOTH_ROUNDS times and seen in
+                  its own plane (an edge zigzag is no ragged root): 1 for a round root, small
+                  for a slot or a ragged one. Q_raw is the plan's value on the loop as it is
+                  (the ring_check table's ragged loop: Q_raw 0.15, Q 0.22)
        aspect     sqrt of the ratio of the loop points' two spreads: 1 round, small for a slot
        w_in       twice the largest circle inside the loop seen along its normal (a distance
                   map on a RASTER x RASTER grid): how thick the root really is
@@ -38,18 +45,32 @@ How:
                   pad lying on the body
        room       how deep the body goes under the ring (a ray from the ring's centre into
                   the body), against the root's radius (a slot: against half its width)
-       core       the region holds the body's own thick core (vertices thicker than
-                  CORE_THICK x the trunk) or the end of a limb (limb_guard's terminals)
+       girth      how much wider the body gets under the ring: its slices one and two root
+                  radii under it, against the ring's area. A part meets the body where the
+                  body widens (sections.JUMP times and more); a ring round a limb that goes on
+                  past it as thin (the forearm, under a hand grown into with its sword) is a
+                  cut across the limb, not a root
+       core       the region holds the body's own thick core (CORE_SHARE of its measured
+                  vertices thicker than CORE_THICK x the trunk) or the end of a limb
+                  (limb_ends: limb_guard's terminals; while the limb guard is not there, the
+                  ground band: a cut never reaches the ground). A limb guard that fails cuts
+                  nothing
   4. The verdict: 'plug' (cut it, a cone plug fits), 'slot' (a long thin root: a wedge plug
      would fit, but split_off has only the cone for now, so a slot is kept with the body),
      'shell' (a piece of its own: taken whole) or 'none', with the first failing reason in
      plain words, in this order:
+       'the limb check failed on this body: nothing is cut'
        'it takes part of the body itself'
        'it is joined to the body in N places' / 'it passes through the hand'
+       'its ring runs into a hole in the mesh' (an open ring: nothing below can be read)
+       'its ring cuts across a limb, not round the part's root'
        'its root lies along the body'
        'it sits flat on the body: no neck to cut at'
        'too little body under it to hide the joint'
        'its root is too irregular to cut cleanly'
+     The first two and the cut across a limb (NOT_A_PART) say the region is the body or a
+     limb, not a part: parts.one_sided_parts reads such a region with a twin as a pair in
+     another pose.
      rescue.split_off still makes the cut, and its own tests (a closed piece, a plug that
      neither shows nor folds) stay the final word.
 
@@ -69,7 +90,6 @@ import numpy as np
 
 from . import sections
 
-SPECK = 0.2            # a loop shorter than this share of the longest one is a speck, not a root
 SNAP_RINGS = 3         # the crease is looked for within this many rings on either side of a loop
 SNAP_BETA = 1.0        # how strongly the snapped loop prefers the fold (cost x exp(-beta concavity))
 SNAP_NORMAL_ROUNDS = 3  # the normals are smoothed this many rounds before the fold is measured
@@ -83,87 +103,114 @@ COAXIAL = 0.8          # two loops on one axis: each normal within ~37 deg of th
 SMOOTH_ROUNDS = 4      # a loop is smoothed this many rounds along itself before its shape is read
 CORE_THICK = 0.6       # core: thicker than this share of the trunk (grow_parts: "as thick as the trunk")
 CORE_SHARE = 0.05      # ... on at least this share of the region's measured vertices
+GROUND_BAND = 0.03     # no limb guard: the ground is within this share of the height above the
+                       # lowest point (the limb guard's own band, limb_guard.GROUND_BAND)
+LIMB_CHECK_FAILED = "limb check failed"   # limb_ends' kind when the limb guard is there but fails
 
 # verdict cut-offs (shape ratios; see CALIBRATION)
-SLANT_MIN = 0.6        # the part must leave its ring within 53 degrees of the ring's normal
+SLANT_MIN = 0.62       # the part must leave its ring within 52 degrees of the ring's normal
 NECK_MIN = 0.6         # it must stand out 0.6 root widths beyond the ring's plane
 PLUG_Q = 0.55          # a round root: compact...
 PLUG_ASPECT = 0.45     # ... not long and thin...
-PLANAR_MAX = 0.4       # ... and nearly flat
+PLANAR_MAX = 0.36      # ... and nearly flat
 ROOM_PLUG = 1.4        # the body goes at least 1.4 root radii deep under a round root
 ROOM_SLOT = 1.4        # ... and 1.4 half-widths under a slot
+GIRTH_DEPTHS = (1.0, 2.0)   # girth: the body is sliced this many root radii under the ring...
+GIRTH_JUMP = sections.JUMP   # ... and grows to this many times the root's area there: where a
+                       # limb meets the body its slice grows that much (sections.JUMP)
+GIRTH_BALL = sections.BALL_RADII   # ... looked at within this many root radii of the axis
 
 CALIBRATION = """
 Calibrated once on the test zoo (tests/bodies_zoo.py: the 37 first-zoo bodies and the 3 zoo-v2
 bodies, plain and +ai, 80 meshes) and frozen. Candidates: every region appendages.find and
-parts.one_sided_parts grow on them (379), each also cut on its own by rescue.split_off, whose
-outcome (piece taken, or refused) is what the verdict must predict. Limb ends from the limb
-guard (U3: ground contacts). Every gap below is between the most extreme region split_off takes
-and the most extreme one it refuses (or one the plan must keep); the cut-off sits inside it.
+parts.one_sided_parts ask the verdict about on them (334: 303 and 31; regions the grow step
+already refuses as grown over the body are not asked), each also cut on its own by
+rescue.split_off, whose outcome (piece taken, or refused) the verdict must predict for a part.
+Two configurations, the same numbers in both: the branch alone (limb ends: the ground band) and
+with the limb guard's ground contacts (U3). Each gap below is between the most extreme region
+split_off takes and the most extreme one it refuses (or one the plan must keep); the cut-off
+sits inside it, in its middle where the plan gave no value of its own.
 
-- SLANT_MIN 0.6. split_off refuses every one-loop root the part leaves at less than 0.6 (capes
-  0.07-0.57, the forearm shield 0.06, a blade along the forearm 0.57); the most slanted root it
-  takes leaves at 0.76. The two tails of tests/bodies.py that lie along the body as they leave
-  it (kept with the body by design) read 0.49 on their ring and 0.55 at the fold. 0.6 sits
-  between 0.57 and 0.76.
-- NECK_MIN 0.6. The shortest neck split_off takes is 0.98 (a lump of a dragon's body; tails,
-  horns and spikes 2.0 and up); bat-wing arm stubs lying on the wing are refused at 0.37, cape
-  pads at 0.20 (one +ai cape pad at 0.16 is taken by split_off: the verdict keeps it, less
-  change). 0.6 sits between 0.37 and 0.98.
-- PLUG_Q 0.55, PLUG_ASPECT 0.45 (the round family). Every round root split_off takes has Q >= 0.82
-  and aspect >= 0.53 once the loop's edge zigzag is smoothed away (SMOOTH_ROUNDS) and Q is read
-  in the loop's own plane. Below: slots and ragged roots, Q <= 0.56, aspect <= 0.52. split_off's
-  narrower cone shapes still take some slots (dragon wings, aspect 0.21-0.25; a second wing
-  pair, 0.35; elephant ears, 0.32): they read 'slot' (kept with the body until the wedge plug),
+- SLANT_MIN 0.62, the middle of the gap. The most slanted root split_off takes is a +ai cape
+  pad at 0.67 (kept anyway: no neck), then the welded +ai quadruped tails at 0.69 and 0.75 (the
+  plain ones 0.80 and up); the least slanted it refuses is a blade along the forearm at 0.57
+  (0.52 on its +ai surface; capes 0.07-0.48). The two tails of tests/bodies.py that lie along
+  the body as they leave it (kept with the body by design) read 0.49 on their ring and 0.55 at
+  the fold. (The plan's 0.5 would let the blade through.)
+- NECK_MIN 0.6 (the plan's value). The shortest neck split_off takes on a root the verdict cuts
+  is 0.98 (a lump at the front of the dragon's head; tails, horns and spikes 1.3 and up); arm
+  stubs lying on a bat wing are refused at 0.35, cape pads at 0.20 and 0.22 (one +ai cape pad
+  at 0.16 is taken by split_off: the verdict keeps it, less change).
+- PLUG_Q 0.55, PLUG_ASPECT 0.45 (the plan's values; the round family). Round roots split_off
+  takes read Q 0.84 and up and aspect 0.59 and up; ragged roots it refuses read Q 0.40 at most
+  (aspect >= 0.45), roots lying flat aspect 0.42 at most. Long roots split_off takes with its
+  narrower cone shapes read aspect 0.41-0.42 (Q 0.55-0.57: an elephant's ear, a second wing
+  pair) down to 0.23 (dragon wings): they read 'slot', kept with the body until the wedge plug,
   safe refusals.
-- PLANAR_MAX 0.4. Round roots split_off takes are flat to 0.16 on the zoo; the thick tail curled
-  on a round rump (tests/bodies.py, which split_off and the plug tests take)
-  reads 0.38 - a ring that rides up and down a curved rump. The AI-noise leg roots split_off
-  refuses start at 0.42. 0.4 sits between 0.38 and 0.42.
-- ROOM_PLUG 1.4 (and ROOM_SLOT 1.4 half-widths). The shallowest body under a root split_off takes
-  is 2.35 radii (arms of the bat wing); slot roots on a thin forearm or a cape read 0.5-1.0 and
-  are refused. 1.4 is the plan's value; nothing on the zoo falls between 1.0 and 2.35.
-- CORE_THICK 0.6 of the trunk on CORE_SHARE 0.05 of the region. 0.6 is the ratio grow_parts
-  already reads as 'as thick as the trunk: not a part'; at 0.5, the shape-diameter rays of a
-  tail lying on the back run into the body (0.57 of the trunk on half the tail). Regions that
-  hold the body (an arm with its shoulder, a leg with the hips, the quadruped's back) have 6.4-60%
-  of their measured vertices above 0.6 of the trunk; real parts at most 2% (the elephant trunk's
-  root in the face) and the lying tails 3%. 0.05 sits between. A cannon on a shoulder reads
-  28-35% (rays from the barrel run into the shoulder): refused, as the body; it is an
-  'ear' to the finder and never cut anyway.
-- Two or more loops: split_off refuses all 48 such regions (wings joined at the back and the arm,
-  fused tentacles, a tail with spikes on it): 'joined in N places' agrees every time.
+- PLANAR_MAX 0.36, the middle of the gap. The least flat root split_off takes is 0.28 (an
+  elephant's ear, a slot; round roots 0.12 at most); the flattest ragged root it refuses is
+  0.44 (a wing of the second pair, +ai). (Close to the plan's 0.35.) A thick tail curled off a
+  round rump (tests/bodies.py) reads 0.38 where it grew to and 0.16 at the fold: it is cut at
+  the fold.
+- ROOM_PLUG 1.4 (and ROOM_SLOT 1.4 half-widths; the plan's value). The shallowest body under a
+  root the verdict cuts is 3.4 radii (the dragon's head lump); a wing root on a thin back reads
+  0.34 radii (0.85 half-widths) and is refused. Nothing falls between.
+- GIRTH_JUMP 1.8 = sections.JUMP over 1 and 2 root radii (GIRTH_DEPTHS). Under every ring split_off
+  takes that is a root, the body widens beyond 3 radii (GIRTH_BALL) within 2 radii. Rings round
+  a limb that goes on read 1.19-1.47: bat-wing and winged arms cut across (1.19), a blade with
+  half the forearm (1.19), the sword grown into the hand, ringed on the forearm (1.42-1.47).
+  At one radius alone a lump of the dragon's head reads 1.67-1.75 and a horn 1.61: the second
+  slice is what tells a root from a limb.
+- CORE_THICK 0.6 of the trunk on CORE_SHARE 0.05 of the region. This deviates from the plan
+  ('any vertex thicker than 0.5 x the trunk'): the thickness is measured with rays, and the rays
+  from a root's vertices run into the body. Read the plan's way, 14 of the 71 regions the
+  verdict cuts would be refused: the elephant's trunk (50-76 such vertices at its root in the
+  face), antlers and a horn (1-8), the welded quadruped_shells tail (2), arms at the shoulder,
+  the dragon's head lump (35-38). Regions refused for their thickness alone hold 6.4-28% of
+  their measured vertices above 0.6 of the trunk (a lump of the finned quadruped's body, arms
+  with their shoulder, a cannon on a shoulder); the most a region the verdict cuts holds is
+  4.2% (the dragon's head lump). 0.05 sits between. 0.6 is the ratio grow_parts already reads
+  as 'as thick as the trunk: not a part'.
+- GROUND_BAND 0.03 of the height: the limb guard's own band (limb_guard.GROUND_BAND). It finds
+  the same limb ends on the zoo as the limb guard's ground contacts: no verdict differs.
+- Every loop counts as a place the region is joined (no length cut-off): on the zoo, the 12
+  regions with a short loop besides their root are all refused anyway (wings joined at the
+  back and the arm, cape pieces, a fin, a shield on the forearm).
 
-Result, verdict against split_off (the product's own verdicts through parts.grow_parts, plain
-and +ai):
-- decided by the ring (not refused as the body or a limb end, nor by the grow step): 221 of 231
-  agree (95.7%). The one 'cut' split_off refuses is the +ai tail of the finned quadruped (round,
-  flat, room enough: its plain twin is taken - split_off's own plug test falls the other way on
-  the noise). The nine refusals split_off would have cut: slots (dragon wings, a second wing
-  pair, elephant ears: 8) and the flat +ai cape pad (1). All 48 regions joined in 2+ places
-  agree. Before (the old ring tests): 250 of 379 agreed over all candidates, 105 cut parts
-  split_off refused (every 'plan != run' line of the zoo).
-- refused as the body or a limb end: 103, of which split_off would cut 86 (legs, tentacles that
-  reach the ground, arm-and-shoulder regions): those are the limb guard's to refuse, not the
-  ring's. No region the verdict lets through holds a limb end or the core.
-- with the limb guard's limb ends, the fold changed no verdict on the zoo (no ring rescued,
-  none refused at the fold): it reads the reasons of the refused ones (the elephant ears are
-  slots at the fold). Without them the AI-noise legs of the four-armed body, ragged where they
-  grew to, are cut at the fold. The test bodies need it too: a thick tail curled off the
-  middle (tests/bodies.py) is ragged where it grew to (planarity 0.50), clean at the fold (0.16).
+Result, verdict against split_off (the product's own verdicts through parts.grow_parts):
+- over all 334 regions: 227 agree (68%). The rest are mostly the limbs split_off would cut:
+- refused as the body or a limb (NOT_A_PART): 114 (legs and tentacles reaching the ground,
+  regions holding the body: 103; rings across a limb: 11), of which split_off would cut 97.
+  These are the verdict's to refuse, not split_off's to cut.
+- read as parts: 210 of 220 agree (95.5%). The one cut split_off refuses is the +ai tail of the
+  finned quadruped (round, flat, room enough: its plain twin is taken - split_off's own plug
+  test falls the other way on the noise). The nine refusals split_off would have cut: slots
+  (dragon wings, a second wing pair, elephant ears: 8) and the flat +ai cape pad (1). All 53
+  parts joined in 2+ places are refused by split_off too.
+- no region the verdict cuts holds a vertex of a leg or of the ground band, or a piece of an
+  arm cut across it (zoo ground truth; whole arms at the shoulder read 'plug': they are twins,
+  never cut by the plan).
+- the fold changed 8 verdicts: elephant ears and two dorsal fins read 'slot' at the fold
+  (ragged where they grew to), and the bird-wing arms, cut across where they grew to, read
+  'plug' at the shoulder (twins). Before (the old ring tests): 250 of 379 agreed over all
+  candidates, 105 cut parts split_off refused (every 'plan != run' line of the zoo).
 """
 
 WHY_CORE = "it takes part of the body itself"
 WHY_PLACES = "it is joined to the body in {} places"
 WHY_THROUGH = "it passes through the hand"
+WHY_ACROSS = "its ring cuts across a limb, not round the part's root"
 WHY_ALONG = "its root lies along the body"
 WHY_FLAT = "it sits flat on the body: no neck to cut at"
 WHY_ROOM = "too little body under it to hide the joint"
 WHY_RAGGED = "its root is too irregular to cut cleanly"
+WHY_OPEN = "its ring runs into a hole in the mesh"
+WHY_LIMB_CHECK = "the limb check failed on this body: nothing is cut"
 WHY_EMPTY = "nothing to cut"
 WHY_SLOT = "its root is a long thin slot: no hidden plug fits it yet"
 
 CUTTABLE = ("plug", "shell")  # what split_off can cut today (a slot needs the wedge plug)
+NOT_A_PART = (WHY_CORE, WHY_ACROSS)   # refusals saying the region is the body or a limb, not a part
 
 
 # ---------------------------------------------------------------------------------------
@@ -733,7 +780,7 @@ def measure(P, flow=None, part_pts=None, depth=None) -> dict:
     # how far it leaves its plane is planarity's business)
     L2 = float(np.linalg.norm(np.roll(q, -1, axis=0) - q, axis=1).sum())
     Q = 4.0 * math.pi * float(lp["area"]) / (L2 * L2) if L2 > 0 else 0.0
-    out = {"Q": Q, "aspect": float(lp["aspect_pts"]), "w_in": w_in,
+    out = {"Q": Q, "Q_raw": float(sections.loop_props(P0)["roundness"]), "aspect": float(lp["aspect_pts"]), "w_in": w_in,
            "planarity": float(lp["off_plane"]), "r": float(lp["r"]), "perimeter": float(lp["perimeter"]),
            "normal": n, "centroid": c, "star_raw": star_raw, "star_rounds": sr, "star": sr is not None,
            "turns": int(turns), "monotone": bool(turns <= 2)}
@@ -758,6 +805,8 @@ def measure(P, flow=None, part_pts=None, depth=None) -> dict:
 def decide(m: dict) -> tuple:
     """(kind, reason) from the measures of a region (see verdict): 'plug', 'slot', 'shell' or
     'none', with the first failing reason in plain words."""
+    if m.get("limb_check_failed"):
+        return "none", WHY_LIMB_CHECK
     if m.get("core"):
         return "none", WHY_CORE
     nl = int(m.get("loops", 0))
@@ -766,7 +815,9 @@ def decide(m: dict) -> tuple:
     if nl >= 2:
         return "none", WHY_THROUGH if m.get("through") else WHY_PLACES.format(nl)
     if not m.get("closed", True):
-        return "none", WHY_RAGGED
+        return "none", WHY_OPEN                      # (no plane, no depth, no shape to read)
+    if m.get("girth", math.inf) < GIRTH_JUMP:
+        return "none", WHY_ACROSS
     if m.get("slant", 1.0) < SLANT_MIN:
         return "none", WHY_ALONG
     if m.get("neck", math.inf) < NECK_MIN:
@@ -825,6 +876,39 @@ def _room(m: Mesh, owned: np.ndarray, c: np.ndarray, into_body: np.ndarray, reac
     return reach
 
 
+def _girth(m: Mesh, owned: np.ndarray, c: np.ndarray, into_body: np.ndarray, r: float) -> float:
+    """How much wider the body gets under a ring (centre c, radius r): the largest of its
+    slices GIRTH_DEPTHS root radii under the ring, parallel to it, against the ring's own area.
+    Where a part meets the body the slices soon grow sections.JUMP times and more, or reach
+    beyond GIRTH_BALL radii; under a ring round a limb that goes on past it (the forearm under
+    a hand cut off with the sword it holds) they stay about as big as the ring. Only the faces
+    the region does not take are sliced. inf when a slice is empty or does not hold the axis
+    (the body ends there: room's business) or does not close round it within the ball (the
+    body widens)."""
+    if r <= 0:
+        return math.inf
+    reach = GIRTH_BALL * r
+    co = m.co
+    out = 0.0
+    for h in GIRTH_DEPTHS:
+        p = c + h * r * into_body
+        near = (np.abs(co - p) <= reach).all(axis=1)
+        fk = ~owned & (np.maximum.reduceat(near[m.lv].astype(np.int8), m.ls) > 0)
+        f = np.nonzero(fk)[0]
+        if not len(f):
+            return math.inf
+        k = np.maximum(m.lt[f] - 2, 0)
+        poly = np.repeat(f, k)
+        j = np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)
+        base = m.ls[poly]
+        T = np.stack([m.lv[base], m.lv[base + j + 1], m.lv[base + j + 2]], axis=1)
+        lp, _n = sections.loop_at(co, T, p, into_body, ball=reach)
+        if lp is None or not lp["closed"] or not lp["inside"]:
+            return math.inf
+        out = max(out, float(lp["area"]) / (math.pi * r * r))
+    return out
+
+
 def _thick_core(region: np.ndarray, thick, t_body) -> tuple:
     """(share of the region's measured vertices thicker than CORE_THICK x the trunk, how many
     were measured). `thick`: {vertex: thickness} or an array over the mesh (NaN: unmeasured)."""
@@ -841,23 +925,42 @@ def _thick_core(region: np.ndarray, thick, t_body) -> tuple:
     return float((vals > CORE_THICK * float(t_body)).mean()), len(vals)
 
 
-def _terminals_of(me, terminals):
-    """The limb ends as [(kind, vertex indices)]: those given, else limb_guard's when it is
-    there (ground contacts and verified markers), else none (the thickness core only)."""
+def ground_band(me) -> list:
+    """The stand-in for the limb guard's ground contacts while it is not there: every vertex
+    within GROUND_BAND of the body's height above its lowest point (Z is up), as one 'ground'
+    limb end. A region that reaches the ground is a leg, or what the body stands on."""
+    co = Mesh.of(me).co
+    if not len(co):
+        return []
+    z = co[:, 2]
+    h = float(z.max() - z.min())
+    if h <= 0:
+        return []
+    return [("ground", np.nonzero(z <= z.min() + GROUND_BAND * h)[0].astype(np.int64))]
+
+
+def limb_ends(me, terminals=None) -> list:
+    """The limb ends a cut may never take, as [(kind, vertex indices)]:
+    - those given;
+    - else limb_guard.terminals (ground contacts and verified joint markers) when the limb
+      guard is there;
+    - else the ground band (ground_band): the thickness core alone would let a leg through,
+      so without the guard a cut never reaches the ground (fail toward less change).
+    When the limb guard is there but fails, [(LIMB_CHECK_FAILED, no vertices)]: the verdict
+    then cuts nothing, and says so."""
     if terminals is not None:
         return terminals
     try:
         from . import limb_guard
     except ImportError:
-        return []
+        return ground_band(me)
     try:
-        if hasattr(me, "lv") and hasattr(me, "co") and not isinstance(me, Mesh):
-            return limb_guard.terminals(None, arr=me)
         if hasattr(me, "polygons"):
             return limb_guard.terminals(me)
-    except Exception:                                   # noqa: BLE001 (no guard: thickness only)
-        return []
-    return []
+        return limb_guard.terminals(None, arr=Mesh.of(me) if isinstance(me, tuple) else me)
+    except Exception:                                   # noqa: BLE001 (any failure: cut nothing)
+        return [(LIMB_CHECK_FAILED, np.zeros(0, np.int64))]
+
 
 
 def verdict(me, region, terminals=None, thick=None, t_body=None, snap: bool = True) -> dict:
@@ -878,13 +981,15 @@ def verdict(me, region, terminals=None, thick=None, t_body=None, snap: bool = Tr
     or bounded by the fold), "snapped": whether the fold was read, "here": the verdict on the
     ring where the region ends}.
 
-    terminals: [(kind, vertex indices)] limb ends (limb_guard.terminals); None: limb_guard's
-    own when it is there, else none. thick / t_body: the region's measured thickness ({vertex:
-    thickness} or a per-vertex array) and the trunk's (parts.trunk_thickness): with both, a
-    region thicker than CORE_THICK of the trunk on CORE_SHARE of it is the body itself."""
+    terminals: [(kind, vertex indices)] limb ends; None: limb_ends' own (the limb guard's when
+    it is there, else the ground band). Every region is checked against them before its ring
+    is read, so the fold never makes a cut that reaches a limb end. thick / t_body: the
+    region's measured thickness ({vertex: thickness} or a per-vertex array) and the trunk's
+    (parts.trunk_thickness): with both, a region thicker than CORE_THICK of the trunk on
+    CORE_SHARE of it is the body itself."""
     m = Mesh.of(me)
     reg = _mask(region, m.n)
-    terms = _terminals_of(me, terminals)
+    terms = limb_ends(me, terminals)
     v = _judge(m, reg, terms, thick, t_body)
     v["here"] = {"kind": v["kind"], "reason": v["reason"]}
     if not snap or not v["loops"] or v["metrics"].get("core"):
@@ -914,15 +1019,18 @@ def _judge(m: Mesh, reg: np.ndarray, terms, thick, t_body, lps=None, within=None
     met: dict = {}
     share, measured = _thick_core(reg if within is None else reg & within, thick, t_body)
     met["core_share"], met["core_measured"] = share, measured
-    held = [str(k) for k, v in terms if reg[np.asarray(v, np.int64)].any()] if terms else []
+    failed = any(str(k) == LIMB_CHECK_FAILED for k, _v in (terms or ()))
+    held = [str(k) for k, v in terms if str(k) != LIMB_CHECK_FAILED and reg[np.asarray(v, np.int64)].any()] \
+        if terms else []
     met["terminals"] = held
-    met["core"] = bool(share >= CORE_SHARE or held)
+    met["limb_check_failed"] = failed
+    met["core"] = bool(share >= CORE_SHARE or held or failed)
     if lps is None:
         lps = loops(m, reg)
-    longest = max((lp["perimeter"] for lp in lps), default=0.0)
-    real = [lp for lp in lps if lp["perimeter"] >= SPECK * longest]
+    # every line where the region meets the rest is a place it is joined, however short: a thin
+    # strand on to the body still holds the part on (a mesh's own openings are no cut lines)
+    real = lps
     met["loops"] = len(real)
-    met["specks"] = len(lps) - len(real)
     if not real or met["core"]:
         res["kind"], res["reason"] = decide(met)
         res["metrics"] = met
@@ -950,6 +1058,8 @@ def _judge(m: Mesh, reg: np.ndarray, terms, thick, t_body, lps=None, within=None
                                      "turns", "monotone", "slant", "neck", "room", "room_slot", "depth")
                 if k in main})
     met["closed"] = all(lp["closed"] for lp in real)
+    if len(real) == 1 and main["closed"]:
+        met["girth"] = _girth(m, owned, main["centroid"], -main["normal"], main["r"])
     if len(real) == 2:
         met["through"] = _through(real[0], real[1])
     res["kind"], res["reason"] = decide(met)
@@ -975,16 +1085,15 @@ def _flow(m: Mesh, reg: np.ndarray, verts: np.ndarray, r: float, c: np.ndarray):
 
 
 def _snap_all(m: Mesh, reg: np.ndarray, lps: list) -> tuple:
-    """Every real loop moved to its crease, the region rebuilt inside the new loops and its
-    loops measured again. (loops, region, moved); the old ones when anything does not close."""
-    longest = max(lp["perimeter"] for lp in lps)
+    """Every loop moved to its crease, the region rebuilt inside the new loops and its loops
+    measured again. (loops, region, moved); the old ones when anything does not close."""
     walls_all = np.zeros(m.n, bool)
     for lp in lps:
         walls_all[lp["verts"]] = True
     new_walls = np.zeros(m.n, bool)
     moved = False
     for lp in lps:
-        if not lp["closed"] or lp["perimeter"] < SPECK * longest:
+        if not lp["closed"]:
             new_walls[lp["verts"]] = True
             continue
         others = walls_all.copy()
@@ -1001,7 +1110,6 @@ def _snap_all(m: Mesh, reg: np.ndarray, lps: list) -> tuple:
     if new is None or not new.any():
         return lps, reg, False
     lps2 = loops(m, new)
-    if len([lp for lp in lps2 if lp["perimeter"] >= SPECK * max((x["perimeter"] for x in lps2), default=0.0)]) != \
-            len([lp for lp in lps if lp["perimeter"] >= SPECK * longest]):
+    if len(lps2) != len(lps):
         return lps, reg, False                       # (the snap changed how it is joined: keep the old)
     return lps2, new, True

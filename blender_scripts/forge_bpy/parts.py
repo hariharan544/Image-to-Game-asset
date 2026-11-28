@@ -137,9 +137,9 @@ def _components(n: int, a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def neck_region(arr: MeshArrays, seed: np.ndarray, max_share: float = 0.35, body=None,
-                t_body: float | None = None) -> dict | None:
+                t_body: float | None = None, terminals=None, rmesh=None) -> dict | None:
     """One part: see grow_parts."""
-    return grow_parts(arr, [seed], max_share, body, t_body)[0]
+    return grow_parts(arr, [seed], max_share, body, t_body, terminals, rmesh)[0]
 
 
 def _box_state(arr: MeshArrays, st: dict, lo, hi) -> None:
@@ -157,7 +157,7 @@ def _box_state(arr: MeshArrays, st: dict, lo, hi) -> None:
 
 
 def grow_parts(arr: MeshArrays, seeds: list, max_share: float = 0.35, body=None,
-               t_body: float | None = None, terminals=None) -> list:
+               t_body: float | None = None, terminals=None, rmesh=None) -> list:
     """Grow every seed (vertices of a part, maybe only a fragment of it) over the surface while
     the surface stays thin, and stop at the neck where it turns into the thick body.
 
@@ -173,7 +173,8 @@ def grow_parts(arr: MeshArrays, seeds: list, max_share: float = 0.35, body=None,
     Each grown part is then judged on its ring (rings.verdict): the ring is moved to the fold
     where the part leaves the body, the part becomes what that ring bounds, and the verdict
     says whether a hidden plug can close it. terminals: the limb ends a cut may never take
-    (limb_guard.terminals), worked out once for all parts when not given.
+    (rings.limb_ends), worked out once for all parts when not given; rmesh: the rings.Mesh of
+    arr, built once when not given (a caller growing many parts passes both).
     Per seed: {"mask", "thickness", "body_thickness", "ring": (centre, normal_into_body,
     radius), "ok": the verdict allows the cut, "why", "verdict": rings.verdict's kind,
     reason and measures} or None when it is not thinner than the body."""
@@ -272,7 +273,6 @@ def grow_parts(arr: MeshArrays, seeds: list, max_share: float = 0.35, body=None,
         if not merged:
             break
     out = []
-    rmesh = None
     for st in states:
         if st is None or st.get("merged_into"):
             out.append(None)
@@ -285,10 +285,11 @@ def grow_parts(arr: MeshArrays, seeds: list, max_share: float = 0.35, body=None,
             out.append(None)
             continue
         if rmesh is None:                         # (once, for every part)
-            from .rings import Mesh, _terminals_of
+            from .rings import Mesh
             rmesh = Mesh.of(arr)
-            if terminals is None:
-                terminals = _terminals_of(arr, None)
+        if terminals is None:
+            from .rings import limb_ends
+            terminals = limb_ends(arr)
         res = _finish_part(arr, label, st, terminals, rmesh)
         if st.get("at_edge") and res["ok"]:
             res["ok"], res["why"] = False, "it reaches beyond the search area: no clear neck"
@@ -410,12 +411,25 @@ def has_twin(arr: MeshArrays, mask: np.ndarray, part_thickness: float) -> bool:
 
 
 def one_sided_parts(me, taken=None, high: float = 0.05, low: float = 0.012, min_extent: float = 0.08,
-                    max_share: float = 0.15, arr: MeshArrays | None = None, report: list | None = None) -> np.ndarray:
+                    max_share: float = 0.15, arr: MeshArrays | None = None, report: list | None = None,
+                    refused=None, terminals=None) -> np.ndarray:
     """Parts that mirroring would copy or delete because they have no twin: a tail curling to
     one side, a single horn, a pouch on one hip. Seeds: regions whose mirror image is far off
     (hysteresis like an edge detector). Pairs (an arm raised higher than the other) are
     skipped: the chosen side wins for both. Each part is cut at its neck (neck_region) and
-    only taken when the cut is one short ring. Returns ids (0 = body) numbered after `taken`."""
+    only taken when the verdict on its ring allows the cut. Returns ids (0 = body) numbered
+    after `taken`.
+    - refused: masks of parts found before whose cut was refused. A seed or a grown region
+      holding most of one is that part found again (grown wider, the hand with the sword):
+      it is not cut here either, and its own row already keeps it (fail toward less change).
+    - A grown region the verdict reads as the body or a limb rather than a part (rings.
+      NOT_A_PART: an arm raised with its shoulder, a leg), joined to the rest in one place, is
+      a pair in another pose when it has a twin (the chosen side wins), else it is kept. Joined
+      in more places (two tentacles fused into one), or refused for any other reason, it is
+      kept as it is, twin or not: its shape differs from the twin, not only its pose.
+    - terminals: the limb ends (rings.limb_ends), worked out once for every seed when not
+      given."""
+    from . import rings
     arr = arr or MeshArrays(me)
     n = arr.n
     ids = np.zeros(n, np.int32)
@@ -444,13 +458,35 @@ def one_sided_parts(me, taken=None, high: float = 0.05, low: float = 0.012, min_
         seeds.append((sel, p.mean(axis=0), ext))
     k = int(taken.max()) if taken is not None and len(taken) else 0
     trunk = trunk_thickness(arr)
+    refused = [np.asarray(r, bool) for r in (refused or ()) if r is not None and np.asarray(r, bool).any()]
+
+    def found_before(mask: np.ndarray) -> bool:
+        """The region holds most of a part whose cut was refused before."""
+        return any(int((mask & r).sum()) > 0.5 * int(r.sum()) for r in refused)
+    rmesh = None
     for sel, c, _ext in seeds:
         if (ids[sel] > 0).mean() > 0.5:
             continue                                  # already inside a part found before
-        nk = neck_region(arr, sel, body=~far_lo, t_body=trunk)
+        if refused and (found_before(sel) or any(int((sel & r).sum()) > 0.5 * int(sel.sum()) for r in refused)):
+            continue                                  # a part whose cut was refused: kept by its own row
+        if rmesh is None:                             # (once, for every seed)
+            rmesh = rings.Mesh.of(arr)
+            if terminals is None:
+                terminals = rings.limb_ends(arr)
+        nk = neck_region(arr, sel, body=~far_lo, t_body=trunk, terminals=terminals, rmesh=rmesh)
+        if nk is not None and refused and found_before(nk["mask"]):
+            continue                                  # (grown into it from the side)
         if nk is None or not nk["ok"]:
+            why = nk["why"] if nk else "not thinner than the body"
+            if nk is not None and nk["why"] in rings.NOT_A_PART and has_twin(arr, nk["mask"], nk["thickness"]):
+                joined = int((nk.get("verdict") or {}).get("metrics", {}).get("loops", 1))
+                if joined <= 1:
+                    if report is not None:            # a limb in another pose, not a part
+                        report.append(("pair", c, "differs from its twin: the chosen side is used"))
+                    continue
+                why = rings.WHY_PLACES.format(joined)  # (why it is not a pair: its shape differs)
             if report is not None:
-                report.append(("kept", c, nk["why"] if nk else "not thinner than the body"))
+                report.append(("kept", c, why))
             continue
         if has_twin(arr, nk["mask"], nk["thickness"]):
             if report is not None:

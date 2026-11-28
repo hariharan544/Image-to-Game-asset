@@ -2015,9 +2015,13 @@ def extra_arms(k: Kit, drop: float = 0.17, reach: float = 0.92, name: str = "arm
                     path=[tuple(root)] + arm[1:] + [tip], group=name, shape=(drop, reach))
 
 
-def weapon(k: Kit, side: str = "r", point: str = "out", length: float = 0.75, name: str = "sword") -> None:
+def weapon(k: Kit, side: str = "r", point: str = "out", length: float = 0.75, name: str = "sword",
+           through: bool = False) -> None:
     """A sword fused into the hand (humanoid): grip through the fist, guard, blade. point "out"
-    (along the arm: it moves the T-pose hand extent), "up", "down" or "forward"."""
+    (along the arm: it moves the T-pose hand extent), "up", "down" or "forward". through: the
+    grip runs on out of the other side of the fist to a pommel, so the sword passes through
+    the hand (off: the grip ends inside the fist; meant for "up", "down" and "forward": pointing
+    out, the other side of the fist is the wrist)."""
     x = 1 if side == "l" else -1
     nm = f"{name}_{side}"
     hc, hd, _tip = k.anchor["hand"][side]
@@ -2026,6 +2030,9 @@ def weapon(k: Kit, side: str = "r", point: str = "out", length: float = 0.75, na
     w = np.array([0, 0, 1.0]) if point in ("out", "forward") else np.array([0, -1.0, 0])
     nrm = _unit(np.cross(d, w))
     k.tube(nm, hc, hc + d * 0.10, 0.017)                                 # grip (out of the fist on one side)
+    if through:                                                          # ... and out of the other, to a pommel
+        k.tube(nm, hc - d * 0.09, hc, 0.017)
+        k.ball(nm, hc - d * 0.095, 1.0, (0.026, 0.026, 0.026))
     k.ball(nm, hc + d * 0.11, 1.0, (0.085, 0.013, 0.018), rot=np.stack([w, d, nrm], axis=1))   # guard
     s0, s1 = 0.12, 0.12 + length
     outline = [(s0, -0.026), (s1 - 0.07, -0.024), (s1, 0.0), (s1 - 0.07, 0.024), (s0, 0.026)]
@@ -2446,9 +2453,11 @@ def quadruped(voxel: float = 0.008, scale: float = 1.0, shells: int = 0, tail: b
 
 
 def weapon_in_hand(voxel: float = 0.008, scale: float = 1.0, shells: int = 0, side: str = "r", point: str = "out",
-                   length: float = 0.75, reset: bool = True, **opts):
-    """12. A sword fused into one hand; pointing out it moves the T-pose hand extent."""
-    return compose("weapon_in_hand", "humanoid", [("weapon", dict(side=side, point=point, length=length))],
+                   length: float = 0.75, reset: bool = True, through: bool = False, **opts):
+    """12. A sword fused into one hand; pointing out it moves the T-pose hand extent. through:
+    its grip passes through the fist to a pommel on the other side."""
+    return compose("weapon_in_hand", "humanoid", [("weapon", dict(side=side, point=point, length=length,
+                                                                   through=through))],
                    voxel, scale, shells, reset, notes="A weapon fused to a hand: a prop on the hand bone.", **opts)
 
 

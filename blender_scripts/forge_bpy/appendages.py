@@ -91,13 +91,14 @@ def _components(n: int, a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def find(V: np.ndarray, edges: np.ndarray, J: dict, segments: int = 5, min_share: float = 0.002,
-         arr=None) -> list:
+         arr=None, terminals=None) -> list:
     """Appendages as [{"name", "kind", "chain": [(x,y,z)...], "verts": n}] sorted by size.
 
     With `arr` (parts.MeshArrays in the same space as V) every candidate is grown over the
     surface to its neck and measured on its whole shape by thickness: the distance to a
     guessed bone only says that something sticks out (on a round cartoon body it swallows
-    most of a horn), never where the part ends or how thick it is."""
+    most of a horn), never where the part ends or how thick it is. `terminals`: the limb ends
+    a cut may never take (rings.limb_ends; worked out here when not given)."""
     g, top = V[:, 2].min(), V[:, 2].max()
     H = max(top - g, 1e-6)
     segs = _segments(J)
@@ -139,7 +140,7 @@ def find(V: np.ndarray, edges: np.ndarray, J: dict, segments: int = 5, min_share
         spine = np.array([segs[i][2].startswith(("pelvis", "spine", "chest", "neck", "head")) for i in range(len(segs))])
         on_spine = spine[which] & ~far
         trunk = 2.0 * float(np.median(local[on_spine])) if on_spine.any() else None
-        for info in grow_parts(arr, seeds, body=~far, t_body=trunk):   # all together: touching parts stop at each other
+        for info in grow_parts(arr, seeds, body=~far, t_body=trunk, terminals=terminals):   # all together: touching parts stop at each other
             if info is not None:                # (None: as thick as the body around: not a part)
                 grown.append((list(np.nonzero(info["mask"])[0]), info))
     else:
@@ -290,8 +291,8 @@ def plain_name(name) -> str:
     return f"{first}{side_w}{word}"
 
 
-def from_object(obj, J: dict, segments: int = 5, grow: bool = True) -> list:
+def from_object(obj, J: dict, segments: int = 5, grow: bool = True, terminals=None) -> list:
     from .parts import MeshArrays
     arr = MeshArrays(obj.data)
     arr.to_world(np.array(obj.matrix_world))      # measure in world space, sizes included
-    return find(arr.co, arr.ev, J, segments, arr=arr if grow else None)
+    return find(arr.co, arr.ev, J, segments, arr=arr if grow else None, terminals=terminals)
