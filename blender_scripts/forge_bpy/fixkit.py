@@ -11,20 +11,27 @@ the panel and the operator come later (docs/plan/DESIGN_fix_tools.md, F2-F10):
     the mirrored body, the whole original at a weld band and in fallbacks, or its own cut-off
     part), with the same lookup rules as Step 4's fit (facing, reach, a ray that runs on down a
     groove stands for nothing). Whole-part trees are built once and cached; per patch, cropped
-    trees of the original round it.
+    trees of the original round it (every polygon that comes near, by its extent; a lookup the
+    crop cannot answer for sure goes to the whole tree, so a crop never changes an answer).
+    The original's normal at a point is averaged over its facets within a small disc, so the
+    bend and fold tests move smoothly with the point (the same findings at any scale).
   - diagnose(bm, patch, target): what is wrong in a patch (design 4.4): defects, dents and
     bumps, folds, a crease of the original cut across by big faces, bends in the wrong place,
     needles, long faces, flat corners, poles on a crease, density jumps, and the painted-full-
     red annotation.
   - verify(before, after, patch, target, ...): the one gate every tool passes (G1-G7), against
     the state before the fix and against Step 4's own result (FORGE_fixbase_<part>), so ten
-    small fixes in one place cannot drift.
-  - Transaction: a fix runs on a copy of the edit mesh with stable ids (forge_id); a fix that
-    passes is written back into the edit mesh without leaving Edit Mode; one that does not
-    leaves the mesh bit for bit as it was.
+    small fixes in one place cannot drift. Each face is compared with itself before (forge_was:
+    the same points, moved or not) for its area; corners are signed, so a caved-in face is
+    seen; a gap is judged over a float-noise floor.
+  - Transaction: a fix runs on a copy of the edit mesh with stable ids (forge_id: unchanged;
+    forge_was: the element it continues); a fix that passes is written back into the edit mesh
+    without leaving Edit Mode; one that does not leaves the mesh bit for bit as it was.
   - sync(ob), bm_arrays(bm): Edit Mode reads. In Edit Mode the Mesh datablock keeps the mesh
-    as it was when Edit Mode was entered: everything here reads the edit bmesh directly, or
-    calls sync(ob) (ob.update_from_editmode()) before a copy, a fingerprint or a hash.
+    as it was when Edit Mode was entered (and its attribute data reads empty): everything here
+    reads the edit bmesh - written to a temporary Mesh and read with foreach_get (_Written), so
+    every record of every data type is read, fast - or calls sync(ob)
+    (ob.update_from_editmode()) before a copy, a fingerprint or a hash.
   - The undo stack: Undo last fix / Undo all fixes restore into the edit mesh bit-exact, in
     Edit Mode.
 
@@ -44,6 +51,9 @@ Entry points for the later pieces (as defined below):
       target.local(points_low, radius) -> Target   # cropped trees round a patch (CROP x e_loc)
       target.surface(p, n, src, e) / project(P, N, S, E) -> (points, normals, found)
       target.nearest(p, src, reach) / ray(p, d, src, reach) -> Hit(co, no, index, dist) | None
+      target.normal_at(p, src, radius, reach) -> the original's normal there, smoothed
+      many points at once: nearest_many / ray_many / surface_many -> Hits (arrays),
+          normal_at_many -> (normals, found)
       target.crease_points(centres, radius, e, src) -> {"co", "no", "dir", "edge"}
   F2 tools (Snap, Smooth, the Auto fix ladder)
       run_fix(ob, patch, target, tool, goal=Goal(...), base=None) -> Verdict
@@ -51,8 +61,9 @@ Entry points for the later pieces (as defined below):
       or by hand: tx = Transaction(ob); tx.work (forge_id on points and faces), tx.before_geo(),
           tx.work_geo(); verify(before, after, patch, target, base=base_geo(ob), goal) ->
           Verdict(.ok, .failed, .rows, .measures); tx.commit() / tx.abort()
-      sort_new(bm) after a topology op (old elements by forge_id, new ones by place)
-      diagnose(geo_or_bm, patch, target, kinds=None, crease=None, faces=None, e=None) -> [Finding]
+      sort_new(bm, tx.places) after a topology op (old elements by forge_id, new ones by place)
+      diagnose(geo_or_bm, patch, target, kinds=None, crease=None, faces=None, e=None, gaps=None)
+          -> [Finding]
       face_gaps(geo, faces, target), fit_gap(geo, faces, target), counts(findings)
   F3 panel and operator
       Patch.rows, Verdict.rows, Finding.words (every row at most 44 characters), RED_ADVICE,
@@ -85,9 +96,12 @@ CREASE_ATTR = density.CREASE_ATTR    # EDGE BOOL: carve's and Follow crease's li
 MADE_ATTR = "forge_made"             # FACE INT: 0 has an original under it, 1 face kit, 2 another builder
 KEEP_ATTR = "forge_fix_keep"         # FACE INT: 1 = kept as it is by the director
 FIX_ATTR = "forge_fix"               # FACE INT: id of the fix that last made or changed the face
-ID_LAYER = "forge_id"                # POINT / FACE INT on a work copy: index + 1 (0 = made by the op)
-# (forge_made and forge_fix_keep are 32-bit: bmesh's Python API reads no 8-bit layer. A mesh that
-# carries them as INT8 or BOOLEAN is read from the synced Mesh instead.)
+ID_LAYER = "forge_id"                # POINT / FACE INT on a work copy: index + 1 (0 = made or changed by the op)
+WAS_LAYER = "forge_was"              # POINT / FACE INT on a work copy: the element it continues - the same
+                                     # point, or the same face on the same points - moved or not (0 = made)
+# (Every record is read through a temporary Mesh the bmesh is written to, so forge_made and
+# forge_fix_keep may be INT, INT8 or BOOLEAN - bmesh's Python API reads no 8-bit layer, and in
+# Edit Mode the Mesh's own attribute data is empty - in Edit Mode as out of it.)
 
 UNDO_PREFIX = "FORGE_fixundo_"       # FORGE_fixundo_<part>_<k>: the low before fix k (fake user)
 BASE_PREFIX = "FORGE_fixbase_"       # FORGE_fixbase_<part>: the low exactly as Step 4 left it
@@ -117,8 +131,15 @@ BEND = 20.0              # deg: a low edge bending this much ...
 BEND_HALF = 1.0 / 8.0    # ... where the original turns less than half as much across +- e/8
 FOLD_DIHEDRAL = 100.0    # deg: a dihedral over this where the original turns less than FOLD_TURN is a fold
 FOLD_TURN = 45.0
-FIT_GROWTH = 1.02        # G4: the both-ways gap at most this x the base region's and x before
-AREA_FLOOR = 0.3         # G6: no face under this x its own area before
+SMOOTH = 0.5             # the original's normal under a point: its facets' normals averaged over a disc
+                         # of this x the half width of the test it is for, round the foot (so a point
+                         # on a facet border, or over a groove, does not jump to one facet: the
+                         # measure moves smoothly with the point)
+FIT_GROWTH = 1.02        # G4: the both-ways gap at most this x the base region's and x before ...
+FIT_FLOOR = 0.01         # ... + this x tol (a gap of float noise, where the low lies on the original, is no gap)
+AREA_FLOOR = 0.3         # G6: no face under this x its own area before (the same face, by its points)
+REFLEX = 181.0           # deg: a corner over this is turned inwards: a caved-in face (a straight corner,
+                         # 180 give or take the floats' last bits - a point on a side - is not)
 FULL_RED = 4.0           # Quad Remesher's full red: edges 4x shorter (16x the quads)
 RED_SHARE = 0.9          # painted full red: a factor at least this share of full red
 PANEL_WIDTH = 44         # every row for the director at most this many characters
@@ -175,17 +196,39 @@ def edit_bmesh(ob):
     return bmesh.from_edit_mesh(ob.data)
 
 
+class _Written:
+    """The bmesh written to a temporary Mesh (to_mesh keeps every element's order and every
+    attribute of every type; about 2 ms per 20k faces), for foreach_get reads - also of the edit
+    bmesh in Edit Mode, where the Mesh's own attribute data is empty. Removed on exit."""
+
+    def __init__(self, bm):
+        self.bm = bm
+        self.me = None
+
+    def __enter__(self):
+        self.me = bpy.data.meshes.new("forge_fix_read")
+        try:
+            self.bm.to_mesh(self.me)
+        except BaseException:
+            bpy.data.meshes.remove(self.me)       # (no temporary mesh is ever left behind)
+            self.me = None
+            raise
+        return self.me
+
+    def __exit__(self, et, ev, tb):
+        if self.me is not None:
+            bpy.data.meshes.remove(self.me)
+            self.me = None
+        return False
+
+
 def bm_arrays(bm) -> tuple:
     """The bmesh in density._mesh_arrays' layout, in its own order: coordinates (float32 (n, 3)),
     edges (int32 (m, 2)), each face's corner count and the corners (from each face's first
     loop). density.hash_arrays of these equals density.exact_hash of the Mesh the bmesh is
-    written to."""
-    bm.verts.index_update()
-    co = np.array([v.co[:] for v in bm.verts], np.float32).reshape(-1, 3)
-    ev = np.array([(e.verts[0].index, e.verts[1].index) for e in bm.edges], np.int32).reshape(-1, 2)
-    lt = np.array([len(f.loops) for f in bm.faces], np.int32)
-    lv = np.array([lp.vert.index for f in bm.faces for lp in f.loops], np.int32)
-    return co, ev, lt, lv
+    written to (it is read from exactly that Mesh)."""
+    with _Written(bm) as me:
+        return density._mesh_arrays(me)
 
 
 def bm_hash(bm) -> str:
@@ -210,56 +253,157 @@ def mesh_fingerprint(ob, ordered: bool = True) -> tuple:
 # ----------------------------------------------------------------------------- stable ids
 
 def stamp_ids(bm) -> None:
-    """forge_id on every vertex and face: its index + 1 (an element an op makes gets 0)."""
+    """forge_id and forge_was on every vertex and face: its index + 1 (an element an op makes
+    gets 0 from mark_new)."""
     for seq in (bm.verts, bm.faces):
-        lay = seq.layers.int.get(ID_LAYER) or seq.layers.int.new(ID_LAYER)
+        for name in (ID_LAYER, WAS_LAYER):
+            if seq.layers.int.get(name) is None:
+                seq.layers.int.new(name)
+        idl, wl = seq.layers.int.get(ID_LAYER), seq.layers.int.get(WAS_LAYER)
         seq.index_update()
         for el in seq:
-            el[lay] = el.index + 1
+            el[idl] = el[wl] = el.index + 1
+
+
+def _layer_ids(seq, name) -> np.ndarray | None:
+    lay = seq.layers.int.get(name)
+    if lay is None:
+        return None
+    return np.fromiter((el[lay] for el in seq), np.int64, len(seq))
+
+
+def _by_ids(ids: np.ndarray, vals: np.ndarray, fill) -> np.ndarray:
+    """An array indexed by id: vals at each id, `fill` elsewhere (ids are small: index + 1)."""
+    top = int(ids.max()) + 1 if len(ids) else 1
+    out = np.full((top,) + vals.shape[1:], fill, vals.dtype)
+    ok = ids > 0
+    out[ids[ok]] = vals[ok]
+    return out
 
 
 def id_places(bm) -> dict:
     """Where each stamped element is now: a point's exact coordinates, a face's corner ids in
-    order. Taken right after stamp_ids; mark_new compares with it."""
-    vl, fl = bm.verts.layers.int.get(ID_LAYER), bm.faces.layers.int.get(ID_LAYER)
-    return {"v": {v[vl]: tuple(v.co) for v in bm.verts},
-            "f": {f[fl]: tuple(lp.vert[vl] for lp in f.loops) for f in bm.faces}}
+    order (arrays indexed by forge_id). Taken right after stamp_ids; mark_new compares with it."""
+    with _Written(bm) as me:
+        co, _ev, lt, lv = density._mesh_arrays(me)
+    vid, fid = _layer_ids(bm.verts, ID_LAYER), _layer_ids(bm.faces, ID_LAYER)
+    lt = lt.astype(np.int64)
+    corner = vid[lv.astype(np.int64)] if len(lv) else np.zeros(0, np.int64)
+    start = np.cumsum(lt) - lt
+    return {"co": _by_ids(vid, co.astype(np.float32), np.nan), "lt": _by_ids(fid, lt, -1),
+            "ls": _by_ids(fid, start, 0), "lv": corner}
+
+
+def _cyclic(t: tuple) -> tuple:
+    """A face's corners from its lowest one, in its own order (the same face whatever loop it
+    starts from)."""
+    if not t:
+        return t
+    i = t.index(min(t))
+    return t[i:] + t[:i]
+
+
+def _first_of(mask: np.ndarray, ids: np.ndarray) -> np.ndarray:
+    """Of the elements in `mask`, the first carrying each id (a mask)."""
+    idx = np.flatnonzero(mask)
+    out = np.zeros(len(mask), bool)
+    if len(idx):
+        _u, first = np.unique(ids[idx], return_index=True)
+        out[idx[first]] = True
+    return out
+
+
+def _at_place(places: dict, ids: np.ndarray, co: np.ndarray) -> np.ndarray:
+    pco = places["co"]
+    ok = (ids > 0) & (ids < len(pco))
+    out = np.zeros(len(ids), bool)
+    if ok.any():
+        out[ok] = np.all(co[ok] == pco[ids[ok]], axis=1)
+    return out
+
+
+def _same_corners(places: dict, owner_ids: np.ndarray, corner_ids: np.ndarray, lt: np.ndarray,
+                  ls: np.ndarray, cyclic: bool) -> np.ndarray:
+    """Per face: are its corners (corner_ids, by face lt / ls) those of face owner_ids[f] when
+    stamped, in the same order (cyclic: from any corner)?"""
+    plt, pls, plv = places["lt"], places["ls"], places["lv"]
+    out = np.zeros(len(owner_ids), bool)
+    ok = (owner_ids > 0) & (owner_ids < len(plt))
+    ok[ok] &= plt[owner_ids[ok]] == lt[ok]
+    f = np.flatnonzero(ok)
+    if not len(f):
+        return out
+    cnt = lt[f]
+    off = np.arange(int(cnt.sum())) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+    now = corner_ids[np.repeat(ls[f], cnt) + off]
+    old = plv[np.repeat(pls[owner_ids[f]], cnt) + off]
+    eq = np.ones(len(f), bool)
+    if len(now):
+        eq = np.logical_and.reduceat(now == old, np.cumsum(cnt) - cnt)
+    out[f] = eq
+    if cyclic:
+        for j in np.flatnonzero(~eq).tolist():           # (a face that starts from another corner)
+            fi, k = int(f[j]), int(owner_ids[f[j]])
+            a = tuple(corner_ids[ls[fi]:ls[fi] + lt[fi]].tolist())
+            b = tuple(plv[pls[k]:pls[k] + plt[k]].tolist())
+            out[fi] = _cyclic(a) == _cyclic(b)
+    return out
 
 
 def mark_new(bm, places: dict) -> int:
-    """After a bmesh op: forge_id 0 on every element the op made or changed. Ops copy custom
-    data into what they make (subdivide_edges gives a new point a neighbour's value, R2), so a
-    copied id is not proof of an old element: a point keeps its id only if it is the first one
-    carrying it that sits exactly where that point was, a face only if its corners are the same
-    points in the same order. Returns how many were marked new."""
-    vl, fl = bm.verts.layers.int.get(ID_LAYER), bm.faces.layers.int.get(ID_LAYER)
-    n = 0
-    seen = set()
-    for v in bm.verts:
-        k = v[vl]
-        if k and k not in seen and places["v"].get(k) == tuple(v.co):
-            seen.add(k)
+    """After a bmesh op: forge_id 0 on every element the op made or changed, forge_was 0 on
+    every element it made. Ops copy custom data into what they make (subdivide_edges gives a new
+    point a neighbour's value, R2), so a copied value is not proof of an old element.
+
+    forge_id (unchanged, bit for bit): a point keeps it only if it is the first one carrying it
+    that sits exactly where that point was, a face only if its corners are the same points in
+    the same order (by forge_id: a face with a moved corner is changed).
+    forge_was (the same element, moved or not): a point keeps it if it is the only one carrying
+    it, or of several the first exactly where that point was; a face if its corners, by
+    forge_was, are the old face's points in the same turn (from any corner), and it is the
+    first so. So the gate can compare a face a move-only fix changed with itself before (its
+    area, its corners). Running it again changes nothing. Returns how many were marked new or
+    changed."""
+    with _Written(bm) as me:
+        co, _ev, lt, lv = density._mesh_arrays(me)
+    lt, lv = lt.astype(np.int64), lv.astype(np.int64)
+    ls = np.cumsum(lt) - lt
+    vid, vw = _layer_ids(bm.verts, ID_LAYER), _layer_ids(bm.verts, WAS_LAYER)
+    fid, fw = _layer_ids(bm.faces, ID_LAYER), _layer_ids(bm.faces, WAS_LAYER)
+    if vid is None:
+        return 0                                   # (not stamped: nothing to tell apart)
+    zero = {}
+    keep = _first_of(_at_place(places, vid, co), vid)
+    zero["v", ID_LAYER] = np.flatnonzero((vid > 0) & ~keep)
+    vid = np.where(keep, vid, 0)
+    if vw is not None:
+        cnt = np.bincount(vw[vw > 0], minlength=int(vw.max()) + 1 if len(vw) else 1)
+        keep = (vw > 0) & ((cnt[vw] == 1) | _first_of(_at_place(places, vw, co), vw))
+        zero["v", WAS_LAYER] = np.flatnonzero((vw > 0) & ~keep)
+        vw = np.where(keep, vw, 0)
+    if fid is not None:
+        keep = _first_of(_same_corners(places, fid, vid[lv] if len(lv) else lv, lt, ls, False), fid)
+        zero["f", ID_LAYER] = np.flatnonzero((fid > 0) & ~keep)
+    if fw is not None and vw is not None:
+        keep = _first_of(_same_corners(places, fw, vw[lv] if len(lv) else lv, lt, ls, True), fw)
+        zero["f", WAS_LAYER] = np.flatnonzero((fw > 0) & ~keep)
+    for (dom, name), idx in zero.items():
+        if not len(idx):
             continue
-        if k:
-            v[vl] = 0
-            n += 1
-    seen = set()
-    for f in bm.faces:
-        k = f[fl]
-        if k and k not in seen and places["f"].get(k) == tuple(lp.vert[vl] for lp in f.loops):
-            seen.add(k)
-            continue
-        if k:
-            f[fl] = 0
-            n += 1
-    return n
+        seq = bm.verts if dom == "v" else bm.faces
+        seq.ensure_lookup_table()
+        lay = seq.layers.int.get(name)
+        for i in idx.tolist():
+            seq[i][lay] = 0
+    return int(len(zero.get(("v", ID_LAYER), ())) + len(zero.get(("f", ID_LAYER), ())))
 
 
 def drop_ids(bm) -> None:
     for seq in (bm.verts, bm.faces):
-        lay = seq.layers.int.get(ID_LAYER)
-        if lay is not None:
-            seq.layers.int.remove(lay)
+        for name in (ID_LAYER, WAS_LAYER):
+            lay = seq.layers.int.get(name)
+            if lay is not None:
+                seq.layers.int.remove(lay)
 
 
 def _place_step(bm) -> float:
@@ -306,91 +450,186 @@ def sort_new(bm, places: dict | None = None) -> None:
 
 # ----------------------------------------------------------------------------- the low as arrays
 
+class _Rows:
+    """A list of lists kept flat (each row's values one after another): rows[i] is a list,
+    made when asked for - a fix reads the rows round its patch, not all of them."""
+
+    __slots__ = ("_s", "_v")
+
+    def __init__(self, vals: list, starts: list):
+        self._v, self._s = vals, starts
+
+    def __getitem__(self, i):
+        return self._v[self._s[i]:self._s[i + 1]]
+
+    def __len__(self):
+        return len(self._s) - 1
+
+    def __iter__(self):
+        v, s = self._v, self._s
+        for i in range(len(s) - 1):
+            yield v[s[i]:s[i + 1]]
+
+
+def _grouped(keys: np.ndarray, vals: np.ndarray, n: int) -> _Rows:
+    """For each key 0..n-1: its values, ascending."""
+    order = np.lexsort((vals, keys))
+    starts = np.concatenate([[0], np.cumsum(np.bincount(keys, minlength=n))])
+    return _Rows(vals[order].tolist(), starts.tolist())
+
+
 class Geo:
     """A read of a bmesh (the edit mesh or a work copy) for measuring: coordinates (float64 of
     the float32 points), faces, edges, the records (fit source, crease edges, made and kept
-    faces) and stable ids (forge_id where stamped, else index + 1). Built in one pass, in mesh
-    order; holds no bmesh element."""
+    faces) and stable ids (forge_id where stamped, else index + 1; was_vid / was_fid: forge_was,
+    the element each continues, moved or not). Read in one pass through a temporary Mesh the
+    bmesh is written to (foreach_get, in mesh order), so a record of any data type is read, in
+    Edit Mode too; holds no bmesh element.
+
+    Per face, as flat arrays over the corners (lt: corner count, ls: first corner, lv: the
+    points, le: the edges): side lengths, corner angles (signed against the face's normal: a
+    corner turned inwards reads over 180 deg), areas, normals and centres - each computed once."""
 
     def __init__(self, bm, me=None):
         bm.verts.index_update()
         bm.edges.index_update()
         bm.faces.index_update()
-        self.co = np.array([v.co[:] for v in bm.verts], np.float32).astype(np.float64).reshape(-1, 3)
-        n = len(self.co)
+        with _Written(bm) as tm:
+            self._read(tm)
+        n, m = len(self.co), len(self.lt)
         vl, fl = bm.verts.layers.int.get(ID_LAYER), bm.faces.layers.int.get(ID_LAYER)
-        self.vid = np.array([v[vl] for v in bm.verts] if vl is not None else np.arange(1, n + 1), np.int64)
-        self.faces = [tuple(lp.vert.index for lp in f.loops) for f in bm.faces]
-        m = len(self.faces)
-        self.fid = np.array([f[fl] for f in bm.faces] if fl is not None else np.arange(1, m + 1), np.int64)
-        self.edges = np.array([(e.verts[0].index, e.verts[1].index) for e in bm.edges], np.int64).reshape(-1, 2)
-        self.edge_faces = [[f.index for f in e.link_faces] for e in bm.edges]
-        self.face_edges = [[lp.edge.index for lp in f.loops] for f in bm.faces]
-        fit = bm.verts.layers.int.get(FIT_ATTR)
-        self.has_fit = fit is not None
-        # (a low made before Step 4 wrote the record is read as fitted to the whole original)
-        self.fit = np.array([v[fit] for v in bm.verts], np.int64) if fit is not None else np.full(n, 2, np.int64)
-        cr = bm.edges.layers.bool.get(CREASE_ATTR)
-        self.crease = np.array([e[cr] for e in bm.edges], bool) if cr is not None else np.zeros(len(self.edges), bool)
-        self.made = self._face_flag(bm, MADE_ATTR, me)
-        self.keep = self._face_flag(bm, KEEP_ATTR, me)
+        vw, fw = bm.verts.layers.int.get(WAS_LAYER), bm.faces.layers.int.get(WAS_LAYER)
+        # (forge_id is read from the bmesh: to_mesh writes one of two layers of the same name)
+        self.vid = np.array([v[vl] for v in bm.verts], np.int64) if vl is not None else np.arange(1, n + 1)
+        self.fid = np.array([f[fl] for f in bm.faces], np.int64) if fl is not None else np.arange(1, m + 1)
+        self.was_vid = np.array([v[vw] for v in bm.verts], np.int64) if vw is not None else self.vid.copy()
+        self.was_fid = np.array([f[fw] for f in bm.faces], np.int64) if fw is not None else self.fid.copy()
         self.select_mode = set(bm.select_mode)
-        self.vsel = np.array([v.select for v in bm.verts], bool)
-        self.esel = np.array([e.select for e in bm.edges], bool)
-        self.fsel = np.array([f.select for f in bm.faces], bool)
-        self.vert_faces: list = [[] for _ in range(n)]
-        for fi, f in enumerate(self.faces):
-            for v in f:
-                self.vert_faces[v].append(fi)
-        self.vert_edges: list = [[] for _ in range(n)]
-        for ei, (a, b) in enumerate(self.edges):
-            self.vert_edges[a].append(ei)
-            self.vert_edges[b].append(ei)
-        self.edge_index = {(int(min(a, b)), int(max(a, b))): i for i, (a, b) in enumerate(self.edges)}
         mins = self.co.min(axis=0) if n else np.zeros(3)
         maxs = self.co.max(axis=0) if n else np.zeros(3)
         self.size = float(np.linalg.norm(maxs - mins)) or 1.0
         self.tol = TOL_REL * self.size
         self._normals = None
+        self._areas = None
+        self._angles = None
+        self._sides = None
+        self._centres = None
+        self._edge_index = None
 
-    def _face_flag(self, bm, name, me) -> np.ndarray:
-        m = len(self.faces)
-        lay = bm.faces.layers.int.get(name)
-        if lay is not None:
-            return np.array([f[lay] != 0 for f in bm.faces], bool)
-        if me is not None:                       # (an 8-bit or boolean record: from the synced Mesh)
-            a = me.attributes.get(name)
-            if a is not None and a.domain == "FACE" and len(a.data) == m:
-                vals = np.zeros(m, np.int32 if a.data_type != "BOOLEAN" else bool)
-                a.data.foreach_get("value", vals)
-                return vals != 0
-        return np.zeros(m, bool)
+    def _read(self, me) -> None:
+        nv, ne, nf, nl = len(me.vertices), len(me.edges), len(me.polygons), len(me.loops)
+        co = np.empty(nv * 3, np.float32)
+        me.vertices.foreach_get("co", co)
+        self.co = co.reshape(-1, 3).astype(np.float64)
+        ev = np.empty(ne * 2, np.int32)
+        me.edges.foreach_get("vertices", ev)
+        self.edges = ev.reshape(-1, 2).astype(np.int64)
+        self.ls = np.empty(nf, np.int32)
+        me.polygons.foreach_get("loop_start", self.ls)
+        self.lt = np.empty(nf, np.int32)
+        me.polygons.foreach_get("loop_total", self.lt)
+        self.ls, self.lt = self.ls.astype(np.int64), self.lt.astype(np.int64)
+        self.lv = np.empty(nl, np.int32)
+        me.loops.foreach_get("vertex_index", self.lv)
+        self.le = np.empty(nl, np.int32)
+        me.loops.foreach_get("edge_index", self.le)
+        self.lv, self.le = self.lv.astype(np.int64), self.le.astype(np.int64)
+        self.lf = np.repeat(np.arange(nf, dtype=np.int64), self.lt)        # each corner's face
+        off = np.arange(nl, dtype=np.int64) - np.repeat(self.ls, self.lt)
+        tot = np.repeat(self.lt, self.lt)
+        start = np.repeat(self.ls, self.lt)
+        self.nxt = start + (off + 1) % np.maximum(tot, 1)                  # the next corner round its face
+        self.prv = start + (off - 1) % np.maximum(tot, 1)
+        LV, LS, LT = self.lv.tolist(), self.ls.tolist(), self.lt.tolist()
+        self.faces = [tuple(LV[s:s + t]) for s, t in zip(LS, LT)]
+        self.face_edges = _Rows(self.le.tolist(), LS + [nl])
+        # each point's faces, each edge's faces, each point's edges: ascending (grouped by sorting)
+        self.vert_faces = _grouped(self.lv, self.lf, nv)
+        self.edge_faces = _grouped(self.le, self.lf, ne)
+        ei = np.arange(ne, dtype=np.int64)
+        self.vert_edges = _grouped(self.edges.T.ravel(), np.concatenate([ei, ei]), nv)
+        att = {(a.name, a.domain): a for a in me.attributes}
 
-    # -- per face
-    def face_normal(self, fi) -> np.ndarray:
-        P = self.co[list(self.faces[fi])]
-        n = np.zeros(3)
-        for a, b in zip(P, np.roll(P, -1, axis=0)):
-            n += np.cross(a, b)
-        ln = float(np.linalg.norm(n))
-        return n / ln if ln > 0 else n
+        def read(name, domain, count, dtype):
+            a = att.get((name, domain))
+            if a is None or a.data_type not in ("INT", "INT8", "BOOLEAN", "FLOAT") or len(a.data) != count:
+                return None
+            out = np.zeros(count, {"INT": np.int32, "INT8": np.int8, "BOOLEAN": bool, "FLOAT": np.float32}[a.data_type])
+            if count:
+                a.data.foreach_get("value", out)
+            return out.astype(dtype)
+        fit = read(FIT_ATTR, "POINT", nv, np.int64)
+        self.has_fit = fit is not None
+        # (a low made before Step 4 wrote the record is read as fitted to the whole original)
+        self.fit = fit if fit is not None else np.full(nv, density.FIT_WHOLE, np.int64)
+        cr = read(CREASE_ATTR, "EDGE", ne, bool)
+        self.crease = cr if cr is not None else np.zeros(ne, bool)
+        made = read(MADE_ATTR, "FACE", nf, np.float64)
+        keep = read(KEEP_ATTR, "FACE", nf, np.float64)
+        self.made = made != 0 if made is not None else np.zeros(nf, bool)
+        self.keep = keep != 0 if keep is not None else np.zeros(nf, bool)
+        for key, name, dom, count in (("vsel", ".select_vert", "POINT", nv), ("esel", ".select_edge", "EDGE", ne),
+                                      ("fsel", ".select_poly", "FACE", nf)):
+            s = read(name, dom, count, bool)
+            setattr(self, key, s if s is not None else np.zeros(count, bool))
+
+    # -- per face, all faces at once (computed once)
+    def _newell(self) -> np.ndarray:
+        if not len(self.lt):
+            return np.zeros((0, 3))
+        return np.add.reduceat(np.cross(self.co[self.lv], self.co[self.lv[self.nxt]]), self.ls, axis=0)
 
     @property
     def normals(self) -> np.ndarray:
-        """Unit normal of every face (Newell's sum, all faces at once)."""
+        """Unit normal of every face (Newell's sum)."""
         if self._normals is None:
-            lt = np.array([len(f) for f in self.faces], np.int64)
-            if not len(lt):
-                self._normals = np.zeros((0, 3))
-                return self._normals
-            lv = np.fromiter((v for f in self.faces for v in f), np.int64, int(lt.sum()))
-            ls = np.cumsum(lt) - lt
-            nxt = np.arange(1, len(lv) + 1)
-            nxt[ls + lt - 1] = ls
-            n = np.add.reduceat(np.cross(self.co[lv], self.co[lv[nxt]]), ls, axis=0)
+            n = self._newell()
             ln = np.linalg.norm(n, axis=1, keepdims=True)
             self._normals = np.where(ln > 0, n / np.where(ln > 0, ln, 1.0), 0.0)
+            self._areas = 0.5 * ln[:, 0] if len(ln) else np.zeros(0)
         return self._normals
+
+    @property
+    def areas(self) -> np.ndarray:
+        if self._areas is None:
+            _ = self.normals
+        return self._areas
+
+    @property
+    def sides(self) -> np.ndarray:
+        """Per corner: the length of the side from it to the next corner."""
+        if self._sides is None:
+            self._sides = np.linalg.norm(self.co[self.lv] - self.co[self.lv[self.nxt]], axis=1)
+        return self._sides
+
+    @property
+    def angles(self) -> np.ndarray:
+        """Per corner: its angle in degrees, signed against the face's normal: a corner the
+        outline turns the other way at (a face caved in there) reads 360 minus its opening."""
+        if self._angles is None:
+            P = self.co[self.lv]
+            a = self.co[self.lv[self.prv]] - P
+            b = self.co[self.lv[self.nxt]] - P
+            cr = np.cross(a, b)
+            ang = np.degrees(np.arctan2(np.linalg.norm(cr, axis=1), (a * b).sum(axis=1)))
+            # the turn at a corner, against the face's normal: < 0 where the outline turns back
+            turn = (np.cross(-a, b) * self.normals[self.lf]).sum(axis=1)
+            ok = (np.linalg.norm(a, axis=1) > 0) & (np.linalg.norm(b, axis=1) > 0)
+            ang = np.where(turn < 0.0, 360.0 - ang, ang)
+            self._angles = np.where(ok, ang, 0.0)
+        return self._angles
+
+    @property
+    def centres(self) -> np.ndarray:
+        if self._centres is None:
+            if not len(self.lt):
+                self._centres = np.zeros((0, 3))
+            else:
+                self._centres = np.add.reduceat(self.co[self.lv], self.ls, axis=0) / self.lt[:, None]
+        return self._centres
+
+    def face_normal(self, fi) -> np.ndarray:
+        return self.normals[fi]
 
     def vertex_normals(self, verts) -> np.ndarray:
         out = np.zeros((len(verts), 3))
@@ -402,29 +641,16 @@ class Geo:
         return out
 
     def face_area(self, fi) -> float:
-        P = self.co[list(self.faces[fi])]
-        n = np.zeros(3)
-        for a, b in zip(P, np.roll(P, -1, axis=0)):
-            n += np.cross(a, b)
-        return 0.5 * float(np.linalg.norm(n))
+        return float(self.areas[fi])
 
     def corners(self, fi) -> list:
-        """Corner angles of a face, in degrees."""
-        P = self.co[list(self.faces[fi])]
-        k = len(P)
-        out = []
-        for i in range(k):
-            a, b = P[i - 1] - P[i], P[(i + 1) % k] - P[i]
-            la, lb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
-            if la <= 0 or lb <= 0:
-                out.append(0.0)
-                continue
-            out.append(math.degrees(math.acos(float(np.clip(np.dot(a, b) / (la * lb), -1.0, 1.0)))))
-        return out
+        """Corner angles of a face, in degrees (signed: a caved-in corner reads over 180)."""
+        s = int(self.ls[fi])
+        return self.angles[s:s + int(self.lt[fi])].tolist()
 
     def side_lengths(self, fi) -> np.ndarray:
-        P = self.co[list(self.faces[fi])]
-        return np.linalg.norm(P - np.roll(P, -1, axis=0), axis=1)
+        s = int(self.ls[fi])
+        return self.sides[s:s + int(self.lt[fi])]
 
     def face_ring(self, faces, rings: int = 1) -> list:
         """Faces sharing a vertex with `faces`, `rings` rings out (without `faces`)."""
@@ -443,17 +669,23 @@ class Geo:
         if getattr(self, "_kd", None) is None:
             from mathutils.kdtree import KDTree
             kd = KDTree(len(self.co))
-            for i, c in enumerate(self.co):
+            for i, c in enumerate(self.co.tolist()):
                 kd.insert(c, i)
             kd.balance()
             self._kd = kd
         return self._kd
 
     def face_by_id(self) -> dict:
-        return {int(k): i for i, k in enumerate(self.fid) if k}
+        return {int(k): i for i, k in enumerate(self.fid.tolist()) if k}
 
     def vert_by_id(self) -> dict:
-        return {int(k): i for i, k in enumerate(self.vid) if k}
+        return {int(k): i for i, k in enumerate(self.vid.tolist()) if k}
+
+    @property
+    def edge_index(self) -> dict:
+        if self._edge_index is None:
+            self._edge_index = {(min(a, b), max(a, b)): i for i, (a, b) in enumerate(self.edges.tolist())}
+        return self._edge_index
 
     def edge_of(self, a, b):
         return self.edge_index.get((min(a, b), max(a, b)))
@@ -697,6 +929,8 @@ class _Source:
         self.trees: dict = {}
         self.factors = None
         self._pn = None
+        self._pa = None
+        self._box = None
 
     def alive(self) -> bool:
         try:
@@ -716,7 +950,23 @@ class _Source:
             n = np.add.reduceat(cr, self.ls, axis=0) if len(self.ls) else np.zeros((0, 3))
             ln = np.linalg.norm(n, axis=1, keepdims=True)
             self._pn = np.where(ln > 0, n / np.where(ln > 0, ln, 1.0), 0.0)
+            self._pa = 0.5 * ln[:, 0] if len(ln) else np.zeros(0)
         return self._pn
+
+    def poly_areas(self) -> np.ndarray:
+        if self._pa is None:
+            self.poly_normals()
+        return self._pa
+
+    def poly_boxes(self) -> tuple:
+        """Each polygon's bounding box (lo (nf, 3), hi (nf, 3)), once."""
+        if self._box is None:
+            if len(self.ls):
+                P = self.co[self.lv]
+                self._box = (np.minimum.reduceat(P, self.ls, axis=0), np.maximum.reduceat(P, self.ls, axis=0))
+            else:
+                self._box = (np.zeros((0, 3)), np.zeros((0, 3)))
+        return self._box
 
     def poly_loops(self, polys: np.ndarray) -> tuple:
         """(loop indices, the polygon of each, the next loop round its polygon) of some polygons."""
@@ -791,30 +1041,33 @@ class _Source:
             bpy.data.meshes.remove(tmp)
         return tree, polys
 
-    def crop_tree(self, key, centres: np.ndarray, radius: float):
-        """A tree of the source's polygons with a corner within `radius` of the points (high
-        space), with the map back to the original's polygons. None when nothing is that near."""
-        if not len(centres):
+    def crop(self, key, centres: np.ndarray, radius: float):
+        """A cropped tree round some points (high space): every polygon of the source whose own
+        box comes within `radius` of the points' box - so every polygon within `radius` of a
+        point is in it, however big the original's faces are - with the map back to the
+        original's polygons and the points (a KD-tree, for the reach check of _Crop). None when
+        no polygon is that near."""
+        centres = np.asarray(centres, np.float64).reshape(-1, 3)
+        if not len(centres) or not len(self.ls):
             return None
         lo, hi = centres.min(axis=0) - radius, centres.max(axis=0) + radius
-        box = np.all((self.co >= lo) & (self.co <= hi), axis=1)
-        cand = np.flatnonzero(box)
-        if not len(cand):
-            return None
-        from mathutils.kdtree import KDTree
-        kd = KDTree(len(centres))
-        for i, c in enumerate(centres):
-            kd.insert(c, i)
-        kd.balance()
-        near = np.zeros(len(self.co), bool)
-        for v in cand:
-            if kd.find(self.co[v])[2] <= radius:
-                near[v] = True
-        m = (np.maximum.reduceat(near[self.lv].astype(np.int8), self.ls) > 0) & self.poly_mask(key)
+        blo, bhi = self.poly_boxes()
+        m = np.all((bhi >= lo) & (blo <= hi), axis=1) & self.poly_mask(key)
         polys = np.flatnonzero(m)
         if not len(polys):
             return None
-        return self._sub_tree(polys)
+        tree, pmap = self._sub_tree(polys)
+        from mathutils.kdtree import KDTree
+        kd = KDTree(len(centres))
+        for i, c in enumerate(centres.tolist()):
+            kd.insert(c, i)
+        kd.balance()
+        return _Crop(tree, pmap, kd, float(radius))
+
+    def crop_tree(self, key, centres: np.ndarray, radius: float):
+        """(tree, polygon map) of crop(), or None."""
+        c = self.crop(key, centres, radius)
+        return None if c is None else (c.tree, c.pmap)
 
     def vertex_factors(self) -> np.ndarray | None:
         """The detail map's edge factor per point of the original (None without a map)."""
@@ -824,11 +1077,47 @@ class _Source:
         return None if self.factors is False else self.factors
 
 
+class _Crop:
+    """The original cropped round a patch: a tree of every polygon within `radius` of the patch
+    points (and more), the map back to the original's polygons, and the patch points. A lookup
+    from p answered within radius - |p - its nearest patch point| is the whole tree's own answer
+    (nothing nearer can lie outside the crop); any other is asked of the whole tree."""
+
+    __slots__ = ("kd", "pmap", "radius", "tree")
+
+    def __init__(self, tree, pmap, kd, radius):
+        self.tree, self.pmap, self.kd, self.radius = tree, pmap, kd, radius
+
+    def room(self, v) -> float:
+        return self.radius - self.kd.find(v)[2]
+
+
 class Hit:
     __slots__ = ("co", "dist", "index", "no")
 
     def __init__(self, co, no, index, dist):
         self.co, self.no, self.index, self.dist = co, no, index, dist
+
+
+class Hits:
+    """Lookups of many points at once (low space): co, no (n, 3), index (the original's polygon,
+    -1 when none), dist (n,), found (n,) bool. hits[i] is the Hit or None."""
+
+    __slots__ = ("co", "dist", "found", "index", "no")
+
+    def __init__(self, n: int):
+        self.co, self.no = np.zeros((n, 3)), np.zeros((n, 3))
+        self.index = np.full(n, -1, np.int64)
+        self.dist = np.full(n, np.inf)
+        self.found = np.zeros(n, bool)
+
+    def __len__(self):
+        return len(self.found)
+
+    def __getitem__(self, i):
+        if not self.found[i]:
+            return None
+        return Hit(self.co[i].copy(), self.no[i].copy(), int(self.index[i]), float(self.dist[i]))
 
 
 class Target:
@@ -849,14 +1138,24 @@ class Target:
     Target.for_low(low, high, fit_target): fit_target is the Step 4 report's
     {mirror: 'left' | 'right' | '', x0, side}; without it, it is measured (density.mirror_plane,
     the same measure Step 4 used, and the kept side from where the low lies on the original).
-    target.local(points, radius): the same with cropped trees round the points (per patch)."""
+    target.local(points, radius): the same with cropped trees round the points (per patch); a
+    lookup the crop cannot answer for sure (the point too far out) is asked of the whole tree,
+    so a local target answers every lookup as the whole one does.
+
+    Every lookup has a many-points form (nearest_many, ray_many, surface_many, normal_at_many:
+    one pass, arrays in and out) and a one-point form (nearest, ray, surface, normal_at)."""
 
     def __init__(self, src: _Source, l2h, region=None):
         self.src = src
         self.l2h = l2h
         self.h2l = None if l2h is None else np.linalg.inv(l2h)
+        # (normals go through the inverse transpose; kept, not inverted per lookup)
+        self._nl2h = None if l2h is None else np.linalg.inv(l2h[:3, :3])
+        self._nh2l = None if l2h is None else np.linalg.inv(self.h2l[:3, :3])
+        self._scale = 1.0 if self.h2l is None else float(abs(np.linalg.det(self.h2l[:3, :3])) ** (1.0 / 3.0))
         self.region = region
         self._trees: dict = {}
+        self.faces_cache: dict = {}          # per face of a low: its samples' lookups (measures on a patch)
 
     # -- construction
     @classmethod
@@ -907,14 +1206,14 @@ class Target:
         D = np.asarray(D, np.float64)
         if self.l2h is None:
             return D
-        out = D @ np.linalg.inv(self.l2h[:3, :3])     # normals: inverse transpose
+        out = D @ self._nl2h                         # normals: inverse transpose
         return out / np.maximum(np.linalg.norm(out, axis=-1, keepdims=True), 1e-300)
 
     def dir_to_low(self, D: np.ndarray) -> np.ndarray:
         D = np.asarray(D, np.float64)
         if self.h2l is None:
             return D
-        out = D @ np.linalg.inv(self.h2l[:3, :3])
+        out = D @ self._nh2l
         return out / np.maximum(np.linalg.norm(out, axis=-1, keepdims=True), 1e-300)
 
     @property
@@ -930,6 +1229,10 @@ class Target:
     def on_mirrored_side(self, Ph: np.ndarray) -> np.ndarray:
         return self.src.sign * (np.asarray(Ph)[..., 0] - self.src.x0) < 0.0
 
+    def _dist_scale(self) -> float:
+        """Low distances per high distance (1 unless the objects differ in scale)."""
+        return self._scale
+
     # -- trees
     @staticmethod
     def key_of(src: int):
@@ -939,28 +1242,259 @@ class Target:
             return ("part", int(src) - density.FIT_PART)
         return "whole"
 
-    def tree_for(self, src: int):
-        """(tree, polygon map or None) for fit source `src` (high space)."""
+    def _key(self, src: int):
         key = self.key_of(int(src))
-        if key == "kept" and not self.mirrored:
-            key = "whole"
+        return "whole" if key == "kept" and not self.mirrored else key
+
+    def _lookup(self, key) -> tuple:
+        """(crop or None, (whole-part tree, polygon map)) of a fit source key."""
         if key not in self._trees:
-            t = None
+            crop = None
             if self.region is not None:
                 P, r = self.region
                 Ph = self.to_high(P)
                 if key == "kept":
                     side = self.on_mirrored_side(Ph)
                     Ph = np.where(side[:, None], self.reflect(Ph), Ph)
-                t = self.src.crop_tree(key, Ph, r)
-                if t is None:
-                    t = (None, None)
-            else:
-                t = self.src.tree(key)
-            self._trees[key] = t
+                crop = self.src.crop(key, Ph, r / self._scale)
+            self._trees[key] = (crop, self.src.tree(key))
         return self._trees[key]
 
-    # -- queries (one point, high space in, low space out)
+    def tree_for(self, src: int):
+        """(tree, polygon map or None) for fit source `src` (high space): the crop of a local
+        target (the whole-part tree where nothing is near), else the whole-part tree."""
+        crop, whole = self._lookup(self._key(src))
+        return (crop.tree, crop.pmap) if crop is not None else whole
+
+    # -- lookups in high space (points already on the kept side), one source key at a time
+    def _near_h(self, key, Ph, reach) -> list:
+        """Per point: (co, no, polygon, dist) of the nearest original point within reach (None:
+        no limit), or None."""
+        from mathutils import Vector
+        crop, (tree, pmap) = self._lookup(key)
+        out = []
+        for i, p in enumerate(Ph.tolist()):
+            v = Vector(p)
+            r = None if reach is None else float(reach[i])
+            if crop is not None:
+                room = crop.room(v)
+                h = crop.tree.find_nearest(v) if r is None else crop.tree.find_nearest(v, r)
+                if h[0] is not None and h[3] <= room:
+                    out.append((h[0], h[1], int(crop.pmap[h[2]]), h[3]))
+                    continue
+                if h[0] is None and r is not None and r <= room:
+                    out.append(None)
+                    continue
+            if tree is None:
+                out.append(None)
+                continue
+            h = tree.find_nearest(v) if r is None else tree.find_nearest(v, r)
+            out.append(None if h[0] is None else (h[0], h[1], int(pmap[h[2]]) if pmap is not None else h[2], h[3]))
+        return out
+
+    def _ray_h(self, key, Ph, Dh, reach) -> list:
+        """Per point: (co, no, polygon, dist) of the first original surface along the direction
+        within reach, or None."""
+        from mathutils import Vector
+        crop, (tree, pmap) = self._lookup(key)
+        out = []
+        for i, (p, d) in enumerate(zip(Ph.tolist(), Dh.tolist())):
+            v, dv, r = Vector(p), Vector(d), float(reach[i])
+            if crop is not None:
+                room = crop.room(v)
+                h = crop.tree.ray_cast(v, dv, r)
+                if h[0] is not None and h[3] <= room:
+                    out.append((h[0], h[1], int(crop.pmap[h[2]]), h[3]))
+                    continue
+                if h[0] is None and r <= room:
+                    out.append(None)
+                    continue
+            if tree is None:
+                out.append(None)
+                continue
+            h = tree.ray_cast(v, dv, r)
+            out.append(None if h[0] is None else (h[0], h[1], int(pmap[h[2]]) if pmap is not None else h[2], h[3]))
+        return out
+
+    def _smooth_h(self, key, Q, D0, rho) -> np.ndarray:
+        """The original's normal under points (high space; D0: each point's distance to the
+        original): its polygons' normals within rho of the foot, weighted (1 - (s / rho)^2)^2 x
+        the polygon's area (at most the disc's). s is a polygon's offset along the surface from the
+        foot, sqrt(d^2 - d0^2) with d its distance from the point itself - on a flat original
+        exactly the distance from the foot - so no foot point is ever picked: where a point sits
+        over a groove (as near to both sides) both sides count alike, and the normal moves
+        smoothly with the point everywhere, also as the point crosses from one facet's reach to
+        the next."""
+        from mathutils import Vector
+        crop, (tree, pmap) = self._lookup(key)
+        PN, PA = self.src.poly_normals(), self.src.poly_areas()
+        cap = math.pi * rho * rho
+        out = np.zeros((len(Q), 3))
+        for i, (q, d0) in enumerate(zip(Q.tolist(), np.asarray(D0, np.float64).tolist())):
+            v = Vector(q)
+            R = math.sqrt(d0 * d0 + rho * rho)
+            if crop is not None and R <= crop.room(v):
+                res, pm = crop.tree.find_nearest_range(v, R), crop.pmap
+            elif tree is not None:
+                res, pm = tree.find_nearest_range(v, R), pmap
+            else:
+                continue
+            best: dict = {}
+            for h in res:
+                k = int(pm[h[2]]) if pm is not None else int(h[2])
+                if k not in best or h[3] < best[k]:
+                    best[k] = h[3]
+            if not best:
+                continue
+            ks = sorted(best)
+            d = np.array([best[k] for k in ks])
+            d0 = min(d0, float(d.min()))
+            # (in s^2 = d^2 - d0^2, never s: its square root would blow the float32 noise of the
+            # tree's distances up near the foot)
+            s2 = np.maximum(d * d - d0 * d0, 0.0) / (rho * rho)
+            w = (1.0 - np.minimum(s2, 1.0)) ** 2 * np.minimum(PA[ks], cap)
+            s = w @ PN[ks]
+            ln = float(np.linalg.norm(s))
+            out[i] = s / ln if ln > 0 else PN[ks[0]]
+        return out
+
+    # -- lookups (low space in and out)
+    def _groups(self, S, n: int) -> dict:
+        S = np.broadcast_to(np.asarray(S, np.int64), (n,))
+        groups: dict = {}
+        for i, s in enumerate(S.tolist()):
+            groups.setdefault(self._key(s), []).append(i)
+        return groups
+
+    def _query_points(self, P, S) -> tuple:
+        """(high-space points, on the kept side where mirrored, flip mask, source per point)."""
+        P = np.asarray(P, np.float64).reshape(-1, 3)
+        S = np.broadcast_to(np.asarray(S, np.int64), (len(P),))
+        Ph = self.to_high(P)
+        flip = np.zeros(len(P), bool)
+        if self.mirrored:
+            flip = (S == density.FIT_MIRRORED) & self.on_mirrored_side(Ph)
+            if flip.any():
+                Ph = np.where(flip[:, None], self.reflect(Ph), Ph)
+        return Ph, flip
+
+    def _fill(self, out: Hits, idx, res, flip) -> None:
+        """Write high-space results back into low-space hits."""
+        got = [j for j, h in enumerate(res) if h is not None]
+        if not got:
+            return
+        ii = np.asarray(idx, np.int64)[got]
+        co = np.array([res[j][0][:] for j in got], np.float64)
+        no = np.array([res[j][1][:] for j in got], np.float64)
+        fl = flip[ii]
+        if fl.any():
+            co[fl] = self.reflect(co[fl])
+            no[fl, 0] *= -1.0
+        out.co[ii] = self.to_low(co)
+        out.no[ii] = self.dir_to_low(no)
+        out.index[ii] = [res[j][2] for j in got]
+        out.dist[ii] = [res[j][3] * self._scale for j in got]
+        out.found[ii] = True
+
+    def nearest_many(self, P, S, reach=None) -> Hits:
+        """The nearest point of each point's own surface (any facing), within reach (None: no
+        limit; a number or one per point)."""
+        Ph, flip = self._query_points(P, S)
+        out = Hits(len(Ph))
+        R = None if reach is None else np.broadcast_to(np.asarray(reach, np.float64), (len(Ph),)) / self._scale
+        for key, idx in self._groups(S, len(Ph)).items():
+            res = self._near_h(key, Ph[idx], None if R is None else R[idx])
+            self._fill(out, idx, res, flip)
+        return out
+
+    def ray_many(self, P, D, S, reach) -> Hits:
+        """The first surface of each point's own original along a direction, within reach."""
+        Ph, flip = self._query_points(P, S)
+        Dh = self.dir_to_high(np.asarray(D, np.float64).reshape(-1, 3))
+        if flip.any():
+            Dh = Dh.copy()
+            Dh[flip, 0] *= -1.0
+        out = Hits(len(Ph))
+        R = np.broadcast_to(np.asarray(reach, np.float64), (len(Ph),)) / self._scale
+        for key, idx in self._groups(S, len(Ph)).items():
+            res = self._ray_h(key, Ph[idx], Dh[idx], R[idx])
+            self._fill(out, idx, res, flip)
+        return out
+
+    def normal_at_many(self, P, S, radius, reach=None) -> tuple:
+        """The original's normal under each point (its own surface), averaged over its facets
+        within `radius` of the foot (low space; _smooth_h): (normals (n, 3), found: the original
+        within reach)."""
+        Ph, flip = self._query_points(P, S)
+        out = np.zeros((len(Ph), 3))
+        found = np.zeros(len(Ph), bool)
+        R = None if reach is None else np.broadcast_to(np.asarray(reach, np.float64), (len(Ph),)) / self._scale
+        rho = float(radius) / self._scale
+        for key, idx in self._groups(S, len(Ph)).items():
+            res = self._near_h(key, Ph[idx], None if R is None else R[idx])
+            got = [j for j, h in enumerate(res) if h is not None]
+            if not got:
+                continue
+            ii = np.asarray(idx, np.int64)[got]
+            N = self._smooth_h(key, Ph[ii], [res[j][3] for j in got], rho)
+            fl = flip[ii]
+            if fl.any():
+                N[fl, 0] *= -1.0
+            out[ii] = self.dir_to_low(N)
+            found[ii] = True
+        return out, found
+
+    def surface_many(self, P, N, S, E) -> Hits:
+        """Each point's own surface by Step 4's rules (surface())."""
+        P = np.asarray(P, np.float64).reshape(-1, 3)
+        N = np.asarray(N, np.float64).reshape(-1, 3)
+        E = np.broadcast_to(np.asarray(E, np.float64), (len(P),))
+        reach = REACH * E
+        up, down = self.ray_many(P, N, S, reach), self.ray_many(P, -N, S, reach)
+        near = self.nearest_many(P, S, reach)
+        out = Hits(len(P))
+        for i in range(len(P)):
+            best = None
+            for h in (up, down):
+                if h.found[i] and float(h.no[i] @ N[i]) > FACING and (best is None or h.dist[i] < best.dist[i]):
+                    best = h
+            nr = near if near.found[i] and float(near.no[i] @ N[i]) > 0.0 else None
+            if best is not None and nr is not None and best.dist[i] > STAND_FOR * nr.dist[i] + FIT_SLACK * E[i]:
+                best = nr
+            use = best if best is not None else nr
+            if use is not None:
+                out.co[i], out.no[i], out.index[i], out.dist[i] = use.co[i], use.no[i], use.index[i], use.dist[i]
+                out.found[i] = True
+        return out
+
+    # -- one point
+    def nearest(self, p_low, src: int, reach: float | None = None) -> Hit | None:
+        """The nearest point of the point's own surface (any facing), or None."""
+        return self.nearest_many(np.asarray(p_low, np.float64).reshape(1, 3), [int(src)], reach)[0]
+
+    def ray(self, p_low, d_low, src: int, reach: float) -> Hit | None:
+        return self.ray_many(np.asarray(p_low, np.float64).reshape(1, 3),
+                             np.asarray(d_low, np.float64).reshape(1, 3), [int(src)], reach)[0]
+
+    def normal_at(self, p_low, src: int, radius: float, reach: float | None = None) -> np.ndarray | None:
+        N, ok = self.normal_at_many(np.asarray(p_low, np.float64).reshape(1, 3), [int(src)], radius, reach)
+        return N[0] if ok[0] else None
+
+    def surface(self, p_low, n_low, src: int, e: float) -> Hit | None:
+        """The point's own surface, by Step 4's rules: along the normal both ways, the nearest
+        hit facing it within REACH x e; the nearest facing point instead when the ray found none
+        or ran on (farther than STAND_FOR x the nearest + FIT_SLACK x e); None when nothing
+        facing it lies within reach (a point pushed through a thin part)."""
+        return self.surface_many(np.asarray(p_low, np.float64).reshape(1, 3),
+                                 np.asarray(n_low, np.float64).reshape(1, 3), [int(src)], float(e))[0]
+
+    def project(self, P, N, S, E) -> tuple:
+        """Each point onto its own surface (surface()): (points, normals, found mask), low space."""
+        P = np.asarray(P, np.float64).reshape(-1, 3)
+        h = self.surface_many(P, N, S, E)
+        out = np.where(h.found[:, None], h.co, P)
+        return out, h.no, h.found.copy()
+
     def _prep(self, p_low, src):
         ph = self.to_high(np.asarray(p_low, np.float64).reshape(1, 3))[0]
         flip = bool(int(src) == density.FIT_MIRRORED and self.mirrored and self.on_mirrored_side(ph))
@@ -968,91 +1502,18 @@ class Target:
             ph = self.reflect(ph)
         return ph, flip
 
-    def _back(self, h, flip):
-        if h[0] is None:
-            return None
-        co = np.array(h[0][:], np.float64)
-        no = np.array(h[1][:], np.float64)
-        if flip:
-            co = self.reflect(co)
-            no = no * np.array([-1.0, 1.0, 1.0])
-        return Hit(self.to_low(co.reshape(1, 3))[0], self.dir_to_low(no.reshape(1, 3))[0], h[2], float(h[3]))
-
-    def _dist_scale(self) -> float:
-        """Low distances per high distance (1 unless the objects differ in scale)."""
-        if self.h2l is None:
-            return 1.0
-        return float(abs(np.linalg.det(self.h2l[:3, :3])) ** (1.0 / 3.0))
-
-    def nearest(self, p_low, src: int, reach: float | None = None) -> Hit | None:
-        """The nearest point of the point's own surface (any facing), or None."""
-        from mathutils import Vector
-        tree, pmap = self.tree_for(src)
-        if tree is None:
-            return None
-        ph, flip = self._prep(p_low, src)
-        s = self._dist_scale()
-        h = tree.find_nearest(Vector(ph), reach / s) if reach is not None else tree.find_nearest(Vector(ph))
-        h = _remap(h, pmap)
-        hit = self._back(h, flip)
-        if hit is not None:
-            hit.dist *= s
-        return hit
-
-    def ray(self, p_low, d_low, src: int, reach: float) -> Hit | None:
-        from mathutils import Vector
-        tree, pmap = self.tree_for(src)
-        if tree is None:
-            return None
-        ph, flip = self._prep(p_low, src)
-        dh = self.dir_to_high(np.asarray(d_low, np.float64).reshape(1, 3))[0]
-        if flip:
-            dh = dh * np.array([-1.0, 1.0, 1.0])
-        s = self._dist_scale()
-        h = _remap(tree.ray_cast(Vector(ph), Vector(dh), reach / s), pmap)
-        hit = self._back(h, flip)
-        if hit is not None:
-            hit.dist *= s
-        return hit
-
-    def surface(self, p_low, n_low, src: int, e: float) -> Hit | None:
-        """The point's own surface, by Step 4's rules: along the normal both ways, the nearest
-        hit facing it within REACH x e; the nearest facing point instead when the ray found none
-        or ran on (farther than STAND_FOR x the nearest + FIT_SLACK x e); None when nothing
-        facing it lies within reach (a point pushed through a thin part)."""
-        n = np.asarray(n_low, np.float64)
-        reach = REACH * e
-        best = None
-        for s in (1.0, -1.0):
-            h = self.ray(p_low, n * s, src, reach)
-            if h is not None and float(np.dot(h.no, n)) > FACING and (best is None or h.dist < best.dist):
-                best = h
-        near = self.nearest(p_low, src, reach)
-        if near is not None and float(np.dot(near.no, n)) <= 0.0:
-            near = None
-        if best is not None and near is not None and best.dist > STAND_FOR * near.dist + FIT_SLACK * e:
-            best = near
-        return best if best is not None else near
-
-    def project(self, P, N, S, E) -> tuple:
-        """Each point onto its own surface (surface()): (points, normals, found mask), low space."""
-        P = np.asarray(P, np.float64).reshape(-1, 3)
-        out, nout = P.copy(), np.zeros_like(P)
-        ok = np.zeros(len(P), bool)
-        for i in range(len(P)):
-            h = self.surface(P[i], N[i], int(S[i]), float(E[i] if np.ndim(E) else E))
-            if h is not None:
-                out[i], nout[i], ok[i] = h.co, h.no, True
-        return out, nout, ok
-
     # -- the original's creases
     def crease_points(self, centres_low: np.ndarray, radius: float, e: float, src: int) -> dict:
         """Points of the original's sharp creases within `radius` of the points (low space), for
         fit source `src`: the midpoints of the original's edges whose faces meet at SHARP degrees
         or more, kept where the original's normal turns SHARP degrees or more across
-        +- SHARP_HALF x e (sampled every SHARP_STEP x e across) - a crease at the low's own scale,
-        not a fold of the original's finer facets. Returns {'co', 'no', 'dir' (along the crease),
-        'edge' (the original's two vertex ids, for chaining)}, low space."""
+        +- SHARP_HALF x e (sampled every SHARP_STEP x e across; the normal at each sample
+        averaged over its facets within SMOOTH x the half width, so the test moves smoothly with
+        the model's last float bits) - a crease at the low's own scale, not a fold of the
+        original's finer facets. The original's polygons are taken by their extent (any polygon
+        whose box comes within radius), not by their corners. Returns {'co', 'no', 'dir' (along
+        the crease), 'edge' (the original's two vertex ids, for chaining)}, low space."""
+        from mathutils.kdtree import KDTree
         centres_low = np.asarray(centres_low, np.float64).reshape(-1, 3)
         empty = {"co": np.zeros((0, 3)), "no": np.zeros((0, 3)), "dir": np.zeros((0, 3)),
                  "edge": np.zeros((0, 2), np.int64)}
@@ -1064,12 +1525,11 @@ class Target:
         if flip:
             side = self.on_mirrored_side(Ph)
             Ph = np.where(side[:, None], self.reflect(Ph), Ph)
-        key = self.key_of(int(src))
-        if key == "kept" and not self.mirrored:
-            key = "whole"
-        lo, hi = Ph.min(axis=0) - radius, Ph.max(axis=0) + radius
-        box = np.all((S.co >= lo) & (S.co <= hi), axis=1)
-        pm = (np.maximum.reduceat(box[S.lv].astype(np.int8), S.ls) > 0) & S.poly_mask(key)
+        key = self._key(int(src))
+        rh = radius / self._scale
+        lo, hi = Ph.min(axis=0) - rh, Ph.max(axis=0) + rh
+        blo, bhi = S.poly_boxes()
+        pm = np.all((bhi >= lo) & (blo <= hi), axis=1) & S.poly_mask(key)
         polys = np.flatnonzero(pm)
         if not len(polys):
             return empty
@@ -1088,51 +1548,56 @@ class Target:
         PN = S.poly_normals()
         na, nb = PN[fa], PN[fb]
         dots = np.clip((na * nb).sum(axis=1), -1.0, 1.0)
-        sharp = np.degrees(np.arccos(dots)) >= SHARP
+        sharp = np.flatnonzero(np.degrees(np.arccos(dots)) >= SHARP)
+        if not len(sharp):
+            return empty
         mid = 0.5 * (S.co[ea] + S.co[eb])
         # only near the points asked about
-        from mathutils.kdtree import KDTree
         kd = KDTree(len(Ph))
-        for i, c in enumerate(Ph):
+        for i, c in enumerate(Ph.tolist()):
             kd.insert(c, i)
         kd.balance()
-        keep = [i for i in np.flatnonzero(sharp) if kd.find(mid[i])[2] <= radius]
-        if not keep:
+        keep = np.array([i for i in sharp.tolist() if kd.find(mid[i].tolist())[2] <= rh], np.int64)
+        if not len(keep):
             return empty
-        tree, _pmap = self.tree_for(src)
-        if tree is None:
+        n = na[keep] + nb[keep]
+        ln = np.linalg.norm(n, axis=1)
+        d = S.co[eb[keep]] - S.co[ea[keep]]
+        dl = np.linalg.norm(d, axis=1)
+        ok = (ln > 1e-12) & (dl > 0)
+        keep, n, d, ln, dl = keep[ok], n[ok], d[ok], ln[ok], dl[ok]
+        if not len(keep):
             return empty
-        from mathutils import Vector
-        half = SHARP_HALF * e / self._dist_scale()
-        step = SHARP_STEP * e / self._dist_scale()
-        offs = [k * step for k in range(-int(half / step + 1e-9), int(half / step + 1e-9) + 1)]
+        n = n / ln[:, None]
+        d = d / dl[:, None]
+        u = np.cross(n, d)
+        half = SHARP_HALF * e / self._scale
+        step = SHARP_STEP * e / self._scale
+        ks = list(range(-int(half / step + 1e-9), int(half / step + 1e-9) + 1))
+        if len(ks) < 2:
+            return empty
+        # every sample of every edge in one pass: the nearest original point, then its normal
+        Q = (mid[keep][:, None, :] + u[:, None, :] * (np.array(ks, np.float64) * step)[None, :, None]).reshape(-1, 3)
+        reach = np.repeat(2.0 * half + dl, len(ks))
+        res = self._near_h(key, Q, reach)
+        got = np.array([h is not None for h in res], bool)
+        D0 = np.array([h[3] if h is not None else 0.0 for h in res], np.float64)
+        Nn = np.zeros_like(Q)
+        if got.any():
+            Nn[got] = self._smooth_h(key, Q[got], D0[got], SMOOTH * half)
+        Nn = Nn.reshape(len(keep), len(ks), 3)
+        got = got.reshape(len(keep), len(ks))
         co, no, dr, ed = [], [], [], []
-        for i in keep:
-            n = na[i] + nb[i]
-            ln = float(np.linalg.norm(n))
-            if ln <= 1e-12:
+        for j, i in enumerate(keep.tolist()):
+            g = Nn[j][got[j]]
+            if len(g) < 2:
                 continue
-            n /= ln
-            d = S.co[eb[i]] - S.co[ea[i]]
-            dl = float(np.linalg.norm(d))
-            if dl <= 0:
-                continue
-            d /= dl
-            u = np.cross(n, d)
-            ns = []
-            for t in offs:
-                h = tree.find_nearest(Vector(mid[i] + u * t), 2.0 * half + dl)
-                if h[0] is not None:
-                    ns.append(np.array(h[1][:]))
-            if len(ns) < 2:
-                continue
-            Nn = np.array(ns)
-            turn = math.degrees(math.acos(float(np.clip((Nn @ Nn.T).min(), -1.0, 1.0))))
+            turn = math.degrees(math.acos(float(np.clip((g @ g.T).min(), -1.0, 1.0))))
             if turn < SHARP:
                 continue
             co.append(mid[i])
-            no.append(n)
-            dr.append(d)
+            no.append(n[j])
+            dr.append(d[j])
             ed.append((int(ea[i]), int(eb[i])))
         if not co:
             return empty
@@ -1166,12 +1631,6 @@ class Target:
         box = np.flatnonzero(np.all(np.abs(self.src.co - ph) <= r, axis=1))
         d = np.linalg.norm(self.src.co[box] - ph, axis=1)
         return fac[box[d <= r]]
-
-
-def _remap(h, pmap):
-    if h[0] is None or pmap is None:
-        return h
-    return (h[0], h[1], int(pmap[h[2]]), h[3])
 
 
 def _basis_without_offset(high):
@@ -1223,15 +1682,6 @@ def _kept_side(low, high, fit, x0, l2h) -> str:
 
 # ----------------------------------------------------------------------------- measures on a patch
 
-def _face_samples(geo: Geo, fi) -> tuple:
-    """(corners, unit normal, samples: the middle and each side's middle, longest side)."""
-    P = geo.co[list(geo.faces[fi])]
-    n = geo.normals[fi]
-    sides = list(zip(P, np.roll(P, -1, axis=0)))
-    samples = [P.mean(axis=0)] + [(a + b) * 0.5 for a, b in sides]
-    return P, n, samples, max(float(np.linalg.norm(a - b)) for a, b in sides) or 1e-9
-
-
 def face_source(geo: Geo, fi) -> int:
     """A face's fit source: its corners' most common one (a tie: the whole original if one of
     them has it, else the lowest)."""
@@ -1246,6 +1696,71 @@ def judged(geo: Geo, fi) -> bool:
     return not geo.made[fi] and all(geo.fit[v] != density.FIT_NONE for v in geo.faces[fi])
 
 
+class _FaceLook:
+    """The lookups of one face's samples (Target.faces_cache): its corners and samples (the
+    middle and each side's middle) to the nearest point of its own original, and the samples
+    along its normal both ways within its longest side."""
+
+    __slots__ = ("k", "near", "nv", "pts", "reach", "src", "down", "up")
+
+
+_FACE_CACHE_MAX = 200000
+
+
+def _face_looks(geo: Geo, faces, target: Target) -> dict:
+    """face -> _FaceLook for judged faces, every lookup made in one pass and kept on the target
+    by the face's exact corners and source: a face that did not change between two states (the
+    base region, the ring of a patch) is looked up once."""
+    cache = target.faces_cache
+    if len(cache) > _FACE_CACHE_MAX:
+        cache.clear()
+    out, todo = {}, []
+    for fi in faces:
+        fi = int(fi)
+        if not judged(geo, fi):
+            continue
+        src = face_source(geo, fi)
+        P = geo.co[list(geo.faces[fi])]
+        key = (src, P.tobytes())
+        rec = cache.get(key)
+        if rec is None:
+            rec = _FaceLook()
+            rec.src, rec.k = src, len(P)
+            rec.nv = geo.normals[fi].copy()
+            rec.pts = np.vstack([P, geo.centres[fi][None], 0.5 * (P + np.roll(P, -1, axis=0))])
+            rec.reach = float(geo.side_lengths(fi).max()) or 1e-9
+            cache[key] = rec
+            todo.append(rec)
+        out[fi] = rec
+    if todo:
+        P = np.vstack([r.pts for r in todo])
+        S = np.concatenate([np.full(len(r.pts), r.src, np.int64) for r in todo])
+        near = target.nearest_many(P, S)
+        Q = np.vstack([r.pts[r.k:] for r in todo])
+        QN = np.vstack([np.repeat(r.nv[None], len(r.pts) - r.k, axis=0) for r in todo])
+        QS = np.concatenate([np.full(len(r.pts) - r.k, r.src, np.int64) for r in todo])
+        QR = np.concatenate([np.full(len(r.pts) - r.k, r.reach) for r in todo])
+        up, down = target.ray_many(Q, QN, QS, QR), target.ray_many(Q, -QN, QS, QR)
+        a = b = 0
+        for r in todo:
+            n, m = len(r.pts), len(r.pts) - r.k
+            r.near = (near.co[a:a + n], near.no[a:a + n], near.dist[a:a + n], near.found[a:a + n])
+            r.up = (up.co[b:b + m], up.no[b:b + m], up.dist[b:b + m], up.found[b:b + m])
+            r.down = (down.co[b:b + m], down.no[b:b + m], down.dist[b:b + m], down.found[b:b + m])
+            a, b = a + n, b + m
+    return out
+
+
+def _under(r: _FaceLook, j: int, fallback):
+    """The original under sample j of a face: along its normal both ways within its size, the
+    nearer hit facing it, else `fallback` (the nearest point)."""
+    best, bd = None, math.inf
+    for co, no, dist, ok in (r.up, r.down):
+        if ok[j] and float(no[j] @ r.nv) > 0.0 and dist[j] < bd:
+            best, bd = co[j], dist[j]
+    return fallback if best is None else best
+
+
 def face_gaps(geo: Geo, faces, target: Target, tol: float | None = None) -> dict:
     """The dent gate's measure on some faces: face -> its worst signed gap (- inside: a dent,
     + outside: a bump) where it lies off its own original by more than it can explain: more
@@ -1255,29 +1770,24 @@ def face_gaps(geo: Geo, faces, target: Target, tol: float | None = None) -> dict
     under others - detail it does not follow, not a dent it made)."""
     tol = geo.tol if tol is None else tol
     out = {}
+    looks = _face_looks(geo, faces, target)
     for fi in faces:
-        if not judged(geo, fi):
+        r = looks.get(int(fi))
+        if r is None:
             continue
-        src = face_source(geo, fi)
-        P, nv, samples, reach = _face_samples(geo, fi)
+        co, no, _dist, ok = r.near
         ns, under, worst = [], [], 0.0
-        for k, pv in enumerate(list(P) + samples):
-            h = target.nearest(pv, src)
-            if h is None or float(np.dot(h.no, nv)) <= 0.0:
+        for k in range(len(r.pts)):
+            if not ok[k] or float(no[k] @ r.nv) <= 0.0:
                 continue
-            ns.append(h.no)
-            if k < len(P):
-                under.append(h.co)
+            ns.append(no[k])
+            if k < r.k:
+                under.append(co[k])
                 continue
-            gap = float(np.dot(pv - h.co, h.no))
+            gap = float((r.pts[k] - co[k]) @ no[k])
             if abs(gap) > abs(worst):
                 worst = gap
-            best = None
-            for s_ in (1.0, -1.0):
-                r = target.ray(pv, nv * s_, src, reach)
-                if r is not None and float(np.dot(r.no, nv)) > 0.0 and (best is None or r.dist < best.dist):
-                    best = r
-            under.append((best or h).co)
+            under.append(_under(r, k - r.k, co[k]))
         if len(ns) < 2 or not worst:
             continue
         N = np.array(ns)
@@ -1299,25 +1809,21 @@ def _rms(xs) -> float:
 def _out_under(geo: Geo, faces, target: Target) -> tuple:
     """From samples on the faces to the original: (distances to the nearest original point,
     the original points under the samples - along the face's normal within its size, facing,
-    else the nearest)."""
-    outs, under = [], []
+    else the nearest - and how many samples of judged faces found no original at all)."""
+    outs, under, missing = [], [], 0
+    looks = _face_looks(geo, faces, target)
     for fi in faces:
-        if not judged(geo, fi):
+        r = looks.get(int(fi))
+        if r is None:
             continue
-        src = face_source(geo, fi)
-        _P, nv, samples, reach = _face_samples(geo, fi)
-        for pv in samples:
-            near = target.nearest(pv, src)
-            if near is None:
+        co, _no, dist, ok = r.near
+        for k in range(r.k, len(r.pts)):
+            if not ok[k]:
+                missing += 1
                 continue
-            outs.append(near.dist)
-            best = None
-            for s in (1.0, -1.0):
-                h = target.ray(pv, nv * s, src, reach)
-                if h is not None and float(np.dot(h.no, nv)) > 0.0 and (best is None or h.dist < best.dist):
-                    best = h
-            under.append((best or near).co)
-    return outs, under
+            outs.append(float(dist[k]))
+            under.append(_under(r, k - r.k, co[k]))
+    return outs, under, missing
 
 
 def _back(geo: Geo, faces, pts) -> list:
@@ -1342,32 +1848,63 @@ def fit_gap(geo: Geo, faces, target: Target, others=None) -> tuple:
     each the root-mean-square. `others`: original points to measure back from as well (the
     points under another state's faces, so two states are compared on the same original
     points). Returns (out_rms, back_rms, the original points used)."""
-    outs, under = _out_under(geo, faces, target)
+    outs, under, _missing = _out_under(geo, faces, target)
     back = _back(geo, faces, list(under) + (list(others) if others is not None else []))
     return _rms(outs), _rms(back), under
 
 
+def _turns_across(target: Target, mids, us, half, srcs) -> np.ndarray:
+    """How much the original's normal turns (deg) between mid - u x half and mid + u x half, per
+    row: the normal at each end the original's under it (within 4 x half), averaged over its
+    facets within SMOOTH x half of the foot (Target.normal_at_many), so the turn moves smoothly
+    with the points (a sample on a facet border or over a groove does not jump by the facets'
+    bend). nan where an end finds no original."""
+    mids = np.asarray(mids, np.float64).reshape(-1, 3)
+    if not len(mids):
+        return np.zeros(0)
+    us = np.asarray(us, np.float64).reshape(-1, 3)
+    S = np.asarray(srcs, np.int64)
+    P = np.vstack([mids - us * half, mids + us * half])
+    N, ok = target.normal_at_many(P, np.concatenate([S, S]), SMOOTH * half, 4.0 * half + 1e-30)
+    n = len(mids)
+    dots = np.clip((N[:n] * N[n:]).sum(axis=1), -1.0, 1.0)
+    out = np.degrees(np.arccos(dots))
+    return np.where(ok[:n] & ok[n:], out, np.nan)
+
+
 def _turn_across(target: Target, mid, u, half, src) -> float | None:
     """How much the original's normal turns (deg) between mid - u x half and mid + u x half."""
-    a = target.nearest(mid - u * half, src, 4.0 * half + 1e-30)
-    b = target.nearest(mid + u * half, src, 4.0 * half + 1e-30)
-    if a is None or b is None:
-        return None
-    return math.degrees(math.acos(float(np.clip(np.dot(a.no, b.no), -1.0, 1.0))))
+    t = _turns_across(target, [mid], [u], half, [src])[0]
+    return None if not np.isfinite(t) else float(t)
 
 
 def _seg_dist(P: np.ndarray, A: np.ndarray, B: np.ndarray) -> np.ndarray:
-    """Distance from each point of P to the nearest of the segments A-B: (len(P),)."""
+    """Distance from each point of P to the nearest of the segments A-B: (len(P),). Exact: per
+    point, the segment whose middle is nearest bounds the answer; only segments whose middle
+    lies within that bound + half the longest segment can be nearer, and only those are
+    measured."""
     if not len(A) or not len(P):
         return np.full(len(P), np.inf)
+    from mathutils.kdtree import KDTree
     AB = B - A
     L = np.maximum((AB * AB).sum(axis=1), 1e-300)
-    out = np.full(len(P), np.inf)
-    for i in range(0, len(P), 256):
-        Q = P[i:i + 256]
-        t = np.clip(((Q[:, None, :] - A[None]) * AB[None]).sum(axis=2) / L[None], 0.0, 1.0)
-        C = A[None] + t[..., None] * AB[None]
-        out[i:i + 256] = np.linalg.norm(Q[:, None, :] - C, axis=2).min(axis=1)
+    M = 0.5 * (A + B)
+    reach = 0.5 * float(np.sqrt(L.max()))
+    kd = KDTree(len(M))
+    for i, c in enumerate(M.tolist()):
+        kd.insert(c, i)
+    kd.balance()
+
+    def dist(q, idx):
+        t = np.clip(((q - A[idx]) * AB[idx]).sum(axis=1) / L[idx], 0.0, 1.0)
+        return np.linalg.norm(q - (A[idx] + t[:, None] * AB[idx]), axis=1)
+    out = np.empty(len(P))
+    for i, q in enumerate(P.tolist()):
+        q = np.array(q)
+        j = kd.find(q)[1]
+        d0 = float(dist(q, np.array([j]))[0])
+        cand = np.array([x[1] for x in kd.find_range(q, d0 + reach)] + [j], np.int64)
+        out[i] = float(dist(q, cand).min())
     return out
 
 
@@ -1463,13 +2000,13 @@ def _group(geo: Geo, kind: str, faces_vals: dict, words, size_of, sev_of, extra_
 
 
 def diagnose(geo_or_bm, patch: Patch | None, target: Target, kinds=None, crease=None, faces=None,
-             e: float | None = None) -> list:
+             e: float | None = None, gaps: dict | None = None) -> list:
     """What is wrong in a patch (design 4.4), as findings sorted by kind and then by face id.
     patch None (and no faces): every judged face of the part (Find problems). faces: face
     indices of geo to judge instead (a work copy's patch, its new faces included). Made faces
     and points with no fit record are never judged. kinds: only these kinds. crease: crease
     points to use (_patch_creases); found here when None. e: the local edge (patch.e_loc, else
-    measured)."""
+    measured). gaps: face_gaps of these faces when the caller has them."""
     geo = geo_or_bm if isinstance(geo_or_bm, Geo) else Geo(geo_or_bm)
     if faces is None:
         faces = list(range(len(geo.faces))) if patch is None else patch_faces(geo, patch)
@@ -1497,7 +2034,9 @@ def diagnose(geo_or_bm, patch: Patch | None, target: Target, kinds=None, crease=
             found += _group(geo, "defect", bad, dw, lambda v: 0.0, lambda v: float(len(v)))
     judged_faces = [f for f in faces if judged(geo, f)]
     if want & {"dent", "bump"}:
-        gaps = face_gaps(geo, judged_faces, target, tol)
+        if gaps is None:
+            gaps = face_gaps(geo, judged_faces, target, tol)
+        gaps = {f: g for f, g in gaps.items() if f in fs}
         dents = {f: g for f, g in gaps.items() if g < 0}
         bumps = {f: g for f, g in gaps.items() if g > 0}
         if "dent" in want:
@@ -1519,7 +2058,8 @@ def diagnose(geo_or_bm, patch: Patch | None, target: Target, kinds=None, crease=
     shape = _shape_faults(geo, judged_faces)
     for kind in ("needle", "long face", "flat corner"):
         if kind in want and shape[kind]:
-            found += _group(geo, kind, shape[kind], lambda i, v, k=kind: _shape_words(k, len(i)),
+            found += _group(geo, kind, shape[kind],
+                            lambda i, v, k=kind: _shape_words(k, len(i), any(x * FLAT > REFLEX for x in v)),
                             lambda v: 0.0, lambda v: float(max(v)))
     if "pole on a crease" in want and cp is not None:
         found += _crease_poles(geo, judged_faces, cp, e, fs, patch)
@@ -1539,7 +2079,9 @@ def diagnose(geo_or_bm, patch: Patch | None, target: Target, kinds=None, crease=
     return found
 
 
-def _shape_words(kind: str, n: int) -> str:
+def _shape_words(kind: str, n: int, caved: bool = False) -> str:
+    if kind == "flat corner" and caved:
+        return "a face caved in at a corner" if n == 1 else f"{n} faces caved in at a corner"
     one, many = {"needle": ("a needle-thin face", "needle-thin faces"),
                  "long face": ("a long thin face", "long thin faces"),
                  "flat corner": ("a face with a flat corner", "faces with a flat corner")}[kind]
@@ -1550,39 +2092,61 @@ RED_ADVICE = ("This area is painted full red. It takes", "quads from the rest an
               "triangles where the red ends. Make it", "lighter (orange) and run Step 4 again.")
 
 
-def _folds(geo: Geo, faces, target: Target, e: float) -> list:
-    """A face whose normal points against the original's under it, or an edge bending over
-    FOLD_DIHEDRAL where the original turns less than FOLD_TURN across it."""
-    bad = {}
-    for fi in faces:
-        src = face_source(geo, fi)
-        _P, nv, samples, _reach = _face_samples(geo, fi)
-        h = target.nearest(samples[0], src, REACH * e)
-        if h is not None and float(np.dot(h.no, nv)) < 0.0:
-            bad[fi] = 180.0
-    fs = set(faces)
+def _dihedrals(geo: Geo, edges) -> np.ndarray:
+    """The angle (deg) between the two faces of each edge (nan for an edge without two)."""
+    out = np.full(len(edges), np.nan)
+    two = [i for i, ei in enumerate(edges) if len(geo.edge_faces[ei]) == 2]
+    if two:
+        F = np.array([geo.edge_faces[edges[i]] for i in two], np.int64)
+        N = geo.normals
+        out[two] = np.degrees(np.arccos(np.clip((N[F[:, 0]] * N[F[:, 1]]).sum(axis=1), -1.0, 1.0)))
+    return out
+
+
+def _across(geo: Geo, ei) -> tuple:
+    """(middle, the direction across the edge in its faces' mean plane, or None)."""
+    lf = geo.edge_faces[ei]
     N = geo.normals
-    for ei in sorted({x for f in faces for x in geo.face_edges[f]}):
-        lf = geo.edge_faces[ei]
-        if len(lf) != 2 or not (lf[0] in fs or lf[1] in fs):
-            continue
-        ang = math.degrees(math.acos(float(np.clip(np.dot(N[lf[0]], N[lf[1]]), -1.0, 1.0))))
-        if ang <= FOLD_DIHEDRAL:
-            continue
-        a, b = geo.co[geo.edges[ei][0]], geo.co[geo.edges[ei][1]]
-        n = N[lf[0]] + N[lf[1]]
-        ln = float(np.linalg.norm(n))
-        d = b - a
-        dl = float(np.linalg.norm(d))
-        if ln <= 1e-12 or dl <= 0:
-            u = N[lf[0]]
-        else:
-            u = np.cross(n / ln, d / dl)
-        turn = _turn_across(target, 0.5 * (a + b), u, BEND_HALF * e, face_source(geo, lf[0]))
-        if turn is not None and turn < FOLD_TURN:
-            for f in lf:
+    a, b = geo.co[geo.edges[ei][0]], geo.co[geo.edges[ei][1]]
+    n = N[lf[0]] + N[lf[1]]
+    ln = float(np.linalg.norm(n))
+    d = b - a
+    dl = float(np.linalg.norm(d))
+    if ln <= 1e-12 or dl <= 0:
+        return 0.5 * (a + b), None
+    return 0.5 * (a + b), np.cross(n / ln, d / dl)
+
+
+def _folds(geo: Geo, faces, target: Target, e: float) -> list:
+    """A face whose normal points against the original's under it (the original's normal at
+    the face's middle, averaged over its facets within SMOOTH x e / 8 of the foot), or an
+    edge bending over FOLD_DIHEDRAL where the original turns less than FOLD_TURN across it."""
+    bad = {}
+    faces = [int(f) for f in faces]
+    if faces:
+        S = [face_source(geo, f) for f in faces]
+        Nn, ok = target.normal_at_many(geo.centres[faces], S, SMOOTH * BEND_HALF * e, REACH * e)
+        dots = (Nn * geo.normals[faces]).sum(axis=1)
+        for f, d, k in zip(faces, dots.tolist(), ok.tolist()):
+            if k and d < 0.0:
+                bad[f] = 180.0
+    fs = set(faces)
+    edges = [ei for ei in sorted({x for f in faces for x in geo.face_edges[f]})
+             if len(geo.edge_faces[ei]) == 2 and (geo.edge_faces[ei][0] in fs or geo.edge_faces[ei][1] in fs)]
+    ang = _dihedrals(geo, edges)
+    cand = [(ei, float(a)) for ei, a in zip(edges, ang.tolist()) if a > FOLD_DIHEDRAL]
+    mids, us, srcs = [], [], []
+    for ei, _a in cand:
+        m, u = _across(geo, ei)
+        mids.append(m)
+        us.append(u if u is not None else geo.normals[geo.edge_faces[ei][0]])
+        srcs.append(face_source(geo, geo.edge_faces[ei][0]))
+    turns = _turns_across(target, mids, us, BEND_HALF * e, srcs) if cand else []
+    for (ei, a), t in zip(cand, turns):
+        if np.isfinite(t) and t < FOLD_TURN:
+            for f in geo.edge_faces[ei]:
                 if f in fs:
-                    bad[f] = max(bad.get(f, 0.0), ang)
+                    bad[f] = max(bad.get(f, 0.0), a)
     return _group(geo, "fold", bad, lambda i, v: "a fold (faces turned over)" if len(i) < 3 else
                   f"a fold ({len(i)} faces turned over)", lambda v: 0.0, lambda v: max(v) / 90.0)
 
@@ -1610,8 +2174,8 @@ def _patch_creases(geo: Geo, faces, target: Target, e: float) -> dict:
     fs = set(faces)
     for src in sorted(by_src):
         fl = by_src[src]
-        C = np.array([geo.co[list(geo.faces[f])].mean(axis=0) for f in fl])
-        radius = max(float(geo.side_lengths(f).max()) for f in fl)
+        C = geo.centres[fl]
+        radius = float(np.maximum.reduceat(geo.sides, geo.ls)[fl].max())
         cp = target.crease_points(C, radius, e, src)
         for i in range(len(cp["co"])):
             p = Vector(cp["co"][i])
@@ -1692,49 +2256,46 @@ def _wrong_bends(geo: Geo, faces, target: Target, cp: dict, e: float) -> list:
     """A low edge bending BEND degrees or more where the original turns less than half as much
     across it, with a sharp crease of the original within one e: the faceting of a crease the
     faces cut across. The original's turn is measured right across the edge (+- BEND_HALF x e,
-    clear of a crease beside it) and taken over the same span as the low's own bend (between its
-    two faces' middles): where the original curves smoothly (a horn, a limb) the low bends with
-    it at every edge and that is no fault; where it is flat across the edge, the bend belongs to
-    the crease beside it."""
+    clear of a crease beside it; _turns_across) and taken over the same span as the low's own
+    bend (between its two faces' middles): where the original curves smoothly (a horn, a limb)
+    the low bends with it at every edge and that is no fault; where it is flat across the edge,
+    the bend belongs to the crease beside it."""
     if not len(cp["co"]):
         return []
     from mathutils.kdtree import KDTree
     kd = KDTree(len(cp["co"]))
-    for i, c in enumerate(cp["co"]):
+    for i, c in enumerate(cp["co"].tolist()):
         kd.insert(c, i)
     kd.balance()
-    fs = set(faces)
-    N = geo.normals
-    bad, pts = {}, {}
-    for ei in sorted({x for f in faces for x in geo.face_edges[f]}):
+    fs = set(int(f) for f in faces)
+    edges = [ei for ei in sorted({x for f in fs for x in geo.face_edges[f]})
+             if len(geo.edge_faces[ei]) == 2 and geo.edge_faces[ei][0] in fs and geo.edge_faces[ei][1] in fs]
+    ang = _dihedrals(geo, edges)
+    cand, mids, us, srcs = [], [], [], []
+    for ei, a in zip(edges, ang.tolist()):
+        if not a >= BEND:
+            continue
+        m, u = _across(geo, ei)
+        if u is None or kd.find(m.tolist())[2] > e:
+            continue
+        cand.append((ei, a))
+        mids.append(m)
+        us.append(u)
+        srcs.append(face_source(geo, geo.edge_faces[ei][0]))
+    if not cand:
+        return []
+    turns = _turns_across(target, mids, us, BEND_HALF * e, srcs)
+    C = geo.centres
+    bad = {}
+    for (ei, a), t, u in zip(cand, turns.tolist(), us):
+        if not np.isfinite(t):
+            continue
         lf = geo.edge_faces[ei]
-        if len(lf) != 2 or not (lf[0] in fs and lf[1] in fs):
-            continue
-        ang = math.degrees(math.acos(float(np.clip(np.dot(N[lf[0]], N[lf[1]]), -1.0, 1.0))))
-        if ang < BEND:
-            continue
-        a, b = geo.co[geo.edges[ei][0]], geo.co[geo.edges[ei][1]]
-        mid = 0.5 * (a + b)
-        if kd.find(mid)[2] > e:
-            continue
-        n = N[lf[0]] + N[lf[1]]
-        ln = float(np.linalg.norm(n))
-        d = b - a
-        dl = float(np.linalg.norm(d))
-        if ln <= 1e-12 or dl <= 0:
-            continue
-        u = np.cross(n / ln, d / dl)
-        turn = _turn_across(target, mid, u, BEND_HALF * e, face_source(geo, lf[0]))
-        if turn is None:
-            continue
-        c0 = geo.co[list(geo.faces[lf[0]])].mean(axis=0)
-        c1 = geo.co[list(geo.faces[lf[1]])].mean(axis=0)
-        span = abs(float(np.dot(c1 - c0, u)))
-        if turn * span / (2.0 * BEND_HALF * e) >= 0.5 * ang:
+        span = abs(float(np.dot(C[lf[1]] - C[lf[0]], u)))
+        if t * span / (2.0 * BEND_HALF * e) >= 0.5 * a:
             continue
         for f in lf:
-            bad[f] = max(bad.get(f, 0.0), ang)
-        pts[ei] = mid
+            bad[f] = max(bad.get(f, 0.0), a)
     return _group(geo, "bend in the wrong place", bad,
                   lambda i, v: "bent where the original is not" if len(i) <= 2 else
                   f"{len(i)} faces bent where the original is not",
@@ -1743,25 +2304,43 @@ def _wrong_bends(geo: Geo, faces, target: Target, cp: dict, e: float) -> list:
 
 def _shape_faults(geo: Geo, faces) -> dict:
     """needle (a corner under NEEDLE deg), long face (longest / shortest side over LONG), flat
-    corner (a quad corner over FLAT): face -> its measure. Faces with a crease edge (carve's or
-    Follow crease's own lines) only for a corner under NEEDLE_CREASE."""
+    corner (a quad corner over FLAT, or any face's corner over REFLEX: caved in): face -> its
+    measure. Faces with a crease edge (carve's or Follow crease's own lines) only for a corner
+    under NEEDLE_CREASE. Corners are signed (Geo.angles), so a caved-in quad is seen."""
     out = {"needle": {}, "long face": {}, "flat corner": {}}
-    for fi in faces:
-        ang = geo.corners(fi)
-        on_crease = any(geo.crease[x] for x in geo.face_edges[fi])
-        lo = min(ang)
-        if on_crease:
-            if lo < NEEDLE_CREASE:
-                out["needle"][fi] = NEEDLE / max(lo, 1e-6)
+    faces = np.asarray(sorted(int(f) for f in faces), np.int64)
+    if not len(faces):
+        return out
+    ls, lt = geo.ls, geo.lt
+    lo = np.minimum.reduceat(geo.angles, ls)[faces]
+    hi = np.maximum.reduceat(geo.angles, ls)[faces]
+    smin = np.minimum.reduceat(geo.sides, ls)[faces]
+    smax = np.maximum.reduceat(geo.sides, ls)[faces]
+    crease = np.maximum.reduceat(geo.crease[geo.le].astype(np.int8), ls)[faces] > 0 if len(geo.crease) \
+        else np.zeros(len(faces), bool)
+    k = lt[faces]
+    for f, a, b, s0, s1, c, n in zip(faces.tolist(), lo.tolist(), hi.tolist(), smin.tolist(), smax.tolist(),
+                                     crease.tolist(), k.tolist()):
+        if c:
+            if a < NEEDLE_CREASE:
+                out["needle"][f] = NEEDLE / max(a, 1e-6)
             continue
-        if lo < NEEDLE:
-            out["needle"][fi] = NEEDLE / max(lo, 1e-6)
-        sl = geo.side_lengths(fi)
-        if float(sl.min()) <= 0 or float(sl.max()) / float(sl.min()) > LONG:
-            out["long face"][fi] = float(sl.max()) / max(float(sl.min()), 1e-300) / LONG
-        if len(ang) == 4 and max(ang) > FLAT:
-            out["flat corner"][fi] = max(ang) / FLAT
+        if a < NEEDLE:
+            out["needle"][f] = NEEDLE / max(a, 1e-6)
+        if s0 <= 0 or s1 / s0 > LONG:
+            out["long face"][f] = s1 / max(s0, 1e-300) / LONG
+        if (n == 4 and b > FLAT) or (n > 4 and b > REFLEX):
+            out["flat corner"][f] = b / FLAT
     return out
+
+
+def caved(geo: Geo, faces) -> list:
+    """Faces with a corner turned inwards (over REFLEX degrees: a caved-in face)."""
+    faces = np.asarray(sorted(int(f) for f in faces), np.int64)
+    if not len(faces):
+        return []
+    hi = np.maximum.reduceat(geo.angles, geo.ls)[faces]
+    return faces[(hi > REFLEX) & (geo.lt[faces] > 3)].tolist()
 
 
 def irregular(geo: Geo, v) -> bool:
@@ -1801,18 +2380,17 @@ def _jumps(geo: Geo, faces) -> dict:
     """A face whose mean edge is over JUMP x, or under 1 / JUMP x, the median of its
     neighbours' (faces across its edges)."""
     out = {}
-    mean = {}
-
-    def m(f):
-        if f not in mean:
-            mean[f] = float(np.mean(geo.side_lengths(f)))
-        return mean[f]
+    if not len(geo.lt):
+        return out
+    mean = (np.add.reduceat(geo.sides, geo.ls) / geo.lt).tolist()
     for fi in faces:
         nb = sorted({g for x in geo.face_edges[fi] for g in geo.edge_faces[x] if g != fi})
         if not nb:
             continue
-        med = float(np.median([m(g) for g in nb]))
-        r = m(fi) / med if med > 0 else math.inf
+        vals = sorted(mean[g] for g in nb)
+        h = len(vals) // 2
+        med = vals[h] if len(vals) % 2 else 0.5 * (vals[h - 1] + vals[h])
+        r = mean[fi] / med if med > 0 else math.inf
         if r > JUMP or r < 1.0 / JUMP:
             out[fi] = max(r, 1.0 / r if r > 0 else math.inf) / JUMP
     return out
@@ -1877,25 +2455,28 @@ class Verdict:
 GATE_ROWS = {"G1": "Left as it was: it moved faces outside", "G2": "Left as it was: it would open the mesh",
              "G3": "Left as it was: it made a fold", "G4": "Left as it was: farther from the original",
              "G5": "Left as it was: it made a dent or a bump", "G6": "Left as it was: faces got a worse shape",
-             "G7": "Left as it was: nothing got better"}
+             "G7": "Left as it was: nothing got better", "G4-none": "Left as it was: no original found here"}
 
 
 def _shape_stats(geo: Geo, faces) -> dict:
-    worst, flat = 180.0, 0.0
-    for f in faces:
-        a = geo.corners(f)
-        worst = min(worst, min(a))
-        if len(a) == 4:
-            flat = max(flat, max(a))
-    return {"worst": worst, "flat": flat}
+    """worst: the smallest corner; flat: the flattest quad corner (signed: a caved-in corner
+    reads over 180); caved: faces with a corner turned inwards."""
+    faces = np.asarray(sorted(int(f) for f in faces), np.int64)
+    if not len(faces):
+        return {"worst": 180.0, "flat": 0.0, "caved": 0}
+    lo = np.minimum.reduceat(geo.angles, geo.ls)[faces]
+    hi = np.maximum.reduceat(geo.angles, geo.ls)[faces]
+    quad = geo.lt[faces] == 4
+    return {"worst": float(min(180.0, lo.min())), "flat": float(hi[quad].max()) if quad.any() else 0.0,
+            "caved": len(caved(geo, faces))}
 
 
 class Goal:
     """What a tool must reach (G7). kind 'auto': at least one finding resolved and none added;
-    'fit': the both-ways gap falls by at least `gain`; 'none': no goal (the other gates only).
-    tris: how many more triangles the tool may add (the triangle count may not grow otherwise).
-    border_jump: density jumps on the patch's border ring are exempt up to this ratio (Denser,
-    Coarser)."""
+    'fit': the both-ways gap falls by at least `gain` (and by more than the float-noise floor,
+    FIT_FLOOR x tol); 'none': no goal (the other gates only). tris: how many more triangles
+    the tool may add (the triangle count may not grow otherwise). border_jump: density jumps on
+    the patch's border ring are exempt up to this ratio (Denser, Coarser)."""
 
     def __init__(self, kind: str = "auto", gain: float = 0.02, tris: int = 0, border_jump: float = 0.0,
                  check=None):
@@ -1908,13 +2489,37 @@ class Goal:
             return True
         if self.kind == "fit":
             b, a = measures.get("fit_before", 0.0), measures.get("fit_after", 0.0)
-            return a <= (1.0 - self.gain) * b
+            return a <= (1.0 - self.gain) * b - measures.get("fit_floor", 0.0)
         cb, ca = counts(before), counts(after)
         return sum(ca.values()) < sum(cb.values()) and all(ca[k] <= cb[k] for k in KINDS)
 
 
 def _tris(geo: Geo, faces) -> int:
     return sum(len(geo.faces[f]) - 2 for f in faces)
+
+
+def _by_id(ids_from: np.ndarray, ids_to: np.ndarray) -> np.ndarray:
+    """For each id of ids_from: its index in ids_to (-1 where absent; 0 ids never match)."""
+    out = np.full(len(ids_from), -1, np.int64)
+    nz = np.flatnonzero(ids_to)
+    if not len(nz) or not len(ids_from):
+        return out
+    order = nz[np.argsort(ids_to[nz], kind="stable")]
+    keys = ids_to[order]
+    pos = np.searchsorted(keys, ids_from)
+    pos = np.clip(pos, 0, len(keys) - 1)
+    hit = (keys[pos] == ids_from) & (ids_from != 0)
+    out[hit] = order[pos[hit]]
+    return out
+
+
+def _corner_index(geo: Geo, faces: np.ndarray) -> np.ndarray:
+    """The corner (loop) indices of some faces, one face after another."""
+    faces = np.asarray(faces, np.int64)
+    cnt = geo.lt[faces]
+    if not len(faces):
+        return np.zeros(0, np.int64)
+    return np.repeat(geo.ls[faces], cnt) + (np.arange(int(cnt.sum())) - np.repeat(np.cumsum(cnt) - cnt, cnt))
 
 
 def verify(before: Geo, after: Geo, patch: Patch, target: Target, base: Geo | None = None,
@@ -1926,40 +2531,42 @@ def verify(before: Geo, after: Geo, patch: Patch, target: Target, base: Geo | No
          pinned one, keeps its coordinates and corners bit for bit (by forge_id);
       G2 no new defects (open, broken, loose, stacked, doubled) on the patch + one ring;
       G3 no new folds; G5 no new dent or bump (or fewer and smaller);
-      G4 the both-ways gap at most FIT_GROWTH x the base region's and x before's;
+      G4 the both-ways gap at most FIT_GROWTH x the base region's and x before's, + FIT_FLOOR x
+         tol (float noise where the low lies on the original is not a gap); samples that find
+         no original cannot be judged: a fix whose patch finds none is refused;
       G6 worst corner >= min(base worst, ANGLE_FLOOR), flattest <= max(base flattest, FLAT), no
-         face under AREA_FLOOR x its own area before, needle / long / flat / jump counts not up,
-         triangles not up (beyond goal.tris);
+         face caved in that was not (a corner over REFLEX), no face under AREA_FLOOR x its own
+         area before (the same face by its points, forge_was: a move-only fix that shrinks a
+         face is seen), needle / long / flat / jump counts not up, triangles not up (beyond
+         goal.tris);
       G7 the goal (Goal).
     findings_before / after: diagnose() results when the caller has them."""
     v = Verdict()
     goal = goal or Goal("auto")
-    movable = set(patch.inner)
-    pf_ids = set(patch.faces)
+    movable = np.asarray(sorted(set(int(k) for k in patch.inner)), np.int64)
+    pf_ids = set(int(k) for k in patch.faces)
     # -- G1, by forge_id
-    bv, av = before.vert_by_id(), after.vert_by_id()
-    bf, af = before.face_by_id(), after.face_by_id()
-    for k, i in bv.items():
-        j = av.get(k)
-        if j is None:
-            if k not in movable:
-                v.fail("G1", GATE_ROWS["G1"])
-                break
-            continue
-        if k not in movable and not np.array_equal(before.co[i].astype(np.float32), after.co[j].astype(np.float32)):
+    j = _by_id(before.vid, after.vid)
+    fixed = ~np.isin(before.vid, movable)
+    gone = fixed & (j < 0)
+    if gone.any():
+        v.fail("G1", GATE_ROWS["G1"])
+    else:
+        jj = j[fixed]
+        if len(jj) and not np.array_equal(before.co[fixed].astype(np.float32), after.co[jj].astype(np.float32)):
             v.fail("G1", GATE_ROWS["G1"])
-            break
     if "G1" not in v.failed:
-        for k, i in bf.items():
-            if k in pf_ids:
-                continue
-            j = af.get(k)
-            if j is None or [int(before.vid[x]) for x in before.faces[i]] != [int(after.vid[x]) for x in after.faces[j]]:
-                v.fail("G1", GATE_ROWS["G1"])
-                break
-    # the patch in each state: its faces by id, plus the faces the op made (id 0) - or, for a
-    # face count unchanged, the same ids
-    a_faces = sorted([af[k] for k in patch.faces if k in af] + [j for j, k in enumerate(after.fid) if k == 0])
+        # every face outside the patch: there by id, on the same points in the same order
+        bi = np.flatnonzero((before.fid != 0) & ~np.isin(before.fid, np.asarray(sorted(pf_ids), np.int64)))
+        q = _by_id(before.fid[bi], after.fid)
+        if (q < 0).any() or (before.lt[bi] != after.lt[np.maximum(q, 0)]).any():
+            v.fail("G1", GATE_ROWS["G1"])
+        elif len(bi) and not np.array_equal(before.vid[before.lv[_corner_index(before, bi)]],
+                                            after.vid[after.lv[_corner_index(after, q)]]):
+            v.fail("G1", GATE_ROWS["G1"])
+    # the patch in each state: its faces by id, plus the faces the op made or changed (id 0)
+    bf, af = before.face_by_id(), after.face_by_id()
+    a_faces = sorted([af[k] for k in patch.faces if k in af] + np.flatnonzero(after.fid == 0).tolist())
     b_faces = sorted(bf[k] for k in patch.faces if k in bf)
     # -- G2 (patch + one ring)
     db = defect_counts(before, sorted(set(b_faces) | set(before.face_ring(b_faces, 1))))
@@ -1967,51 +2574,68 @@ def verify(before: Geo, after: Geo, patch: Patch, target: Target, base: Geo | No
     v.measures["defects"] = {"before": db, "after": da}
     if any(da[k] > db[k] for k in db):
         v.fail("G2", GATE_ROWS["G2"])
-    # -- findings
+    # -- findings (the dent gate's measure once per state: G5 uses the same)
     e = patch.e_loc or e_local(before, b_faces)
+    gb = face_gaps(before, b_faces, target)
+    ga = face_gaps(after, a_faces, target)
     if findings_before is None:
-        findings_before = diagnose(before, None, target, faces=b_faces, e=e)
+        findings_before = diagnose(before, None, target, faces=b_faces, e=e, gaps=gb)
     if findings_after is None:
-        findings_after = diagnose(after, None, target, faces=a_faces, e=e)
+        findings_after = diagnose(after, None, target, faces=a_faces, e=e, gaps=ga)
     cb, ca = counts(findings_before), counts(findings_after)
     v.measures["findings"] = {"before": cb, "after": ca}
     if ca["fold"] > cb["fold"]:
         v.fail("G3", GATE_ROWS["G3"])
     # -- G4: each pair of states on the same original points (those under both)
-    out_b, ub = _out_under(before, b_faces, target)
-    out_a, ua = _out_under(after, a_faces, target)
+    floor = FIT_FLOOR * before.tol
+    v.measures["fit_floor"] = floor
+    out_b, ub, miss_b = _out_under(before, b_faces, target)
+    out_a, ua, miss_a = _out_under(after, a_faces, target)
+    v.measures["fit_missing"] = {"before": miss_b, "after": miss_a}
+    judged_a = sum(1 for f in a_faces if judged(after, f))
+    if judged_a and (not out_a or miss_a > miss_b):
+        v.fail("G4", GATE_ROWS["G4-none"])     # (nothing to measure against is no pass)
     fit_b = _rms(out_b) + _rms(_back(before, b_faces, ub + ua))
     fit_a = _rms(out_a) + _rms(_back(after, a_faces, ua + ub))
     v.measures["fit_before"], v.measures["fit_after"] = fit_b, fit_a
-    if fit_a > FIT_GROWTH * fit_b:
+    if fit_a > FIT_GROWTH * fit_b + floor:
         v.fail("G4", GATE_ROWS["G4"])
     base_faces = base_region(base, after, a_faces, e) if base is not None else []
     if base_faces:
         # (the base region reaches a little past the patch: measured back from the original
         # under the patch only, so both cover the same original)
-        out_0, _u0 = _out_under(base, base_faces, target)
+        out_0, _u0, _m0 = _out_under(base, base_faces, target)
         fit_0 = _rms(out_0) + _rms(_back(base, base_faces, ua))
         fit_a0 = _rms(out_a) + _rms(_back(after, a_faces, ua))
         v.measures["fit_base"], v.measures["fit_after_vs_base"] = fit_0, fit_a0
-        if fit_a0 > FIT_GROWTH * fit_0:
+        if fit_a0 > FIT_GROWTH * fit_0 + floor:
             v.fail("G4", GATE_ROWS["G4"])
     # -- G5
-    gb = face_gaps(before, b_faces, target)
-    ga = face_gaps(after, a_faces, target)
     v.measures["gaps"] = {"before": len(gb), "after": len(ga)}
     if ga and not (len(ga) < len(gb) and max(abs(x) for x in ga.values()) < max(abs(x) for x in gb.values())):
         v.fail("G5", GATE_ROWS["G5"])
     # -- G6
-    sb = _shape_stats(base, base_faces) if base_faces else _shape_stats(before, b_faces)
+    s_before = _shape_stats(before, b_faces)
+    sb = _shape_stats(base, base_faces) if base_faces else s_before
     sa = _shape_stats(after, a_faces)
-    v.measures["shape"] = {"base": sb, "after": sa}
+    v.measures["shape"] = {"base": sb, "before": s_before, "after": sa}
     if sa["worst"] < min(sb["worst"], ANGLE_FLOOR) or sa["flat"] > max(sb["flat"], FLAT):
         v.fail("G6", GATE_ROWS["G6"])
-    for k, j in af.items():
-        i = bf.get(k)
-        if i is not None and k in pf_ids and after.face_area(j) < AREA_FLOOR * before.face_area(i):
-            v.fail("G6", GATE_ROWS["G6"])
-            break
+    if sa["caved"] > s_before["caved"]:
+        v.fail("G6", GATE_ROWS["G6"])
+    # the same face before and after (forge_was: its points, moved or not), its area
+    small = 1.0
+    for q in a_faces:
+        k = int(after.was_fid[q])
+        i = bf.get(k) if k in pf_ids else None
+        if i is None:
+            continue
+        a0 = float(before.areas[i])
+        if a0 > 0.0:
+            small = min(small, float(after.areas[q]) / a0)
+    v.measures["area_smallest"] = small
+    if small < AREA_FLOOR:
+        v.fail("G6", GATE_ROWS["G6"])
     fb, fa = face_counts(findings_before), face_counts(findings_after)
     jb, ja = fb["density jump"], fa["density jump"]
     if goal.border_jump:
@@ -2053,18 +2677,17 @@ def base_region(base: Geo, geo: Geo, faces, e: float) -> list:
     kd = getattr(base, "_face_kd", None)
     if kd is None:
         kd = KDTree(len(base.faces))
-        for i, f in enumerate(base.faces):
-            kd.insert(base.co[list(f)].mean(axis=0), i)
+        for i, c in enumerate(base.centres.tolist()):
+            kd.insert(c, i)
         kd.balance()
         base._face_kd = kd                       # (kept with the base read: built once per part)
-    pts = [geo.co[list(geo.faces[f])].mean(axis=0) for f in faces] + \
-        [geo.co[v] for f in faces for v in geo.faces[f]]
+    faces = [int(f) for f in faces]
+    pts = geo.centres[faces].tolist() + [geo.co[v].tolist() for f in faces for v in geo.faces[f]]
     out = set()
     for p in pts:
         for _co, i, _d in kd.find_range(p, e):
             out.add(int(i))
     return sorted(out)
-
 
 
 # ----------------------------------------------------------------------------- transactions
@@ -2095,12 +2718,9 @@ class Transaction:
         self.done = False
 
     def before_geo(self) -> Geo:
-        """The mesh before the fix, read from the stamped copy as it was handed out."""
+        """The mesh before the fix, with the ids the work copy was stamped with (index + 1)."""
         if self._before is None:
-            tmp = self.bm.copy()
-            stamp_ids(tmp)
-            self._before = Geo(tmp, self.ob.data)
-            tmp.free()
+            self._before = Geo(self.bm)
         return self._before
 
     def work_geo(self) -> Geo:
