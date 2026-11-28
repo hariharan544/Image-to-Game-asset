@@ -2609,14 +2609,19 @@ def verify(before: Geo, after: Geo, patch: Patch, target: Target, base: Geo | No
       G1 nothing outside moves: every point and face outside the patch, and every made or
          pinned one, keeps its coordinates and corners bit for bit (by forge_id);
       G2 no new defects (open, broken, loose, stacked, doubled) on the patch + one ring;
-      G3 no new folds; G5 no new dent or bump (or fewer and smaller);
-      G4 the both-ways gap at most FIT_GROWTH x the base region's and x before's, + FIT_FLOOR x
-         tol (float noise where the low lies on the original is not a gap); samples that find
-         no original cannot be judged: a fix whose patch finds none is refused;
-      G6 worst corner >= min(base worst, ANGLE_FLOOR), flattest <= max(base flattest, FLAT), no
+      G3 no new folds; G5 no new dent or bump (not more faces off the original beyond their
+         allowance, none deeper);
+      G4 the both-ways gap at most FIT_GROWTH x before's, + FIT_FLOOR x tol (float noise where
+         the low lies on the original is not a gap), and at most FIT_GROWTH x the base region's
+         - or, where the patch lies beyond Step 4's own result (a defect made since), no farther
+         than before at all; samples that find no original cannot be judged: a fix whose patch
+         finds none is refused;
+      G6 worst corner >= min(base worst, ANGLE_FLOOR), flattest <= max(base flattest, FLAT) - or
+         no worse than before where it already was past them -, no
          face caved in that was not (a corner over REFLEX), no face under AREA_FLOOR x its own
-         area before (the same face by its points, forge_was: a move-only fix that shrinks a
-         face is seen), needle / long / flat / jump counts not up, triangles not up (beyond
+         area before and of the local quad (e x e) (the same face by its points, forge_was: a
+         move-only fix that shrinks a face is seen), needle / long / flat / jump counts not up,
+         triangles not up (beyond
          goal.tris);
       G7 the goal (Goal).
     findings_before / after: diagnose() results when the caller has them."""
@@ -2693,7 +2698,9 @@ def verify(before: Geo, after: Geo, patch: Patch, target: Target, base: Geo | No
             v.fail("G4", GATE_ROWS["G4"])
     # -- G5
     v.measures["gaps"] = {"before": len(gb), "after": len(ga)}
-    if ga and not (len(ga) < len(gb) and max(abs(x) for x in ga.values()) < max(abs(x) for x in gb.values())):
+    # (no new dent or bump: not more faces off the original beyond their allowance, none deeper -
+    # a dent Step 4 made beside the spot may stay as it was)
+    if ga and (len(ga) > len(gb) or max(abs(x) for x in ga.values()) > max(abs(x) for x in gb.values()) + floor):
         v.fail("G5", GATE_ROWS["G5"])
     # -- G6
     s_before = _shape_stats(before, b_faces)

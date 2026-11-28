@@ -82,10 +82,10 @@ PLURAL = {"dent": ("a dent", "dents"), "bump": ("a bump", "bumps"), "fold": ("a 
           "density jump": ("a jump in quad size", "jumps in quad size"), "defect": ("a hole or doubled face",
                                                                                "holes or doubled faces"),
           "painted full red": ("full-red paint", "full-red paint")}
-SHORT = {"dent": "dent", "bump": "bump", "fold": "fold", "crease cut across": "crease cut",
-         "bend in the wrong place": "bad bend", "needle": "thin face", "long face": "thin face",
-         "flat corner": "flat corner", "pole on a crease": "crease pole", "density jump": "size jump",
-         "defect": "hole", "painted full red": "red paint"}
+SHORT = {"dent": "a dent", "bump": "a bump", "fold": "a fold", "crease cut across": "a crease cut",
+         "bend in the wrong place": "a bad bend", "needle": "thin faces", "long face": "thin faces",
+         "flat corner": "a flat corner", "pole on a crease": "a crease pole", "density jump": "a size jump",
+         "defect": "a hole", "painted full red": "red paint"}
 
 
 def _count_words(kind: str, n: int) -> str:
@@ -100,19 +100,25 @@ def _mm(x: float) -> str:
 
 # ----------------------------------------------------------------------------- the patch as local arrays
 
+def _cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Row-wise cross product (np.cross costs more than the sum on a few rows)."""
+    return np.stack([a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1], a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2],
+                     a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]], axis=1)
+
+
 class _Mini:
     """Some faces on a set of points, read like fixkit.Geo for the face lookups and the shape
-    measures (co, faces, normals, centres, side_lengths, fit, made, angles)."""
+    measures (co, faces, normals, centres, side_lengths, fit, made; angles when asked)."""
 
     def __init__(self, P: np.ndarray, faces: list, fit: np.ndarray):
         self.co = P
         self.faces = faces
         self.fit = fit
         self.made = np.zeros(len(faces), bool)
-        lt = np.array([len(f) for f in faces], np.int64)
+        lt = np.fromiter((len(f) for f in faces), np.int64, len(faces))
         self.lt = lt
         self.ls = np.cumsum(lt) - lt
-        self.lv = np.array([v for f in faces for v in f], np.int64)
+        self.lv = np.fromiter((v for f in faces for v in f), np.int64, int(lt.sum()))
         nl = len(self.lv)
         off = np.arange(nl) - np.repeat(self.ls, lt)
         start = np.repeat(self.ls, lt)
@@ -120,23 +126,36 @@ class _Mini:
         self.nxt = start + (off + 1) % np.maximum(tot, 1)
         self.prv = start + (off - 1) % np.maximum(tot, 1)
         self.lf = np.repeat(np.arange(len(faces)), lt)
+        self._angles = None
         if len(faces):
-            n = np.add.reduceat(np.cross(P[self.lv], P[self.lv[self.nxt]]), self.ls, axis=0)
-            ln = np.linalg.norm(n, axis=1, keepdims=True)
+            Q = P[self.lv]
+            self._q, self._qn = Q, Q[self.nxt]
+            n = np.add.reduceat(_cross(Q, self._qn), self.ls, axis=0)
+            ln = np.sqrt((n * n).sum(axis=1))[:, None]
             self.normals = np.where(ln > 0, n / np.where(ln > 0, ln, 1.0), 0.0)
             self.areas = 0.5 * ln[:, 0]
-            self.centres = np.add.reduceat(P[self.lv], self.ls, axis=0) / lt[:, None]
-            self.sides = np.linalg.norm(P[self.lv] - P[self.lv[self.nxt]], axis=1)
-            Q = P[self.lv]
-            a = P[self.lv[self.prv]] - Q
-            b = P[self.lv[self.nxt]] - Q
-            ang = np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b), axis=1), (a * b).sum(axis=1)))
-            turn = (np.cross(-a, b) * self.normals[self.lf]).sum(axis=1)
-            ok = (np.linalg.norm(a, axis=1) > 0) & (np.linalg.norm(b, axis=1) > 0)
-            self.angles = np.where(ok, np.where(turn < 0.0, 360.0 - ang, ang), 0.0)
+            self.centres = np.add.reduceat(Q, self.ls, axis=0) / lt[:, None]
+            d = Q - self._qn
+            self.sides = np.sqrt((d * d).sum(axis=1))
         else:
             self.normals = self.centres = np.zeros((0, 3))
-            self.areas = self.sides = self.angles = np.zeros(0)
+            self.areas = self.sides = np.zeros(0)
+            self._angles = np.zeros(0)
+
+    @property
+    def angles(self) -> np.ndarray:
+        """Per corner, in degrees, signed against the face's normal (a caved-in corner reads over
+        180), as fixkit.Geo.angles."""
+        if self._angles is None:
+            Q = self._q
+            a = self.co[self.lv[self.prv]] - Q
+            b = self._qn - Q
+            cr = _cross(a, b)
+            ang = np.degrees(np.arctan2(np.sqrt((cr * cr).sum(axis=1)), (a * b).sum(axis=1)))
+            turn = (_cross(-a, b) * self.normals[self.lf]).sum(axis=1)
+            ok = ((a * a).sum(axis=1) > 0) & ((b * b).sum(axis=1) > 0)
+            self._angles = np.where(ok, np.where(turn < 0.0, 360.0 - ang, ang), 0.0)
+        return self._angles
 
     def side_lengths(self, fi):
         s = int(self.ls[fi])
@@ -146,8 +165,9 @@ class _Mini:
         """worst corner, flattest quad corner, caved-in faces, edge-length spread (CV)."""
         if not len(self.faces):
             return {"worst": 180.0, "flat": 0.0, "caved": 0, "cv": 0.0}
-        lo = np.minimum.reduceat(self.angles, self.ls)
-        hi = np.maximum.reduceat(self.angles, self.ls)
+        ang = self.angles
+        lo = np.minimum.reduceat(ang, self.ls)
+        hi = np.maximum.reduceat(ang, self.ls)
         quad = self.lt == 4
         s = self.sides
         return {"worst": float(min(180.0, lo.min())), "flat": float(hi[quad].max()) if quad.any() else 0.0,
@@ -198,6 +218,19 @@ class _Local:
         self.e = patch.e_loc or K.e_local(g, fi)
         self.tol = g.tol
         self.size = g.size
+
+    def around(self, j: int) -> list:
+        """The faces within two rings of point j's own (those that can cover the original its
+        faces cover, also after a move of a few edges), kept."""
+        if not hasattr(self, "_around"):
+            self._around = {}
+        out = self._around.get(j)
+        if out is None:
+            cur = set(self.vfaces[j])
+            for _r in range(2):
+                cur |= {g for f in list(cur) for v in self.faces[f] for g in self.vfaces[v]}
+            out = self._around[j] = sorted(cur)
+        return out
 
     def mini(self, P, faces_idx=None) -> _Mini:
         if faces_idx is None:
@@ -291,17 +324,19 @@ def _measure(loc: _Local, target: K.Target, P: np.ndarray, faces_idx) -> tuple:
     return m, outs, under, dig
 
 
-def _both_ways(loc, target, A, B, faces_idx) -> tuple:
+def _both_ways(loc, target, A, B, faces_idx, j=None) -> tuple:
     """(out A, back A, dig A, out B, back B, dig B) of a point's faces in two states: out from
     samples on them to the original; back from the original points under the samples of both
-    states to the patch's surface in each (all its faces: the original a moved face no longer
-    covers is covered by its neighbours, or not at all)."""
+    states to the patch's surface round them in each (the faces within two rings of point j's,
+    or all the patch's: the original a moved face no longer covers is covered by its neighbours,
+    or not at all)."""
     _ma, oa, ua, da = _measure(loc, target, A, faces_idx)
     _mb, ob, ub, db = _measure(loc, target, B, faces_idx)
     pts = ua + ub
-    idx = range(len(loc.faces))
-    back_a = K._rms(K._back(loc.mini(A), idx, pts))
-    back_b = K._rms(K._back(loc.mini(B), idx, pts))
+    near = loc.around(j) if j is not None else list(range(len(loc.faces)))
+    idx = range(len(near))
+    back_a = K._rms(K._back(loc.mini(A, near), idx, pts))
+    back_b = K._rms(K._back(loc.mini(B, near), idx, pts))
     return K._rms(oa), back_a, da, K._rms(ob), back_b, db
 
 
@@ -312,10 +347,14 @@ def _shape_ok(loc, A, faces_idx, orig: dict) -> bool:
     m = loc.mini(A, faces_idx)
     s = m.shape()
     o = orig["mini"]
-    lo = min(float(np.minimum.reduceat(o.angles, o.ls)[faces_idx].min()), 180.0)
+    if "lo" not in orig:
+        orig["lo"] = np.minimum.reduceat(o.angles, o.ls)
+        orig["hi"] = np.maximum.reduceat(o.angles, o.ls)
+    lo = min(float(orig["lo"][faces_idx].min()), 180.0)
     quad = o.lt[faces_idx] == 4
-    hi = float(np.maximum.reduceat(o.angles, o.ls)[faces_idx][quad].max()) if quad.any() else 0.0
-    caved0 = int(((np.maximum.reduceat(o.angles, o.ls)[faces_idx] > K.REFLEX) & (o.lt[faces_idx] > 3)).sum())
+    hi_f = orig["hi"][faces_idx]
+    hi = float(hi_f[quad].max()) if quad.any() else 0.0
+    caved0 = int(((hi_f > K.REFLEX) & (o.lt[faces_idx] > 3)).sum())
     if (s["worst"] < min(lo, K.ANGLE_FLOOR) and s["worst"] < lo) or (s["flat"] > max(hi, K.FLAT) and s["flat"] > hi) \
             or s["caved"] > caved0:
         return False
@@ -326,7 +365,7 @@ def _shape_ok(loc, A, faces_idx, orig: dict) -> bool:
 def _rule_closer(loc, target, A, B, faces_idx, j) -> bool:
     """Snap's rule (the dent work's): the point's faces strictly closer to the original both
     ways (over the float-noise floor), and no deeper into it (than tol, or than before)."""
-    oa, ba, da, ob, bb, db = _both_ways(loc, target, A, B, faces_idx)
+    oa, ba, da, ob, bb, db = _both_ways(loc, target, A, B, faces_idx, j)
     floor = K.FIT_FLOOR * loc.tol
     return oa <= ob + floor and ba <= bb + floor and oa + ba < ob + bb - floor and da <= max(db, loc.tol)
 
@@ -335,7 +374,7 @@ def _rule_slack(loc, target, A, B, faces_idx, j) -> bool:
     """Smooth's rule (6.1, R7): the point's faces stay within the chord slack of the original
     (FIT_SLACK x e) or no farther than they were, dig no deeper (than tol, or than before), and
     get a better shape: a larger worst corner or a smaller spread of edge lengths."""
-    oa, ba, da, ob, bb, db = _both_ways(loc, target, A, B, faces_idx)
+    oa, ba, da, ob, bb, db = _both_ways(loc, target, A, B, faces_idx, j)
     slack = K.FIT_SLACK * loc.e
     if oa > max(ob, slack) or ba > max(bb, slack) or da > max(db, loc.tol):
         return False
@@ -343,13 +382,28 @@ def _rule_slack(loc, target, A, B, faces_idx, j) -> bool:
     return sa["worst"] > sb["worst"] + 1e-9 or sa["cv"] < sb["cv"] - 1e-12
 
 
-def _put_back(loc: _Local, target: K.Target, P0: np.ndarray, P1: np.ndarray, rule) -> tuple:
+def _bending(loc: _Local, P0: np.ndarray, P1: np.ndarray) -> set:
+    """The moved points whose move bends their faces: it differs from their neighbours' mean move
+    by more than density.FIT_CHECK of the local edge (Step 4's fit, _keep_closer: a point that
+    moves with its neighbours only carries its faces along)."""
+    move = P1 - P0
+    out = set()
+    for j in np.flatnonzero(loc.inner).tolist():
+        if not np.any(move[j]) or not loc.nbrs[j]:
+            continue
+        rest = move[loc.nbrs[j]].mean(axis=0)
+        if float(np.linalg.norm(move[j] - rest)) > density.FIT_CHECK * loc.e:
+            out.add(j)
+    return out
+
+
+def _put_back(loc: _Local, target: K.Target, P0: np.ndarray, P1: np.ndarray, rule, only=None) -> tuple:
     """Each moved point judged on its own, in forge_id order, among its neighbours as they are
     by then (design 4.5): kept if its faces keep their shape (_shape_ok) and pass `rule`, else
     put back where it was; when one is put back its moved neighbours are judged again (at most
     JUDGED times each). Returns (points, how many were put back)."""
     cur = P1.copy()
-    moved = [j for j in np.flatnonzero(loc.inner).tolist() if np.any(P1[j] != P0[j])]
+    moved = [j for j in np.flatnonzero(loc.inner).tolist() if np.any(P1[j] != P0[j]) and (only is None or j in only)]
     mset = set(moved)
     orig = {"mini": loc.mini(P0)}
     heap = [(int(loc.vid[j]), j) for j in moved]
@@ -415,7 +469,7 @@ def _bound(loc: _Local, target: K.Target, P0: np.ndarray, P: np.ndarray, base) -
     for j in kept:
         B = P.copy()
         B[j] = P0[j]
-        oa, ba, _da, ob, bb, _db = _both_ways(loc, target, P, B, loc.vfaces[j])
+        oa, ba, _da, ob, bb, _db = _both_ways(loc, target, P, B, loc.vfaces[j], j)
         cost.append(((oa + ba) - (ob + bb), int(loc.vid[j]), j))
     cost.sort(key=lambda c: (-c[0], c[1]))
     cur = P.copy()
@@ -459,7 +513,7 @@ class Snap(Tool):
         P = _project(loc, target, P0, loc.inner)
         P = _relax(loc, P, SMOOTH_STEP)
         P = _project(loc, target, P, loc.inner)
-        cur, back = _put_back(loc, target, P0, P, _rule_closer)
+        cur, back = _put_back(loc, target, P0, P, _rule_closer, only=_bending(loc, P0, P))
         cur, back2 = _bound(loc, target, P0, cur, self.base)
         self.info.update(moved=loc.write(cur), put_back=back + back2, tried=int(loc.inner.sum()))
 
@@ -539,6 +593,7 @@ class CleanTriangles(Tool):
         edges = sorted({e for f in faces for e in f.edges}, key=lambda e: _key_edge(e, vl))
         is_crease = {e: bool(crease is not None and e[crease]) for e in edges}
         tris0 = sum(len(f.verts) - 2 for f in faces)
+        stray0 = sum(1 for f in faces if len(f.verts) == 3 and not any(is_crease[e] for e in f.edges))
         # 1 join, crease edges kept as seams while it runs (cmp_seam refuses to join across)
         seams = [(e, e.seam) for e in edges]
         for e in edges:
@@ -564,7 +619,9 @@ class CleanTriangles(Tool):
               if e.verts[0][vl] in inner and e.verts[1][vl] in inner]
         if es:
             bmesh.ops.dissolve_degenerate(bm, edges=es, dist=DEGENERATE * e_loc)
-        self.info.update(joined=joined, turned=turned, collapsed=collapsed)
+        after = [f for f in self._faces(bm, patch) if f.is_valid]
+        stray1 = sum(1 for f in after if len(f.verts) == 3 and not (crease is not None and any(e[crease] for e in f.edges)))
+        self.info.update(joined=joined, turned=turned, collapsed=collapsed, stray=(stray0, stray1))
 
     @staticmethod
     def _faces(bm, patch):
@@ -927,18 +984,59 @@ def _result_rows(res: IslandResult, before: list, after: list, off: tuple, chang
     rows = K.wrap(f"{_cap(place)}: fixed {what}" if place else f"Fixed {what}")[:2]
     rows += K.wrap(f"{_mm(off[1])} mm off the original (was {_mm(off[0])} mm)")
     rows += _changed_row(changed)
-    left = [(k, ca[k]) for k in K.KINDS if ca[k]]
-    if left:
-        rows += K.wrap("Still here: " + ", ".join(_count_words(k, n) for k, n in left[:2]))[:1]
-    res.rows = rows[:4]
+    res.rows = (rows + _left_row(ca))[:4]
+
+
+def _left_row(ca: dict) -> list:
+    """'Still here: a dent, a crease cut' - what is left, in one row of at most 44 characters."""
+    left = [k for k in K.KINDS if ca[k]]
+    if not left:
+        return []
+    words = list(dict.fromkeys(SHORT[k] for k in left))
+    row = "Still here: " + words[0]
+    for w in words[1:]:
+        if len(row) + 2 + len(w) > K.PANEL_WIDTH:
+            break
+        row += ", " + w
+    return [row]
+
+
+def _stray(geo: K.Geo, faces) -> int:
+    """Triangles among the faces that are not on a crease line (carve's and Follow crease's own
+    triangles are meant): a quad mesh's leftovers, which clean triangles may join."""
+    n = 0
+    for f in faces:
+        if len(geo.faces[f]) == 3 and not any(geo.crease[e] for e in geo.face_edges[f]):
+            n += 1
+    return n
+
+
+def _tidy_goal(tool: Tool, chain: _Chain) -> K.Goal:
+    """L2 and L3's goal in the ladder: a finding resolved and none added (Goal 'auto'), or -
+    nothing added - their own gain: fewer stray triangles (L2), a larger worst corner or a
+    smaller spread of edge lengths (L3)."""
+    def check(before, after, m):
+        cb, ca = K.counts(before), K.counts(after)
+        if any(ca[k] > cb[k] for k in K.KINDS):
+            return False
+        if sum(ca.values()) < sum(cb.values()):
+            return True
+        info = tool.info
+        if isinstance(tool, CleanTriangles):
+            return info.get("stray", (0, 0))[1] < info.get("stray", (0, 0))[0]
+        w0, w1 = info.get("worst", (0.0, 0.0))
+        c0, c1 = info.get("cv", (0.0, 0.0))
+        return info.get("moved", 0) > 0 and (w1 > w0 + 1e-9 or c1 < c0 - 1e-12)
+    return K.Goal("auto", check=check)
 
 
 def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", undo: bool = True) -> IslandResult:
     """Auto fix on one island (design 5): diagnose, then the ladder L0 tidy (holes, doubled
-    faces), L1 snap (dents, bumps), L2 clean triangles (needles, long faces), L3 smooth on
-    surface (flat corners, folds; after L2 when something is left), each verified on the result
-    of the last accepted rung (Goal 'auto': a finding resolved, none added). It stops as soon as
-    nothing is left. Nothing found or no rung accepted: the mesh is not touched."""
+    faces), L1 snap (dents, bumps), L2 clean triangles (needles, long faces, stray triangles),
+    L3 smooth on surface (flat corners, folds; after L2), each verified on the result of the
+    last accepted rung (a finding resolved and none added; L2 and L3 may also count their own
+    gain: _tidy_goal). It stops as soon as nothing is left. Nothing found (no finding and no
+    stray triangle) or no rung accepted: the mesh is not touched."""
     res = IslandResult()
     res.where = place
     if patch.refused:
@@ -949,8 +1047,10 @@ def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", u
     try:
         f0 = K.diagnose(chain.before0, patch, target)
         chain.findings = f0
-        if not f0:
-            fb = K.patch_faces(chain.before0, patch)
+        fb = K.patch_faces(chain.before0, patch)
+        stray0 = _stray(chain.before0, fb)
+        sh0 = _Mini(chain.before0.co, [chain.before0.faces[f] for f in fb], chain.before0.fit).shape()
+        if not f0 and not stray0:
             off = _off(chain.before0, fb, chain.before0, fb, target)[0]
             thin = "no thin triangles" if not K._shape_faults(chain.before0, fb)["needle"] else "thin faces Forge made"
             res.rows = K.wrap(f"Nothing wrong found here ({_mm(off)} mm from the original, {thin})")
@@ -959,35 +1059,50 @@ def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", u
         ran_l2 = False
         for rung in ("tidy", "snap", "clean", "smooth"):
             c = K.counts(chain.findings)
-            if not sum(c.values()):
-                break
+            stray = _stray(chain.geo, K.patch_faces(chain.geo, chain.patch))
+            if not sum(c.values()) and not (stray and rung == "clean") and not (ran_l2 and rung == "smooth"):
+                if not sum(c.values()) and (rung in ("tidy", "snap") or not stray):
+                    continue
             if rung == "tidy" and not c["defect"]:
                 continue
             if rung == "snap" and not (c["dent"] or c["bump"]):
                 continue
-            if rung == "clean" and not (c["needle"] or c["long face"]):
+            if rung == "clean" and not (c["needle"] or c["long face"] or stray):
                 continue
             if rung == "smooth" and not (c["flat corner"] or c["fold"] or c["needle"] or c["long face"] or ran_l2):
                 continue
             tool = {"tidy": Tidy, "snap": Snap, "clean": CleanTriangles, "smooth": Smooth}[rung](base)
-            v = chain.step(tool, K.Goal("auto"))
+            goal = _tidy_goal(tool, chain) if rung in ("clean", "smooth") else K.Goal("auto")
+            v = chain.step(tool, goal)
             res.verdicts.append((rung, v.ok, list(v.failed)))
             ran_l2 = ran_l2 or (rung == "clean" and v.ok)
         if not chain.accepted:
             chain.abort()
-            res.rows = K.wrap(f"{place[:1].upper() + place[1:]}: left as it was" if place else "Left as it was") + \
+            res.rows = K.wrap(f"{_cap(place)}: left as it was" if place else "Left as it was") + \
                 K.wrap("every repair made it worse" if res.verdicts else "nothing here Auto fix can repair yet")
             res.log = {"findings": [K.counts(f0), K.counts(f0)], "rungs": res.verdicts}
             return res
-        fb, fa = K.patch_faces(chain.before0, patch), K.patch_faces(chain.geo, chain.patch)
+        fa = K.patch_faces(chain.geo, chain.patch)
         off = _off(chain.before0, fb, chain.geo, fa, target)
         ch = _changed(chain)
         _result_rows(res, f0, chain.findings, off, ch, place)
+        stray1 = _stray(chain.geo, fa)
+        sh1 = _Mini(chain.geo.co, [chain.geo.faces[f] for f in fa], chain.geo.fit).shape()
+        if not f0 or K.counts(chain.findings) == K.counts(f0):
+            # (nothing was found: what got better is the shape)
+            bits = ([f"{stray0 - stray1} fewer triangles"] if stray1 < stray0 else []) + \
+                ([f"worst corner {sh1['worst']:.0f} deg (was {sh0['worst']:.0f} deg)"] if sh1["worst"] > sh0["worst"] else [])
+            head = f"{_cap(place)}: tidied" if place else "Tidied"
+            res.rows = (K.wrap(head + (": " + bits[0] if bits else "")) + [K.wrap(b)[0] for b in bits[1:]] +
+                        res.rows[1:])[:4]
+            if len(res.rows) == 4 and K.counts(chain.findings) and not res.rows[-1].startswith("Still"):
+                res.rows = res.rows[:3] + _left_row(K.counts(chain.findings))
         res.log = {"findings": [K.counts(f0), K.counts(chain.findings)], "fit_mm": [1000 * off[0], 1000 * off[1]],
                    "faces_changed": ch[0], "beyond": ch[1], "tris_delta": ch[3] - ch[2], "rungs": res.verdicts,
                    "put_back": sum(t.info.get("put_back", 0) for t, _v in chain.accepted),
                    "patch_faces": [int(k) - 1 for k in patch.faces],
-                   "topology": any(t.topology for t, _v in chain.accepted)}
+                   "topology": any(t.topology for t, _v in chain.accepted),
+                   "stray": [stray0, stray1], "worst": [sh0["worst"], sh1["worst"]]}
         chain.commit(undo)
         res.ok = True
         return res
