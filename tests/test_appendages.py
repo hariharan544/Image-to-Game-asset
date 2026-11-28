@@ -830,7 +830,10 @@ def test_a_part_whose_root_runs_along_the_body_stays_with_it(pose):
     """A tail lying along the back as it leaves the body (graze), or leaving it sideways along
     the rump (side): its cut ring runs up and down the body so far that every plug folds back
     into the tail. It is not cut (kept with the body, and said why) instead of being attached
-    as a crumpled, overlapping root (measured before: 61-104 faces facing the wrong way)."""
+    as a crumpled, overlapping root (measured before: 61-104 faces facing the wrong way).
+    The cut verdict (rings.verdict) refuses it in the plan, on its ring moved to the fold: the
+    part leaves the ring along the body. Was: the plan cut it and split_off refused; split_off
+    still refuses the region the tail grew to."""
     import numpy as np
 
     import bodies
@@ -840,8 +843,16 @@ def test_a_part_whose_root_runs_along_the_body_stays_with_it(pose):
             "side": [(0, 0.0, 0.97), (0.04, 0.08, 0.97), (0.15, 0.09, 0.97), (0.3, 0.08, 0.95), (0.4, 0.05, 0.95)]}[pose]
     ob = bodies.curled_tail(1.0, r=0.035, path=path)[0]
     me = ob.data
-    ids = (parts.one_sided_parts(me) == 1).astype(np.int32)
-    assert ids.any()
+    rep: list = []
+    why = "its root lies along the body"
+    assert not parts.one_sided_parts(me, report=rep).any()
+    assert [(kind, w) for kind, _c, w in rep] == [("kept", why)], rep
+    # the region the cut would take (grown to its neck from the same seed): split_off agrees
+    arr = parts.MeshArrays(me)
+    far = parts.mirror_far(arr.co, 0.012 * arr.size)
+    grown = parts.neck_region(arr, far & (np.abs(arr.co[:, 0]) > 0.02), body=~far)
+    assert grown is not None and not grown["ok"] and grown["why"] == why
+    ids = grown["mask"].astype(np.int32)
     body = me.copy()
     report: list = []
     assert rescue.split_off(body, ids, report) == []

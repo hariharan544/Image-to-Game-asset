@@ -216,7 +216,11 @@ def find(V: np.ndarray, edges: np.ndarray, J: dict, segments: int = 5, min_share
                     "width": float(width), "thickness": float(thick),
                     "thin": bool(thick < 0.06 * H and kind != "horn"), "centre": tuple(map(float, c)),
                     "ring": info["ring"] if info is not None else None,
-                    "cut_ok": bool(info["ok"]) if info is not None else False})
+                    # whether it can be cut off: the verdict on its crease-snapped ring
+                    # (rings.verdict, through grow_parts), with its reason in plain words
+                    "cut_ok": bool(info["ok"]) if info is not None else False,
+                    "cut_verdict": info["verdict"]["kind"] if info is not None and "verdict" in info else "none",
+                    "cut_why": info["why"] if info is not None else "not grown to its neck"})
     out.sort(key=lambda a: -a["verts"])
     return _name(out)
 

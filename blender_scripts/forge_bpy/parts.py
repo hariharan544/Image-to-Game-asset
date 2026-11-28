@@ -6,7 +6,9 @@ Principles (no model-specific numbers; every threshold is relative to the part i
   - A part is cut at its NECK: grown from a seed over the surface while it stays thin, it
     stops where the surface turns into the body (the inward rays suddenly go a long way).
     Asymmetry or a guessed bone only tell us that a part is there, never where it ends.
-  - A cut must be one short closed ring. A patch with a long ragged border is not a part.
+  - Whether the part can be cut off is judged on its ring, crease-snapped (rings.verdict):
+    one round, flat root with a neck and body under it to hide a plug. A patch with a long
+    ragged border, a root lying along the body or a piece joined in two places is not cut.
   - A part with a twin on the other side (an arm, an ear) is a pair, not a one-sided part:
     when the director picks a side, that side simply wins for both.
 """
@@ -155,7 +157,7 @@ def _box_state(arr: MeshArrays, st: dict, lo, hi) -> None:
 
 
 def grow_parts(arr: MeshArrays, seeds: list, max_share: float = 0.35, body=None,
-               t_body: float | None = None) -> list:
+               t_body: float | None = None, terminals=None) -> list:
     """Grow every seed (vertices of a part, maybe only a fragment of it) over the surface while
     the surface stays thin, and stop at the neck where it turns into the thick body.
 
@@ -168,8 +170,13 @@ def grow_parts(arr: MeshArrays, seeds: list, max_share: float = 0.35, body=None,
     it, so an ear and a horn whose roots touch stop at each other. A part that reaches the
     edge of its search box gets a bigger box and grows on; max_share only guards against a
     growth leaking over the body.
+    Each grown part is then judged on its ring (rings.verdict): the ring is moved to the fold
+    where the part leaves the body, the part becomes what that ring bounds, and the verdict
+    says whether a hidden plug can close it. terminals: the limb ends a cut may never take
+    (limb_guard.terminals), worked out once for all parts when not given.
     Per seed: {"mask", "thickness", "body_thickness", "ring": (centre, normal_into_body,
-    radius), "ok": one short ring, "why"} or None when it is not thinner than the body."""
+    radius), "ok": the verdict allows the cut, "why", "verdict": rings.verdict's kind,
+    reason and measures} or None when it is not thinner than the body."""
     n = arr.n
     label = np.zeros(n, np.int32)
     tb = float(t_body) if t_body else (trunk_thickness(arr) or arr.size)
@@ -265,6 +272,7 @@ def grow_parts(arr: MeshArrays, seeds: list, max_share: float = 0.35, body=None,
         if not merged:
             break
     out = []
+    rmesh = None
     for st in states:
         if st is None or st.get("merged_into"):
             out.append(None)
@@ -276,14 +284,20 @@ def grow_parts(arr: MeshArrays, seeds: list, max_share: float = 0.35, body=None,
         if not (label == st["k"]).any():
             out.append(None)
             continue
-        res = _finish_part(arr, label, st)
+        if rmesh is None:                         # (once, for every part)
+            from .rings import Mesh, _terminals_of
+            rmesh = Mesh.of(arr)
+            if terminals is None:
+                terminals = _terminals_of(arr, None)
+        res = _finish_part(arr, label, st, terminals, rmesh)
         if st.get("at_edge") and res["ok"]:
             res["ok"], res["why"] = False, "it reaches beyond the search area: no clear neck"
         out.append(res)
     return out
 
 
-def _finish_part(arr: MeshArrays, label: np.ndarray, st: dict) -> dict:
+def _finish_part(arr: MeshArrays, label: np.ndarray, st: dict, terminals=(), rmesh=None) -> dict:
+    from .rings import CUTTABLE, verdict
     n, k, local, le = arr.n, st["k"], st["local"], st["le"]
     region = label == k
     # keep the biggest connected piece, then fill what it encloses (a tuft at the tail tip is
@@ -306,48 +320,39 @@ def _finish_part(arr: MeshArrays, label: np.ndarray, st: dict) -> dict:
                                           lab2[le[region[le[:, 1]] & out_l[le[:, 0]], 0]]]))
         enclosed = out_l & (lab2 != body) & ~np.isin(lab2, open_ids) & np.isin(lab2, touch)
         region = region | enclosed
+    # the verdict on the ring moved to the fold next to it; a part cut at the fold is what that
+    # ring bounds (never another part's vertices: else it is read where it is)
+    mesh = rmesh if rmesh is not None else arr
+    terms = list(terminals or ())
+    v = verdict(mesh, region, terminals=terms, thick=st["T"], t_body=st["t_body"])
+    if v["snapped"] and ((label[v["region"]] != 0) & (label[v["region"]] != k)).any():
+        v = verdict(mesh, region, terminals=terms, thick=st["T"], t_body=st["t_body"], snap=False)
+    if v["kind"] in CUTTABLE:
+        region = v["region"]
     Tv = np.array([t for i, t in st["T"].items() if region[i]])
     res = {"mask": region, "thickness": float(np.percentile(Tv, 30)) if len(Tv) else st["t_stem"],
-           "body_thickness": st["t_body"], "ring": None, "ok": False, "why": ""}
-    # the cut ring: part vertices next to the BODY (where it touches another part, like an
-    # ear root against a horn root, is not its neck)
+           "body_thickness": st["t_body"], "ring": None, "ok": v["kind"] in CUTTABLE,
+           "why": v["reason"] if v["kind"] != "shell" else "a separate shell: taken whole, nothing to cut",
+           "verdict": {"kind": v["kind"], "reason": v["reason"], "metrics": v["metrics"], "at_fold": v["snapped"],
+                       "here": v.get("here")}}
+    # the ring as the chain and the panel use it: centre, normal into the body and radius of
+    # the part's vertices next to the body (where it touches another part, like an ear root
+    # against a horn root, is not its neck)
     a_in, b_in = region[arr.ev[:, 0]], region[arr.ev[:, 1]]
     cross = a_in ^ b_in
     other = np.where(a_in, arr.ev[:, 1], arr.ev[:, 0])
     cross &= (label[other] == 0) | (label[other] == k)
     ring = np.unique(np.where(a_in[cross], arr.ev[cross, 0], arr.ev[cross, 1]))
-    if len(ring) == 0:
-        res["ok"], res["why"] = True, "a separate shell: taken whole, nothing to cut"
-        return res
-    if len(ring) < 3:
-        res["why"] = "no cut ring"
-        return res
-    rc = arr.co[ring]
-    centre = rc.mean(axis=0)
-    _u, _s, vt = np.linalg.svd(rc - centre, full_matrices=False)
-    normal = vt[2]
-    pc = arr.co[region].mean(axis=0)
-    if normal @ (pc - centre) > 0:
-        normal = -normal                              # pointing away from the part: into the body
-    radius = float(np.median(np.linalg.norm(rc - centre, axis=1)))
-    res["ring"] = (centre, normal, radius)
-    # one short ring: the ring is small against the part, and in one piece. Both ends of the
-    # cut edges form a band two vertices wide around the cut: connected along the band for
-    # triangles and quads alike
-    pext = float((arr.co[region].max(axis=0) - arr.co[region].min(axis=0)).max())
-    band = np.unique(arr.ev[cross].ravel())
-    ring_m = np.zeros(n, bool)
-    ring_m[band] = True
-    re_ = arr.ev[ring_m[arr.ev[:, 0]] & ring_m[arr.ev[:, 1]]]
-    rl = _components(n, re_[:, 0], re_[:, 1])
-    _ri, rcnt = np.unique(rl[band], return_counts=True)
-    main_share = rcnt.max() / len(band)
-    if 2.0 * float(np.linalg.norm(rc - centre, axis=1).max()) > 0.8 * pext:
-        res["why"] = "the cut runs along the part, not around it"
-    elif main_share < 0.9:
-        res["why"] = "the cut is in pieces"
-    else:
-        res["ok"] = True
+    if len(ring) >= 3:
+        rc = arr.co[ring]
+        centre = rc.mean(axis=0)
+        _u, _s, vt = np.linalg.svd(rc - centre, full_matrices=False)
+        normal = vt[2]
+        pc = arr.co[region].mean(axis=0)
+        if normal @ (pc - centre) > 0:
+            normal = -normal                          # pointing away from the part: into the body
+        radius = float(np.median(np.linalg.norm(rc - centre, axis=1)))
+        res["ring"] = (centre, normal, radius)
     return res
 
 
