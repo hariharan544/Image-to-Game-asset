@@ -45,11 +45,18 @@ How:
                   pad lying on the body
        room       how deep the body goes under the ring (a ray from the ring's centre into
                   the body), against the root's radius (a slot: against half its width)
-       girth      how much wider the body gets under the ring: its slices one and two root
-                  radii under it, against the ring's area. A part meets the body where the
-                  body widens (sections.JUMP times and more); a ring round a limb that goes on
-                  past it as thin (the forearm, under a hand grown into with its sword) is a
-                  cut across the limb, not a root
+       girth      how much wider the body gets under the ring: slices every half root radius
+                  for GIRTH_WALK radii, each across the line the body under the ring follows
+                  (turned to follow a bend, or round a sharp elbow), against the ring's area. A
+                  part meets the body where the body widens (sections.JUMP times and more) -
+                  at once at a fold, or over a few radii where a long body tapers into its
+                  tail; a ring round a limb that goes on past it as thin, straight or bent (the
+                  forearm, under a hand grown into with its sword) is a cut across the limb,
+                  not a root
+       through    with one ring: straight on along the ring's axis, past the wide stretch under
+                  it, the part comes out again as thick as it went in, the stretch between
+                  thinner than the body's core (a grip through a fist, the blade side grown
+                  alone) and not the ring's own mirror image (two tails out of one rump)
        core       the region holds the body's own thick core (CORE_SHARE of its measured
                   vertices thicker than CORE_THICK x the trunk) or the end of a limb
                   (limb_ends: limb_guard's terminals; while the limb guard is not there, the
@@ -61,8 +68,9 @@ How:
      plain words, in this order:
        'the limb check failed on this body: nothing is cut'
        'it takes part of the body itself'
-       'it is joined to the body in N places' / 'it passes through the hand'
+       'it is joined to the body in N places' / 'it passes through the hand' (two rings)
        'its ring runs into a hole in the mesh' (an open ring: nothing below can be read)
+       'it passes through the hand' (one ring: the part comes out again past the fist)
        'its ring cuts across a limb, not round the part's root'
        'its root lies along the body'
        'it sits flat on the body: no neck to cut at'
@@ -70,7 +78,8 @@ How:
        'its root is too irregular to cut cleanly'
      The first two and the cut across a limb (NOT_A_PART) say the region is the body or a
      limb, not a part: parts.one_sided_parts reads such a region with a twin as a pair in
-     another pose.
+     another pose. (A whole limb at its root reads 'plug' here - its ring is a real root; the
+     plan keeps it as one of a pair, parts.has_twin or parts.twin_root.)
      rescue.split_off still makes the cut, and its own tests (a closed piece, a plug that
      neither shows nor folds) stay the final word.
 
@@ -115,10 +124,17 @@ PLUG_ASPECT = 0.45     # ... not long and thin...
 PLANAR_MAX = 0.36      # ... and nearly flat
 ROOM_PLUG = 1.4        # the body goes at least 1.4 root radii deep under a round root
 ROOM_SLOT = 1.4        # ... and 1.4 half-widths under a slot
-GIRTH_DEPTHS = (1.0, 2.0)   # girth: the body is sliced this many root radii under the ring...
-GIRTH_JUMP = sections.JUMP   # ... and grows to this many times the root's area there: where a
-                       # limb meets the body its slice grows that much (sections.JUMP)
-GIRTH_BALL = sections.BALL_RADII   # ... looked at within this many root radii of the axis
+GIRTH_STEP = 0.5       # girth: the body under the ring is sliced every half root radius...
+GIRTH_WALK = 4.0       # ... for this many root radii, along the limb's own line...
+GIRTH_TURN = (15.0, 30.0)   # ... each slice turned this many degrees from the last where a
+                       # straight one grows or does not close (a tube bent round its own radius
+                       # turns 29 degrees in half a radius)...
+GIRTH_CORNER = (60.0, 90.0)   # ... and where none of those closes, this many, one root radius on
+                       # (a sharp elbow turns at once)...
+GIRTH_JUMP = sections.JUMP   # ... and a root is where a slice grows to this many times the
+                       # root's area: where a limb meets the body its slice grows that much
+GIRTH_BALL = sections.BALL_RADII   # ... looked at within this many root radii of the line
+THROUGH_SLICES = 16    # passes through: the axis is sliced at most this many times
 
 CALIBRATION = """
 Calibrated once on the test zoo (tests/bodies_zoo.py: the 37 first-zoo bodies and the 3 zoo-v2
@@ -131,12 +147,15 @@ with the limb guard's ground contacts (U3). Each gap below is between the most e
 split_off takes and the most extreme one it refuses (or one the plan must keep); the cut-off
 sits inside it, in its middle where the plan gave no value of its own.
 
-- SLANT_MIN 0.62, the middle of the gap. The most slanted root split_off takes is a +ai cape
-  pad at 0.67 (kept anyway: no neck), then the welded +ai quadruped tails at 0.69 and 0.75 (the
-  plain ones 0.80 and up); the least slanted it refuses is a blade along the forearm at 0.57
-  (0.52 on its +ai surface; capes 0.07-0.48). The two tails of tests/bodies.py that lie along
-  the body as they leave it (kept with the body by design) read 0.49 on their ring and 0.55 at
-  the fold. (The plan's 0.5 would let the blade through.)
+- SLANT_MIN 0.62. The least slanted root split_off refuses for its slant is a blade along the
+  forearm at 0.57 (0.52 on its +ai surface; capes 0.07-0.48); the most slanted roots the plan
+  cuts and welds back are the +ai quadruped tails at 0.69 and 0.75 (the plain ones 0.80 and
+  up; under the zoo's AI warp with other seeds, more noise or more blend, the lowest seen is
+  0.686). The cut-off sits in that gap, 0.57-0.69. Inside it lie only roots refused for
+  another reason: three cape pieces split_off refuses (0.637-0.656) and a +ai cape pad it takes
+  (0.67), all with no neck. The two tails of tests/bodies.py that lie along the body as they
+  leave it (kept with the body by design) read 0.49 on their ring and 0.55 at the fold. (The
+  plan's 0.5 would let the blade through.)
 - NECK_MIN 0.6 (the plan's value). The shortest neck split_off takes on a root the verdict cuts
   is 0.98 (a lump at the front of the dragon's head; tails, horns and spikes 1.3 and up); arm
   stubs lying on a bat wing are refused at 0.35, cape pads at 0.20 and 0.22 (one +ai cape pad
@@ -155,12 +174,27 @@ sits inside it, in its middle where the plan gave no value of its own.
 - ROOM_PLUG 1.4 (and ROOM_SLOT 1.4 half-widths; the plan's value). The shallowest body under a
   root the verdict cuts is 3.4 radii (the dragon's head lump); a wing root on a thin back reads
   0.34 radii (0.85 half-widths) and is refused. Nothing falls between.
-- GIRTH_JUMP 1.8 = sections.JUMP over 1 and 2 root radii (GIRTH_DEPTHS). Under every ring split_off
-  takes that is a root, the body widens beyond 3 radii (GIRTH_BALL) within 2 radii. Rings round
-  a limb that goes on read 1.19-1.47: bat-wing and winged arms cut across (1.19), a blade with
-  half the forearm (1.19), the sword grown into the hand, ringed on the forearm (1.42-1.47).
-  At one radius alone a lump of the dragon's head reads 1.67-1.75 and a horn 1.61: the second
-  slice is what tells a root from a limb.
+- GIRTH_JUMP 1.8 = sections.JUMP, read on a walk of GIRTH_WALK 4 root radii in half-radius
+  steps (GIRTH_STEP), each slice turned up to 30 degrees to follow a bend (GIRTH_TURN), or up to
+  90 degrees one radius on round a sharp elbow (GIRTH_CORNER). Under every ring split_off takes
+  as a plug (56) the body widens past JUMP within one radius (the lowest girth 2.07: a lump of
+  the +ai dragon's head). Rings round a limb that goes on stay at 1.31-1.63 all the way: bat-wing
+  and winged arms cut across (1.31), a blade with half the forearm (1.34), the sword grown into
+  the hand, ringed on the forearm (1.58-1.63). Beyond the zoo (tests/test_rings.py and the
+  bodies_zoo elbow option): a ring one to three radii past an elbow bent up to 90 degrees round
+  1.5 of its radii reads 1.08-1.12, the zoo's arm bent 90 degrees at a sharp elbow and ringed
+  there 1.30-1.35 (read straight at 1 and 2 radii, such a slice ran into the bend and did not
+  close, which passed for a root: the hand with its sword was cut off a bent arm); a tail where
+  a long body (2-3 tail radii wide, 2.4-3.3 times as long as wide) tapers into it widens past
+  JUMP at 2-3 radii (2.18-2.61): a root, cut as before the verdict (read at 1 and 2 radii it was
+  1.11-1.73: refused). The price of the longer walk: a ring across a limb within about 3.5
+  radii of where the limb meets the body reads as a root (the zoo's straight arm ringed on the
+  upper arm: 1.83). Such a limb has a twin; the plan never cuts it (parts.has_twin, twin_root).
+- CORE_THICK x t_body also bounds 'it passes through the hand' with one ring: the zoo's sword
+  whose grip runs on through the fist (bodies_zoo weapon through=True) comes out 0.32 trunk
+  thicknesses past where the fist widened; the body between a pair of limbs (the torso between
+  the shoulders, a rump between two tails, a head between horns) is 1 to 1.4 thick, and its far
+  limb is the ring's own mirror image as well. No zoo region reads 'through'.
 - CORE_THICK 0.6 of the trunk on CORE_SHARE 0.05 of the region. This deviates from the plan
   ('any vertex thicker than 0.5 x the trunk'): the thickness is measured with rays, and the rays
   from a root's vertices run into the body. Read the plan's way, 14 of the 71 regions the
@@ -188,8 +222,18 @@ Result, verdict against split_off (the product's own verdicts through parts.grow
   (dragon wings, a second wing pair, elephant ears: 8) and the flat +ai cape pad (1). All 53
   parts joined in 2+ places are refused by split_off too.
 - no region the verdict cuts holds a vertex of a leg or of the ground band, or a piece of an
-  arm cut across it (zoo ground truth; whole arms at the shoulder read 'plug': they are twins,
-  never cut by the plan).
+  arm cut across it without a twin (zoo ground truth). A whole arm at the shoulder reads 'plug'
+  (its ring is a real root): with a matching twin (parts.has_twin) it is a pair; with a twin
+  in another pose or holding something (an arm bent at the elbow, an arm with its sword: no
+  match) parts.twin_root finds the twin leaving the body at the ring's mirror image, and the
+  plan keeps it. Before this, the claim held only for straight arms: a bent arm, with or
+  without a sword, was cut off at the shoulder.
+- the walk under the ring, the turns round a bend or an elbow and the one-ring 'through'
+  change none of these 334 verdicts (both configurations): the numbers above stand.
+- the plan asks the verdict to agree with split_off on 95% of the candidates. Read literally
+  (every region) it is 68%; on the parts 95.5% here (tests/test_rings.py's 20 bodies: 90%);
+  on the parts without the slots 98%. The test holds all three; which one the plan meant is
+  the lead's to decide.
 - the fold changed 8 verdicts: elephant ears and two dorsal fins read 'slot' at the fold
   (ragged where they grew to), and the bird-wing arms, cut across where they grew to, read
   'plug' at the shoulder (twins). Before (the old ring tests): 250 of 379 agreed over all
@@ -816,6 +860,8 @@ def decide(m: dict) -> tuple:
         return "none", WHY_THROUGH if m.get("through") else WHY_PLACES.format(nl)
     if not m.get("closed", True):
         return "none", WHY_OPEN                      # (no plane, no depth, no shape to read)
+    if m.get("through"):
+        return "none", WHY_THROUGH                   # (one ring: the part comes out past the fist)
     if m.get("girth", math.inf) < GIRTH_JUMP:
         return "none", WHY_ACROSS
     if m.get("slant", 1.0) < SLANT_MIN:
@@ -848,22 +894,27 @@ def _through(a: dict, b: dict) -> bool:
     return (float(n1 @ d) <= -COAXIAL and float(n2 @ d) >= COAXIAL and max(r1, r2) <= 2.0 * min(r1, r2))
 
 
+def _body_tris(m: Mesh, owned: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """Fan triangles (k, 3) of the faces the region does not take that have a corner in the
+    box [lo, hi]: the body next to a ring, as the slices and rays under it see it."""
+    co = m.co
+    near = ((co >= lo) & (co <= hi)).all(axis=1)
+    f = np.nonzero(~owned & (np.maximum.reduceat(near[m.lv].astype(np.int8), m.ls) > 0))[0]
+    k = np.maximum(m.lt[f] - 2, 0)
+    poly = np.repeat(f, k)
+    j = np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)
+    base = m.ls[poly]
+    return np.stack([m.lv[base], m.lv[base + j + 1], m.lv[base + j + 2]], axis=1).reshape(-1, 3)
+
+
 def _room(m: Mesh, owned: np.ndarray, c: np.ndarray, into_body: np.ndarray, reach: float) -> float:
     """How deep the body goes under a ring: from its centre c along into_body, to where the
     ray leaves the body (faces the region does not take, within `reach` of c). `reach` when
     it does not leave within it."""
     co = m.co
-    near = (np.abs(co - c) <= reach).all(axis=1)
-    fk = ~owned & (np.maximum.reduceat(near[m.lv].astype(np.int8), m.ls) > 0)
-    f = np.nonzero(fk)[0]
-    if not len(f):
+    T = _body_tris(m, owned, c - reach, c + reach)
+    if not len(T):
         return reach
-    # fan triangles of those faces only
-    k = np.maximum(m.lt[f] - 2, 0)
-    poly = np.repeat(f, k)
-    j = np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)
-    base = m.ls[poly]
-    T = np.stack([m.lv[base], m.lv[base + j + 1], m.lv[base + j + 2]], axis=1)
     t, nr = sections.ray_hits(co, T, c, into_body, sheets=None)
     entered = None
     for ti, s in zip(t.tolist(), (nr @ into_body).tolist()):
@@ -876,37 +927,189 @@ def _room(m: Mesh, owned: np.ndarray, c: np.ndarray, into_body: np.ndarray, reac
     return reach
 
 
-def _girth(m: Mesh, owned: np.ndarray, c: np.ndarray, into_body: np.ndarray, r: float) -> float:
-    """How much wider the body gets under a ring (centre c, radius r): the largest of its
-    slices GIRTH_DEPTHS root radii under the ring, parallel to it, against the ring's own area.
-    Where a part meets the body the slices soon grow sections.JUMP times and more, or reach
-    beyond GIRTH_BALL radii; under a ring round a limb that goes on past it (the forearm under
-    a hand cut off with the sword it holds) they stay about as big as the ring. Only the faces
-    the region does not take are sliced. inf when a slice is empty or does not hold the axis
-    (the body ends there: room's business) or does not close round it within the ball (the
-    body widens)."""
+class _Near:
+    """Triangles T of a mesh, handed out by how near they come to a point: only those that
+    can reach a ball round it (a slice within the ball reads the same from them, and costs
+    what the ball holds, not the whole neighbourhood)."""
+
+    def __init__(self, co: np.ndarray, T: np.ndarray):
+        self.T = T
+        P = co[T]                                    # (k, 3 corners, 3)
+        self.c = P.mean(axis=1)
+        self.rad = np.sqrt(((P - self.c[:, None, :]) ** 2).sum(axis=2).max(axis=1))
+
+    def at(self, p: np.ndarray, ball: float) -> np.ndarray:
+        d2 = ((self.c - p) ** 2).sum(axis=1)
+        return self.T[d2 <= (ball + self.rad) ** 2]
+
+
+def _slice_ratio(co: np.ndarray, T: np.ndarray, p: np.ndarray, n: np.ndarray, ball: float, area: float):
+    """(the slice's loop round p as a share of `area`, the loop): the slice through p across
+    n, within `ball` of p. inf when it does not close round p there; (inf, None) when no
+    surface comes within the ball. (sections.loop_at's own pick of the loop round p,
+    without the shells round it, which the girth does not read.)"""
+    n = sections._unit(n)
+    segs, keys, _tid = sections._cut(co, T, sections._valid(T), p, n)
+    if not len(segs):
+        return math.inf, None
+    sec = sections._Slice(segs, keys, p, n).within(ball)
+    solid = [lp for lp in sec if not lp["hole"]]
+    if not solid:
+        return math.inf, None
+    held = [lp for lp in solid if lp["closed"] and lp["contains"](p)]
+    if not held:
+        return math.inf, solid[0]
+    lp = min(held, key=lambda x: float(x["area"]))
+    return float(lp["area"]) / area, lp
+
+
+def _tilted(a: np.ndarray, deg: float) -> list:
+    """The directions `deg` degrees off a, eight ways round it (a fixed frame from a alone,
+    so the same a always gives the same list)."""
+    u, v = sections._basis(a)
+    t = math.radians(deg)
+    return [math.cos(t) * a + math.sin(t) * (math.cos(k * math.pi / 4) * u + math.sin(k * math.pi / 4) * v)
+            for k in range(8)]
+
+
+def _under(m: Mesh, owned: np.ndarray, c: np.ndarray, into_body: np.ndarray, r: float, t_body=None) -> dict:
+    """What lies under a ring (centre c, radius r, into_body its normal into the body), read
+    on the faces the region does not take:
+      girth    how much wider the body gets: the largest of its slices against the ring's
+               area, walking in from the ring GIRTH_STEP root radii at a time for GIRTH_WALK
+               radii. Each slice is across the limb's own line: the walk goes on from the
+               middle of the last slice, the way the slices have gone so far. Where a straight
+               slice grows or does not close (it runs into a bend), the slices turned
+               GIRTH_TURN degrees are tried and the narrowest that closes kept (a tube's own
+               section is its narrowest); where none of them closes (a sharp elbow, where the
+               slice still meets the region's cut opening), the slices GIRTH_CORNER degrees off
+               one radius on, the narrowest that closes and goes on as thick a step further.
+               A limb that goes on past the ring (the forearm under
+               a hand cut off with the sword it holds, straight or bent at the elbow) stays
+               about as big as the ring all the way; under a root the body widens
+               sections.JUMP times or more within it, or no slice closes round the line within
+               GIRTH_BALL radii - also where the body narrows into the part over a few radii
+               (a lizard's tail). inf when it widens past every slice that could close.
+      walk     how many root radii the walk went before the body widened (GIRTH_WALK: it
+               never did)
+      through  the part passes through what it is fused into: going on straight along the
+               ring's axis, past the wide stretch under the ring, the part comes out again on
+               the other side as thick as it went in (a slice round the axis within JUMP of
+               the ring's area), and the wide stretch between is thinner than the body's core
+               (CORE_THICK x t_body along the axis): a grip through a fist. Through the body
+               itself (two tails out of one rump, a pair of arms through the shoulders) is no
+               grip. Read only when the body widened and t_body is known."""
+    out = {"girth": math.inf, "walk": 0.0, "through": False}
     if r <= 0:
-        return math.inf
-    reach = GIRTH_BALL * r
+        return out
     co = m.co
-    out = 0.0
-    for h in GIRTH_DEPTHS:
-        p = c + h * r * into_body
-        near = (np.abs(co - p) <= reach).all(axis=1)
-        fk = ~owned & (np.maximum.reduceat(near[m.lv].astype(np.int8), m.ls) > 0)
-        f = np.nonzero(fk)[0]
-        if not len(f):
-            return math.inf
-        k = np.maximum(m.lt[f] - 2, 0)
-        poly = np.repeat(f, k)
-        j = np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)
-        base = m.ls[poly]
-        T = np.stack([m.lv[base], m.lv[base + j + 1], m.lv[base + j + 2]], axis=1)
-        lp, _n = sections.loop_at(co, T, p, into_body, ball=reach)
-        if lp is None or not lp["closed"] or not lp["inside"]:
-            return math.inf
-        out = max(out, float(lp["area"]) / (math.pi * r * r))
+    area = math.pi * r * r
+    ball = GIRTH_BALL * r
+    step = GIRTH_STEP * r
+    reach = (GIRTH_WALK + GIRTH_BALL) * r
+    T = _body_tris(m, owned, c - reach, c + reach)
+    if not len(T):
+        return out
+    near = _Near(co, T)
+    g, p0, a = 0.0, np.asarray(c, float), np.asarray(into_body, float)
+    widened = False
+    last = 1.0
+    lag = 1.0 / math.cos(math.radians(GIRTH_TURN[0]))
+    for k in range(int(round(GIRTH_WALK / GIRTH_STEP))):
+        p = p0 + step * a
+        Tp = near.at(p, ball)
+        ratio, lp = _slice_ratio(co, Tp, p, a, ball, area)
+        n_used = a
+        # wider than the last by more than a slice turned the smallest turn would be: the line
+        # may bend here, and the narrowest of the turned slices is the limb's own section. A
+        # straight slice that still closes is compared with the small turns; one that does not
+        # (a bend, a sharp elbow, or the body under a root) with the bigger ones
+        if not ratio <= last * lag:
+            best = (ratio, lp, a) if ratio < GIRTH_JUMP else None
+            for deg in GIRTH_TURN if best is not None else GIRTH_TURN[1:]:
+                for nt in _tilted(a, deg):
+                    rt, lt = _slice_ratio(co, Tp, p, nt, ball, area)
+                    if rt < GIRTH_JUMP and (best is None or rt < best[0]):
+                        best = (rt, lt, nt)
+            if best is None:
+                # a sharp elbow: the limb goes on the other way one radius on, past the corner
+                # (where the slice still meets the cut opening of the region), and on again as
+                # thick a step further (the corner's own cap shrinks away there)
+                cand = []
+                for deg in GIRTH_CORNER:
+                    for nt in _tilted(a, deg):
+                        q = p0 + 2.0 * step * nt
+                        rt, lt = _slice_ratio(co, near.at(q, ball), q, nt, ball, area)
+                        if rt < GIRTH_JUMP:
+                            cand.append((rt, len(cand), lt, nt))
+                for rt, _i, lt, nt in sorted(cand, key=lambda x: (x[0], x[1])):
+                    q = np.asarray(lt["centroid"], float) + step * nt
+                    if 1.0 <= _slice_ratio(co, near.at(q, ball), q, nt, ball, area)[0] * GIRTH_JUMP < GIRTH_JUMP ** 2:
+                        best = (rt, lt, nt)
+                        break
+            if best is None:
+                g = max(g, ratio)
+                widened = True
+                break
+            ratio, lp, n_used = best
+        g = max(g, ratio)
+        last = ratio
+        cen = np.asarray(lp["centroid"], float)
+        if n_used is not a:
+            a = n_used                               # (turned: the limb goes on across the kept slice)
+        else:
+            d = cen - p0
+            ln = float(np.linalg.norm(d))
+            a = d / ln if ln > 0.25 * step else a
+        p0 = cen
+        out["walk"] = (k + 1) * GIRTH_STEP
+    out["girth"] = g
+    if widened and t_body:
+        out["through"] = _passes_through(m, owned, c, into_body, r, float(t_body), out["walk"])
     return out
+
+
+def _passes_through(m: Mesh, owned: np.ndarray, c: np.ndarray, a: np.ndarray, r: float, t_body: float,
+                    walk: float) -> bool:
+    """The part comes out again past the wide stretch under its ring (see _under: through):
+    straight on along a from the ring's centre c, slices every GIRTH_STEP radii (at most
+    THROUGH_SLICES of them), first wide (the body under the ring, or nothing round the axis
+    within the ball), then again within JUMP of the ring's area round the axis on two slices
+    in a row, the first within CORE_THICK x t_body of where it widened."""
+    far = CORE_THICK * t_body
+    length = (walk + GIRTH_STEP) * r + far
+    step = max(GIRTH_STEP * r, length / THROUGH_SLICES)
+    ball = GIRTH_BALL * r
+    area = math.pi * r * r
+    end = c + length * a
+    T = _body_tris(m, owned, np.minimum(c, end) - ball, np.maximum(c, end) + ball)
+    if not len(T):
+        return False
+    near = _Near(m.co, T)
+    twin = np.array([-c[0], c[1], c[2]])             # the ring's mirror image (X: left-right)
+    wide_at, out_at, out_c = None, None, None
+    s = step
+    while s <= length + 1e-12 * length:
+        p = c + s * a
+        ratio, lp = _slice_ratio(m.co, near.at(p, ball), p, a, ball, area)
+        if ratio >= GIRTH_JUMP or not math.isfinite(ratio):     # (wide, or nothing round the axis)
+            if wide_at is None:
+                wide_at = s
+            out_at = None
+        elif wide_at is not None and ratio * GIRTH_JUMP >= 1.0:
+            if out_at is None:
+                out_at, out_c = s, np.asarray(lp["centroid"], float)
+            elif s - out_at >= GIRTH_STEP * r * 0.999:
+                # it comes out as a tube (a cap of the body's far side shrinks to nothing
+                # within a step); its own twin coming out where the ring's mirror image is
+                # (two tails out of one rump, a pair of arms) is a pair, not a grip
+                return out_at - wide_at <= far and float(np.linalg.norm(out_c - twin)) > 2.0 * r
+        else:
+            out_at = None
+        if wide_at is not None and s - wide_at > far and out_at is None:
+            return False
+        s += step
+    return False
 
 
 def _thick_core(region: np.ndarray, thick, t_body) -> tuple:
@@ -1059,7 +1262,8 @@ def _judge(m: Mesh, reg: np.ndarray, terms, thick, t_body, lps=None, within=None
                 if k in main})
     met["closed"] = all(lp["closed"] for lp in real)
     if len(real) == 1 and main["closed"]:
-        met["girth"] = _girth(m, owned, main["centroid"], -main["normal"], main["r"])
+        u = _under(m, owned, main["centroid"], -main["normal"], main["r"], t_body)
+        met["girth"], met["girth_walk"], met["through"] = u["girth"], u["walk"], u["through"]
     if len(real) == 2:
         met["through"] = _through(real[0], real[1])
     res["kind"], res["reason"] = decide(met)

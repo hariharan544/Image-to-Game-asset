@@ -410,6 +410,43 @@ def has_twin(arr: MeshArrays, mask: np.ndarray, part_thickness: float) -> bool:
     return float(mirror_found(arr.co[~mask], arr.co[idx], cell).mean()) > 0.5
 
 
+TWIN_DIFFERS = "it is one of a pair, and its twin on the other side differs (another pose, or something added)"
+
+
+def twin_root(rmesh, ring) -> bool:
+    """A limb about as thick as the part leaves the body where the part's root is mirrored
+    (across X = 0): the part is one of a pair, even when the two no longer match (an arm bent
+    at the elbow or holding a sword, the other straight). ring: (centre, normal into the body,
+    radius) as grow_parts gives it; rmesh: a rings.Mesh (or anything rings.Mesh.of takes).
+    Read on slices just outside the mirrored root, across the way the twin would leave the body
+    (half a radius and a radius out): one of them closes round that line within sections.JUMP
+    of the root's own area. A root on the middle has no twin (a tail mirrors onto itself), nor
+    has a horn whose mirrored root is plain skin (the slice there meets nothing)."""
+    from . import rings
+    if ring is None:
+        return False
+    c, n_in, r = np.asarray(ring[0], float), np.asarray(ring[1], float), float(ring[2])
+    if r <= 0:
+        return False
+    flip = np.array([-1.0, 1.0, 1.0])
+    c2, out2 = c * flip, -n_in * flip                # (the twin leaves the body along out2)
+    if float(np.linalg.norm(c2 - c)) < 2.0 * r:
+        return False
+    m = rings.Mesh.of(rmesh)
+    ball = rings.GIRTH_BALL * r
+    area = np.pi * r * r
+    reach = ball + 2.0 * r
+    near = rings._Near(m.co, rings._body_tris(m, np.zeros(len(m.ls), bool), c2 - reach, c2 + reach))
+    if not len(near.T):
+        return False
+    for h in (0.5, 1.0):
+        q = c2 + h * r * out2
+        ratio, _lp = rings._slice_ratio(m.co, near.at(q, ball), q, out2, ball, area)
+        if 1.0 <= ratio * rings.GIRTH_JUMP < rings.GIRTH_JUMP ** 2:
+            return True
+    return False
+
+
 def one_sided_parts(me, taken=None, high: float = 0.05, low: float = 0.012, min_extent: float = 0.08,
                     max_share: float = 0.15, arr: MeshArrays | None = None, report: list | None = None,
                     refused=None, terminals=None) -> np.ndarray:
@@ -427,6 +464,9 @@ def one_sided_parts(me, taken=None, high: float = 0.05, low: float = 0.012, min_
       a pair in another pose when it has a twin (the chosen side wins), else it is kept. Joined
       in more places (two tentacles fused into one), or refused for any other reason, it is
       kept as it is, twin or not: its shape differs from the twin, not only its pose.
+    - A region the verdict would cut whose root has a twin root at its mirror image
+      (twin_root: a whole arm bent at the elbow or holding a sword, its twin straight) is one
+      of a pair whose twin differs: kept as it is, never cut.
     - terminals: the limb ends (rings.limb_ends), worked out once for every seed when not
       given."""
     from . import rings
@@ -491,6 +531,12 @@ def one_sided_parts(me, taken=None, high: float = 0.05, low: float = 0.012, min_
         if has_twin(arr, nk["mask"], nk["thickness"]):
             if report is not None:
                 report.append(("pair", c, "differs from its twin: the chosen side is used"))
+            continue
+        if twin_root(rmesh, nk.get("ring")):
+            # one of a pair that no longer matches (an arm bent at the elbow, or with the sword
+            # it holds): a limb, not a one-sided part - kept as it is, never cut at its root
+            if report is not None:
+                report.append(("kept", c, TWIN_DIFFERS))
             continue
         m = nk["mask"] & (ids == 0)
         if taken is not None:

@@ -5,16 +5,21 @@ Pure numpy first: the loop measures on synthetic loops reproduce the table the p
 them on (the plan's ring_check table: round, oval, slot, ragged, crescent, a root leaving
 sideways), the verdict's reasons come in the plan's order, and whole meshes built here (a body
 narrowing into a tube, a rod fused through a fist, a low dome, a tube bent over along the body,
-a thick tube on a thin plate, a ring round a tube that goes on, a fist between a rod and a thin
-strand, a shell of its own) give the expected verdict at x0.01 and x100; a ragged ring is cut at
-the fold, a clean one where it is; without the limb guard a cut never reaches the ground, and a
-limb guard that fails cuts nothing. Then the zoo, in Blender: the
-verdict the product reads agrees with rescue.split_off's own outcome on the parts, no cut holds
-a leg, the ground or a piece of an arm (checked against the zoo's ground truth, not against what
-the verdict was given), today's welded tails stay plugs (plain and +ai), a sword grown into the
-hand is never cut and the parts plan leaves the hand on the arm, a limb in another pose is a
-pair while two fused tentacles are kept, a sword judged on itself is cut at the fist (through
-the fist: 'it passes through the hand'), and the verdict is the same on every run.
+a thick tube on a thin plate, a ring round a tube that goes on, a ring past an elbow bent up to
+90 degrees, a long body tapering into its tail, a rod through a fist judged on one side, twin
+tubes out of one body, a fist between a rod and a thin strand, a shell of its own) give the
+expected verdict at x0.01 and x100, and a bent arm still has a twin root where its straight twin
+leaves the body; a ragged ring is cut at the fold, a clean one where it is;
+without the limb guard a cut never reaches the ground, and a limb guard that fails cuts nothing.
+Then the zoo, in Blender: the verdict the product reads agrees with rescue.split_off's own
+outcome (three measures, each held), no cut holds a leg, a part standing on the ground or a
+piece of an arm without a twin (checked against the zoo's ground truth, not against what the
+verdict was given), today's welded tails stay plugs (plain and +ai), a sword grown into the hand
+is never cut and the parts plan leaves the hand on the arm - straight or bent at the elbow, and
+a plain arm bent at the elbow stays on the body - a sword through the fist is not cut at the
+fist, a tail the body tapers into is still cut, a limb in another pose is a pair while two
+fused tentacles are kept, a sword judged on itself is cut at the fist (through the fist: 'it
+passes through the hand'), and the verdict is the same on every run.
 """
 
 import math
@@ -111,6 +116,8 @@ def _met(P, **kw):
     (ROUND, {"girth": 1.1}, "none", R.WHY_ACROSS),
     (ROUND, {"girth": 2.5}, "plug", ""),
     (ROUND, {"loops": 2, "through": True}, "none", R.WHY_THROUGH),
+    (ROUND, {"through": True}, "none", R.WHY_THROUGH),          # (one ring: the rod comes out past the fist)
+    (ROUND, {"through": True, "closed": False}, "none", R.WHY_OPEN),
     (ROUND, {"loops": 3}, "none", "it is joined to the body in 3 places"),
     (ROUND, {"loops": 0}, "shell", ""),
     (ROUND, {"closed": False}, "none", R.WHY_OPEN),
@@ -320,6 +327,166 @@ def test_a_ring_round_a_limb_that_goes_on_is_not_a_root(scale):
     assert w["kind"] == "plug" and w["metrics"]["girth"] >= R.GIRTH_JUMP
 
 
+def _sweep(path, radius, seg=32):
+    """A closed tube of `radius` along a polyline (frames carried along it without twist),
+    capped with a pole at each end; faces wound outward."""
+    P = np.asarray(path, float)
+    tang = np.gradient(P, axis=0)
+    tang /= np.linalg.norm(tang, axis=1, keepdims=True)
+    ref = np.array([1.0, 0, 0]) if abs(tang[0, 0]) < 0.9 else np.array([0, 1.0, 0])
+    u = np.cross(tang[0], ref)
+    us = [u / np.linalg.norm(u)]
+    for i in range(1, len(P)):
+        u = us[-1] - tang[i] * (us[-1] @ tang[i])
+        us.append(u / np.linalg.norm(u))
+    th = 2 * np.pi * np.arange(seg) / seg
+    V = [P[0] - tang[0] * 0.5 * np.linalg.norm(P[1] - P[0])]
+    for i in range(len(P)):
+        v = np.cross(tang[i], us[i])
+        V += [P[i] + radius * (math.cos(t) * us[i] + math.sin(t) * v) for t in th]
+    V.append(P[-1] + tang[-1] * 0.5 * np.linalg.norm(P[-1] - P[-2]))
+    top = len(V) - 1
+
+    def ring(i, j):
+        return 1 + i * seg + (j % seg)
+    F = [[0, ring(0, j + 1), ring(0, j)] for j in range(seg)]
+    for i in range(len(P) - 1):
+        F += [[ring(i, j), ring(i, j + 1), ring(i + 1, j + 1), ring(i + 1, j)] for j in range(seg)]
+    F += [[top, ring(len(P) - 1, j), ring(len(P) - 1, j + 1)] for j in range(seg)]
+    return np.array(V), F
+
+
+def bent_tube(angle, r=0.04, bend=1.5):
+    """An upper arm, an elbow bent `angle` degrees round `bend` radii, a forearm. Returns
+    ((V, F), end of the bend, the forearm's direction)."""
+    a = math.radians(angle)
+    Rb = bend * r
+    up = [(x, 0.0, 0.0) for x in np.linspace(-0.4, 0.0, 40)]
+    arc = [(Rb * math.sin(t), 0.0, Rb - Rb * math.cos(t)) for t in np.linspace(0, a, 12)[1:]]
+    e = np.array(arc[-1])
+    d = np.array([math.cos(a), 0.0, math.sin(a)])
+    fore = [tuple(e + d * s) for s in np.linspace(0, 0.4, 40)[1:]]
+    return _sweep(up + arc + fore, r), e, d
+
+
+@pytest.mark.parametrize("angle", [30, 60, 90])
+@pytest.mark.parametrize("past", [1.0, 2.0, 3.0])
+def test_a_ring_round_a_bent_limb_is_not_a_root(angle, past):
+    """A ring round the forearm one to three radii past an elbow bent up to 90 degrees round
+    1.5 of its radii (a tight elbow): the slices under it follow the arm round the bend and stay
+    as thin as the ring, so it is a cut across a limb (the hand with its sword taken off a bent
+    arm), never a root. (A straight slice there runs into the bend and does not close: read
+    alone, it would pass for the body widening.)"""
+    VF, e, d = bent_tube(angle)
+    v = _verdict(VF, (VF[0] - e) @ d > past * 0.04)
+    assert (v["kind"], v["reason"]) == ("none", R.WHY_ACROSS), v["metrics"].get("girth")
+    assert v["metrics"]["girth_walk"] == R.GIRTH_WALK
+
+
+@pytest.mark.parametrize("scale", [0.01, 100.0])
+def test_the_bent_limb_reads_the_same_at_any_scale(scale):
+    VF, e, d = bent_tube(90)
+    reg = (VF[0] - e) @ d > 0.04
+    v, ref = _verdict(VF, reg, scale), _verdict(VF, reg)
+    assert v["kind"] == ref["kind"] == "none" and v["reason"] == R.WHY_ACROSS
+    assert v["metrics"]["girth"] == pytest.approx(ref["metrics"]["girth"], rel=1e-6)
+
+
+@pytest.mark.parametrize("body_r, body_h", [(0.1, 0.6), (0.125, 0.6), (0.15, 1.0)])
+def test_a_tail_where_the_body_tapers_into_it_is_a_root(body_r, body_h):
+    """A long body narrowing into its tail over a few tail radii (a lizard, a fish, a dragon's
+    rump: two to three tail radii wide, its length 2.4 to 3.3 times its width): the slices
+    under the tail's ring stay close to its size for a radius or two, then the body widens past
+    sections.JUMP times - a root, as today's cut takes it, not a limb that goes on."""
+    VF, z0 = bottle(neck_r=0.05, body_r=body_r, body_h=body_h)
+    v = _verdict(VF, VF[0][:, 2] > z0 + 0.03)
+    assert v["kind"] == "plug", v["reason"]
+    assert v["metrics"]["girth"] >= R.GIRTH_JUMP and v["metrics"]["girth_walk"] >= 1.0
+
+
+def closed_fist(rod_r=0.03, fist_r=0.09, fist_h=0.12, rod_len=0.3, ramp=0.03):
+    """A rod fused into a fist whose other side is closed (the grip ends inside the hand).
+    Returns ((V, F), z where the rod enters)."""
+    z1 = np.linspace(0, rod_len, 20)
+    t = np.linspace(0, 1, 6)[1:]
+    zc = rod_len + ramp * t
+    zm = zc[-1] + np.linspace(0, fist_h, 12)[1:]
+    zt = zm[-1] + 0.05 * t
+    z = np.concatenate([z1, zc, zm, zt])
+    r = np.concatenate([np.full(len(z1), rod_r), rod_r + (fist_r - rod_r) * t, np.full(len(zm), fist_r),
+                        fist_r * np.sqrt(np.maximum(1 - t ** 2, 0.05))])
+    return _revolve(z, r), rod_len
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.01, 100.0])
+def test_a_rod_through_a_fist_judged_on_one_side_passes_through_the_hand(scale):
+    """The finders grow one side of a held prop (the blade side of a sword whose grip runs on
+    through the fist to a pommel): one ring, at the fist. Straight on along its axis, past the
+    fist, the rod comes out again as thick as it went in, and the fist between is thinner than
+    the body's core (CORE_THICK x the trunk): 'it passes through the hand', not a plug - so the
+    blade is not cut off at the fist with the grip left in the hand. Without the trunk's
+    thickness nothing tells a fist from the body: read as before (a plug). A rod whose fist is
+    closed on the other side (the grip ends in the hand) is a plug."""
+    VF, (z_in, z_out) = grip()
+    z = VF[0][:, 2]
+    v = _verdict(VF, z > z_out + 0.01, scale, t_body=1.0 * scale)
+    assert (v["kind"], v["reason"]) == ("none", R.WHY_THROUGH) and v["metrics"]["through"]
+    assert v["metrics"]["loops"] == 1
+    assert _verdict(VF, z > z_out + 0.01, scale)["kind"] == "plug"            # (no trunk thickness)
+    VF2, z2 = closed_fist()
+    w = _verdict(VF2, VF2[0][:, 2] < z2 - 0.01, scale, t_body=1.0 * scale)
+    assert w["kind"] == "plug" and not w["metrics"]["through"]
+
+
+def test_twin_tubes_through_one_body_are_a_pair_not_a_grip():
+    """The same rod and fist turned on its side and centred on the mirror plane (X = 0): two
+    tubes out of one body, each the other's mirror image (two tails out of one rump, a pair of
+    arms through the shoulders). One of them comes out where the other's ring is mirrored:
+    a pair, not a grip - it stays a plug. Moved off the middle it is a grip again."""
+    VF, (z_in, z_out) = grip()
+    V, F = VF
+    zmid = 0.5 * (z_in + z_out)
+    side = np.stack([V[:, 2] - zmid, V[:, 1], V[:, 0] + 1.0], 1)
+    v = _verdict((side, F), side[:, 0] > z_out - zmid + 0.01, t_body=1.0)
+    assert v["kind"] == "plug" and not v["metrics"]["through"]
+    off = side + [0.5, 0.0, 0.0]
+    w = _verdict((off, F), off[:, 0] > z_out - zmid + 0.51, t_body=1.0)
+    assert (w["kind"], w["reason"]) == ("none", R.WHY_THROUGH)
+
+
+def _join(*meshes):
+    V, F, n = [], [], 0
+    for v, f in meshes:
+        V.append(np.asarray(v, float))
+        F += [[i + n for i in face] for face in f]
+        n += len(v)
+    return np.vstack(V), F
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.01, 100.0])
+def test_a_limb_whose_twin_differs_still_has_a_twin_root(scale):
+    """parts.twin_root: the right arm bent forward at the elbow, the left one straight - the
+    two no longer match (parts.has_twin fails), but a limb about as thick as the right arm's
+    root leaves the body where that root is mirrored (X -> -X): one of a pair, which the plan
+    keeps instead of cutting at the shoulder. With no left arm, or for a root on the middle
+    (a tail mirrors onto itself), there is no twin root."""
+    from forge_bpy import parts
+    r = 0.05
+    body = _revolve(np.linspace(0.6, 1.4, 20), np.full(20, 0.2))
+    left = _sweep([(0.2 + 0.6 * t, 0.0, 1.2) for t in np.linspace(0, 1, 30)], r)
+    bend = [(-0.2 - 0.3 * t, 0.0, 1.2) for t in np.linspace(0, 1, 15)] + \
+        [(-0.5 - 0.1 * math.sin(a), -0.1 + 0.1 * math.cos(a), 1.2) for a in np.linspace(0, math.pi / 2, 10)[1:]] + \
+        [(-0.6, -0.1 - 0.3 * t, 1.2) for t in np.linspace(0, 1, 15)[1:]]
+    right = _sweep(bend, r)
+    ring = (np.array([-0.21, 0.0, 1.2]) * scale, np.array([1.0, 0.0, 0.0]), r * scale)
+    both = _join(body, left, right)
+    assert parts.twin_root((both[0] * scale, both[1]), ring)
+    alone = _join(body, right)
+    assert not parts.twin_root((alone[0] * scale, alone[1]), ring)
+    tail = (np.array([0.0, 0.2, 0.8]) * scale, np.array([0.0, -1.0, 0.0]), r * scale)
+    assert not parts.twin_root((both[0] * scale, both[1]), tail)
+
+
 def test_a_thin_strand_on_to_the_body_is_a_second_place_it_is_joined():
     """A fist between a rod and a strand a fifth as thick that runs on: the strand still holds
     the part on, however short its ring - 'joined in 2 places', never a one-ring plug (split_off
@@ -424,16 +591,26 @@ def test_the_verdict_does_not_depend_on_the_order_it_is_asked_in():
 ZOO = ["two_tails", "trunk", "dragon", "quadruped", "weapon_up", "weapon_in_hand", "one_wing", "tail_spikes",
        "dorsal_fin_quadruped", "bat_wings", "winged_tail", "cape", "hair_spikes", "one_wing_bat",
        "two_tails+ai", "quadruped+ai", "quadruped_shells+ai", "dorsal_fin_quadruped+ai", "trunk+ai"]
+# poses the zoo itself does not hold (bodies_zoo options, off in the zoo): the hand with its
+# sword on an arm bent 90 degrees at the elbow
+VARIANTS = {"weapon_bent": ("weapon_in_hand", {"point": "up", "elbow": 90.0, "elbow_dir": "up"})}
+ZOO += list(VARIANTS)
 TAILS = {"two_tails": ["tail_l", "tail_r"], "trunk": ["trunk"], "dragon": ["tail"], "quadruped": ["tail"],
          "two_tails+ai": ["tail_l", "tail_r"], "trunk+ai": ["trunk"], "quadruped+ai": ["tail"],
          "quadruped_shells+ai": ["tail"]}
-GROUND = 0.03          # the test's own ground band (a share of the height), never handed to the verdict
+CONTACT = 0.01         # the test's own ground: a part of the zoo's truth that comes within this share
+                       # of the height of the lowest point stands on the ground (sections.CONTACT_BAND,
+                       # a foot's band; the verdict's own stand-in is a 3% band of vertices)
 
 
 def _build(name, **opts):
     """A zoo body by its zoo_baseline name, "+ai" for the AI-like surface (a variant such as
-    weapon_up is a generator with its own arguments)."""
+    weapon_up is a generator with its own arguments), or a VARIANTS name."""
     import zoo_baseline as ZB
+    if name in VARIANTS:
+        key, extra = VARIANTS[name]
+        opts = {**extra, **opts}
+        name = key
     key, ai = name.split("+")[0], name.endswith("+ai")
     _n, gen, kw = next(b for b in ZB.BODIES + ZB.BODIES_V2 if b[0] == key)
     return ZB.generator(gen)(**kw, **(ZB.AI if ai else {}), **opts)
@@ -476,9 +653,11 @@ def zoo_candidates():
                 bpy.data.meshes.remove(m2)
                 vals, cnt = np.unique(lab[m], return_counts=True)
                 z = arr.co[:, 2]
+                low = z <= z.min() + CONTACT * np.ptp(z)
                 rows.append({"mask": m, "ok": r["ok"], "why": r["why"], "verdict": r["verdict"],
                              "taken": len(pieces) == 1, "arr": arr, "lab": lab, "labels": list(labels),
-                             "ground": z <= z.min() + GROUND * np.ptp(z),
+                             "ground": np.isin(lab, np.unique(lab[low])), "ring": r.get("ring"),
+                             "twin": parts.has_twin(arr, m, r["thickness"]) or parts.twin_root(arr, r.get("ring")),
                              "truth": {labels[int(v)]: int(c) / int(m.sum()) for v, c in zip(vals, cnt)}})
             out[name] = rows
             bpy.ops.wm.read_homefile(use_empty=True)
@@ -488,31 +667,46 @@ def zoo_candidates():
 
 
 def test_the_verdict_agrees_with_split_off(zoo_candidates):
-    """On every region the product grows and the verdict reads as a part (not the body or a
-    limb: split_off would cut a leg or a hand with its sword, the verdict does not), the verdict
-    says 'cut' exactly when split_off takes the piece. At most one disagreement cuts what
-    split_off refuses; every other one is a safe refusal of a long thin root ('slot': split_off's
-    narrower cone takes some, the plan waits for the wedge plug) or of a pad with no neck, and
-    on the other parts 95% agree. (Over the whole zoo, plain and +ai: 210 of 220 parts agree;
-    over every region, limbs included, 227 of 334 - see rings.CALIBRATION.)"""
+    """The verdict says 'cut' exactly when rescue.split_off takes the piece - measured three
+    ways, each held to what it reads today so that a later recalibration cannot hide a drop:
+    - over every region the product grows (the plan's literal 'candidates'): about 68% (on
+      this fixture 69 of 102). The rest are mostly regions that are the body or a limb (legs and
+      tentacles on the ground, a hand cut off with its sword): split_off would cut them, the
+      verdict refuses them (rings.NOT_A_PART), as it must;
+    - over the regions the verdict reads as parts (not NOT_A_PART): about 90%;
+    - over those parts without the slots (a long thin root: split_off's narrower cone takes
+      some, the plan waits for the wedge plug): at least 95%, the plan's figure.
+    The plan asks 95% of the candidates; the verdict meets it on the parts without the slots
+    only (rings.CALIBRATION states the deviation; the lead decides which measure stands). At
+    most one disagreement cuts what split_off refuses (the finned quadruped's +ai tail); every
+    other part is a safe refusal of a slot or of a pad with no neck."""
     from forge_bpy import rings
     allr = [r for rs in zoo_candidates.values() for r in rs]
     rows = [r for r in allr if r["verdict"]["reason"] not in rings.NOT_A_PART]
+    rest = [r for r in rows if r["verdict"]["kind"] != "slot"]
     unsafe = [(r["why"], r["truth"]) for r in rows if r["ok"] and not r["taken"]]
     safe = [(r["why"], r["truth"]) for r in rows if not r["ok"] and r["taken"]]
+
+    def share(rs):
+        return sum(r["ok"] == r["taken"] for r in rs), len(rs)
+    numbers = {"all regions": share(allr), "parts": share(rows), "parts without slots": share(rest)}
+    print("verdict == split_off:", {k: f"{a}/{n} = {a / max(n, 1):.3f}" for k, (a, n) in numbers.items()})
     assert len(rows) >= 30
+    for k, floor in (("all regions", 0.65), ("parts", 0.88), ("parts without slots", 0.95)):
+        a, n = numbers[k]
+        assert a >= floor * n, (k, a, n, numbers)
     assert len(unsafe) <= 1, unsafe
     assert all(w in (rings.WHY_SLOT, rings.WHY_FLAT) for w, _t in safe), safe
-    rest = [r for r in rows if r["verdict"]["kind"] != "slot"]
-    agree = sum(r["ok"] == r["taken"] for r in rest)
-    assert agree >= 0.95 * len(rest), (agree, len(rest), unsafe, safe)
 
 
 def test_no_cut_holds_a_leg_the_ground_or_part_of_an_arm(zoo_candidates):
-    """Checked against the zoo's own ground truth and a ground band of the test's own, never
-    against what the verdict was given: no region the verdict lets through holds a vertex of a
-    leg or of the ground, nor a piece of an arm cut across it (a whole arm at its shoulder is a
-    twin, which Step 4 never cuts)."""
+    """Checked against the zoo's own ground truth, never against what the verdict was given:
+    no region the verdict lets through holds a vertex of a leg, or of any part of the truth
+    that stands on the ground (a part coming within CONTACT of the lowest point: a stricter
+    band than the verdict's own, read per part, so a cut that took the upper half of a
+    tentacle would show). A region holding a piece of an arm cut across it may read 'plug' only
+    when it is one of a pair, which the plan never cuts (parts.has_twin, or parts.twin_root for
+    a twin in another pose: the arm with the sword bent at the elbow, its twin straight)."""
     bad = []
     for name, rows in zoo_candidates.items():
         for r in rows:
@@ -523,7 +717,7 @@ def test_no_cut_holds_a_leg_the_ground_or_part_of_an_arm(zoo_candidates):
                 share = float((m & (lab == i)).sum()) / max(int((lab == i).sum()), 1)
                 if l.startswith("leg") and share > 0:
                     bad.append((name, "leg", l, share, r["truth"]))
-                if l.startswith("arm") and 0.01 < share < 0.95:
+                if l.startswith("arm") and 0.01 < share < 0.95 and not r["twin"]:
                     bad.append((name, "arm cut across", l, share, r["truth"]))
             if (m & r["ground"]).any():
                 bad.append((name, "ground", r["truth"]))
@@ -555,16 +749,32 @@ def test_a_sword_grown_into_the_hand_is_not_cut(zoo_candidates):
         assert any(r["verdict"]["reason"] == rings.WHY_ACROSS for r in grown), [r["why"] for r in grown]
 
 
-@pytest.mark.parametrize("name", ["weapon_up", "weapon_in_hand"])
-def test_the_plan_never_cuts_the_hand_with_the_sword(name):
+BENT = {                # the arm bent at the elbow (bodies_zoo elbow, off in the zoo)
+    "sword up, elbow up 90": {"point": "up", "elbow": 90.0, "elbow_dir": "up"},
+    "short sword up, elbow forward 60": {"point": "up", "length": 0.4, "elbow": 60.0, "elbow_dir": "forward"},
+    "sword forward, elbow up 90": {"point": "forward", "elbow": 90.0, "elbow_dir": "up"},
+    "sword along the arm, elbow forward 90": {"point": "out", "elbow": 90.0, "elbow_dir": "forward"},
+}
+
+
+@pytest.mark.parametrize("name, opts", [("weapon_up", {}), ("weapon_in_hand", {})]
+                         + [("weapon_in_hand", o) for o in BENT.values()]
+                         + [("humanoid_raised_arm", {"arm_dz": 0.0, "elbow": 90.0, "elbow_dir": "forward"})],
+                         ids=["weapon_up", "weapon_in_hand"] + list(BENT) + ["plain arm, elbow forward 90"])
+def test_the_plan_never_cuts_the_hand_with_the_sword(name, opts):
     """The parts plan (steps.plan_parts) for Symmetry Left and Right: no planned cut holds a
     vertex of an arm. On weapon_up the sword's own region is refused at the fist, and the mirror
-    test's wider region from the same sword (the hand with it) is not cut either."""
+    test's wider region from the same sword (the hand with it) is not cut either. With the arm
+    bent at the elbow the region grown from the sword ends at the elbow (its ring across the
+    upper arm's end: the walk under it turns the corner and finds the arm going on) or takes
+    the whole arm to the shoulder (a real root, but the other arm leaves the body where its
+    root is mirrored: one of a pair whose twin differs, kept) - the hand stays on the arm and
+    the arm on the body. A plain humanoid with one elbow bent likewise keeps both arms."""
     pytest.importorskip("bpy")
     import bpy
     import zoo_baseline as ZB
     from forge_bpy import density
-    ob, info = _build(name)
+    ob, info = _build(name, **opts)
     try:
         me = ob.data
         lab, labels = info["truth"], info["labels"]
@@ -620,6 +830,69 @@ def test_a_sword_judged_on_itself_is_cut_at_the_fist(zoo_candidates):
         assert not (v["region"] & (lab == labels.index("arm_r"))).any()
     finally:
         import bpy
+        bpy.ops.wm.read_homefile(use_empty=True)
+
+
+@pytest.mark.parametrize("style", ["long", "hang"])
+def test_a_tail_the_body_tapers_into_is_still_cut(style):
+    """A quadruped whose tail leaves the rump twice its own thickness and narrows along its
+    length (bodies_zoo quadruped tail_root=2, off in the zoo: the body tapers into it). The
+    walk under its ring sees the body widen past sections.JUMP: a root, so the plan cuts the
+    tail off and welds it back as before, and the cut holds the tail alone."""
+    pytest.importorskip("bpy")
+    import bpy
+    import bodies_zoo as Z
+    import zoo_baseline as ZB
+    from forge_bpy import density, parts
+    seen = []
+    real = parts.grow_parts
+
+    def grow(arr, seeds, *a, **k):
+        res = real(arr, seeds, *a, **k)
+        seen.extend(r for r in res if r is not None)
+        return res
+    ob, info = Z.ZOO["quadruped"](tail_root=2.0, tail_style=style)
+    parts.grow_parts = grow
+    try:
+        me = ob.data
+        lab, labels = info["truth"], info["labels"]
+        tail = lab == labels.index("tail")
+        ZB.as_forge_body(ob).plan_parts(recompute=True, side="left")
+        ids = density.read_split(me)
+        assert ids is not None, dict(ob["forge_plan"])
+        cut = [ids == k for k in np.unique(ids[tail]) if k > 0]
+        assert len(cut) == 1 and (cut[0] & tail).sum() >= 0.9 * tail.sum() and (cut[0] & ~tail).sum() <= 0.05 * cut[0].sum()
+        grown = [r for r in seen if "verdict" in r and (r["mask"] & tail).sum() > 0.9 * r["mask"].sum()]
+        assert grown and all(r["verdict"]["kind"] == "plug" and r["verdict"]["metrics"]["girth"] >= R.GIRTH_JUMP
+                             for r in grown)
+    finally:
+        parts.grow_parts = real
+        bpy.ops.wm.read_homefile(use_empty=True)
+
+
+def test_the_plan_never_cuts_a_sword_that_passes_through_the_fist():
+    """The zoo's sword with its grip running on through the fist to a pommel, pointing
+    forward: the finders grow the blade side alone, one ring at the fist. Its axis comes out
+    again past the fist as the grip and pommel: 'it passes through the hand' - the blade is not
+    cut off with the grip left in the hand, and since mirroring would copy or delete the sword,
+    the body is not mirrored (the held-prop work takes it out whole, through the hand)."""
+    pytest.importorskip("bpy")
+    import bpy
+    import bodies_zoo as Z
+    import zoo_baseline as ZB
+    from forge_bpy import density
+    ob, info = Z.ZOO["weapon_in_hand"](point="forward", through=True)
+    try:
+        me = ob.data
+        lab, labels = info["truth"], info["labels"]
+        sword = lab == labels.index("sword_r")
+        S = ZB.as_forge_body(ob)
+        for side in ("left", "right"):
+            S.plan_parts(recompute=True, side=side)
+            ids = density.read_split(me)
+            assert ids is None or not (ids[sword] > 0).any(), (side, dict(ob["forge_plan"]))
+            assert me.get("forge_mirror_blocked"), (side, dict(ob["forge_plan"]))
+    finally:
         bpy.ops.wm.read_homefile(use_empty=True)
 
 

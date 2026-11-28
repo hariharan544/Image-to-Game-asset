@@ -350,6 +350,12 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
         k = 0
         regions = []
         blocked: list = []
+        rm: list = []
+
+        def twin_root(ring) -> bool:
+            if not rm:                          # (the ring mesh: once, when first needed)
+                rm.append(_mod("rings").Mesh.of(arr))
+            return parts_mod.twin_root(rm[0], ring)
         for a in apps:
             m = np.zeros(len(me.vertices), bool)
             m[a["vert_idx"]] = True
@@ -362,6 +368,11 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                 # would copy or delete it, so this body must not be mirrored
                 blocked.append((a["name"], m))
                 out[a["name"]] = "with the body (no clean cut): body NOT mirrored"
+            elif a.get("thin") and not twin and a["kind"] not in ("ear", "horn") and twin_root(a.get("ring")):
+                # one of a pair whose twin no longer matches it (an arm bent at the elbow, or
+                # holding a sword): a limb, never cut at its root; mirroring would change it
+                blocked.append((a["name"], m))
+                out[a["name"]] = "with the body (one of a pair, its twin differs): body NOT mirrored"
             elif a.get("thin") and not twin and a["kind"] not in ("ear", "horn"):
                 k += 1
                 ids[m & (ids == 0)] = k
