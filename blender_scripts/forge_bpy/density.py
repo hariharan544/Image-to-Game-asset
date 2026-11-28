@@ -967,37 +967,31 @@ def straddles_middle(me, cell: float = 0.02, min_share: float = 0.5) -> bool:
     return float(np.mean(~_mirror_far(co, cell * size))) >= min_share
 
 
-def mirror_plane(me, max_shift: float = 0.03, samples: int = 60_000) -> float:
-    """Where the body's mirror plane really is (x = x0), measured from its own symmetry, not
-    from its box (a longer arm or a curled tail moves the box centre): the x0 whose mirror
-    image lies closest to the surface (median distance of a sample), found coarse to fine
-    within max_shift of the size. One-sided parts are a minority and do not move a median."""
-    from mathutils.kdtree import KDTree
-    n = len(me.vertices)
-    if n == 0:
-        return 0.0
-    co = np.empty(n * 3, np.float32)
-    me.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3).astype(np.float64)
-    if n > samples:
-        co = co[:: n // samples + 1]
-    size = float((co.max(axis=0) - co.min(axis=0)).max()) or 1.0
-    kd = KDTree(len(co))
-    for i, p in enumerate(co):
-        kd.insert(p, i)
-    kd.balance()
-    q = co[:: max(1, len(co) // 4000)]
+def mirror_plane(me, max_shift: float = 0.03, samples: int = 4000, with_yaw: bool = False):
+    """Where the body's mirror plane really is, measured from its own symmetry, not from its
+    box (a longer arm or a curled tail moves the box centre): symmetry.fit_plane, a coarse to
+    fine search on the median distance from the mirror image of the surface to the surface
+    (one-sided parts are a minority and do not move a median), finished by a robust least
+    squares that also lands on the middle of an AI mesh's slight skew (a median sits on one
+    side of it), where the skew's two ways balance. The plane may also be turned a little about
+    the vertical (yaw). Wherever the body is placed, the plane moves with it.
 
-    def cost(x0):
-        return float(np.median([kd.find((2 * x0 - p[0], p[1], p[2]))[2] for p in q]))
-    span = max_shift * size
-    xs = np.linspace(-span, span, 13)
-    best = min(xs, key=cost)
-    step = xs[1] - xs[0]
-    while step > 1e-4 * size:
-        step *= 0.5
-        best = min((best - step, best, best + step), key=cost)
-    return float(best)
+    samples: how many points the plane is fitted on (about; spread over the surface by
+    position). Before the fit moved to symmetry.py it was a cap on the vertices searched.
+
+    Returns x0, the plane's offset along x at the body's middle (front to back): the run moves
+    the body by -x0 and mirrors across x = 0. with_yaw: the whole fit instead (x0, yaw in
+    radians, pivot_y, the world-to-mirror-frame matrix, the noise floor, matched_share, mode).
+    The float alone cannot say that a body has no mirror plane (mode 'none': its x0 is the best
+    plane found, or 0 without a surface); a caller that must know reads with_yaw.
+
+    asymmetry() and straddles_middle() keep their own measures, unchanged: today's decisions
+    (Quad Remesher's symmetry flag, whether a part is mirrored at all) read them, and the
+    field's islands answer another question (where the sides differ beyond the body's noise).
+    The ledger (U6) moves those decisions onto the field."""
+    from .symmetry import fit_plane
+    pl = fit_plane(me, samples=samples, max_shift=max_shift)
+    return pl if with_yaw else float(pl["x0"])
 
 
 def symmetrize(me, side: str) -> None:

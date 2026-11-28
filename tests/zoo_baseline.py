@@ -15,6 +15,9 @@ Per body:
     part the product's plan gives a row of its own (one row covering >= 60 % of it) is found too
   - parts.one_sided_parts and the mirror numbers (straddles_middle, mirror_plane, asymmetry, and
     the mirror gap: how far the mirror image of each vertex lies from the surface)
+  - the product's own mirror-match field (forge_bpy.symmetry, when the product has it): its plane,
+    its noise floor (overall and per axis) and the islands it finds at the budget; the summary
+    reads the +ain acceptance from it
   - the Step 4 parts plan for Symmetry "auto" (steps.prepare_maps, the default path) and for each
     side asked (steps.plan_parts), with every region the plan cuts, protects, paints or makes
     rigid and how much of each limb that region holds
@@ -30,10 +33,15 @@ Per body:
     final mesh measured against the original.
   - per run, label-free: the unplanned change (surface lost or added between the original and
     the result, beyond the harness's tolerance - the body's noise floor, never under a quarter of
-    the coarser mesh's edge - in islands, outside what the product allowed), plan drift (the
+    the coarser mesh's edge - in islands, outside what the product allowed; the noise floor is
+    read across the product's own plane, or with --tau-plane zero across x = 0, or with true
+    across the plane the body was built about, the same for every product version), plan drift (the
     executor's fingerprints at plan time against the run's: in fast mode a second run that
     decides the mirror as retopo._qr_one does, in real mode the real run) and the mirror residual
     on the matched core.
+Bodies are measured where the zoo builds them (their plane at x = 0), or with --place bbox centred
+on their box along x, as the product's assemble step places a body (then nothing that assumes the
+plane is at x = 0 can score by it).
 Scores (higher = worse) and plain-language problems per body; baseline.json and summary.txt in
 --out. Three totals, kept apart:
   - old total: the first zoo (BODIES) plain and +ai, scored by score(). Its lines never change,
@@ -81,6 +89,22 @@ AIN = {**AI, "skew": 0.003}                                        # ... and not
 VARIANTS = {"off": [("", {})], "on": [("+ai", AI)], "ain": [("+ain", AIN)], "both": [("", {}), ("+ai", AI)],
             "all": [("", {}), ("+ai", AI), ("+ain", AIN)]}
 MIRROR_MODES = ("exact", "keep-around")                            # the product's modes that mirror the body
+# where the noise floor (and so the change tolerance tau) is measured: across the product's own
+# mirror plane (U1's reading), across x = 0 ('zero'), or across the plane the zoo built the body
+# about, wherever --place put it ('true'). 'zero' and 'true' do not move with the product under
+# test (a plane that minimises the median mirror gap would otherwise also minimise the tolerance
+# it is scored at). --tau-plane sets it
+TAU_PLANE = "product"
+# where each body is put before anything reads it: 'origin', as the zoo builds it (its mirror plane
+# at x = 0), or 'bbox', centred on its box along x as the product's assemble step places a body
+# (forge_send/geometry.py) - a one-sided part or an AI mesh's skew then puts the body's own plane a
+# few millimetres (a held sword: decimetres) off x = 0, so no measure can score by assuming the
+# plane is at x = 0. --place sets it
+PLACE = "origin"
+TRUE_PLANE = [0.0]                                                 # the built plane's x after --place
+AIN_SKEW = AIN["skew"]                                             # the skew's median displacement (m)
+SEES_SKEW = 0.25                                                   # a noise floor this share of the skew sees it
+FALSE_SHARE = 0.02                                                 # false protection: significant islands under 2%
 
 # what the product's appendage kinds can say about each zoo kind
 PRODUCT_KIND_OK = {"tail": {"tail"}, "ear": {"ear"}, "horn": {"horn"}, "trunk": {"snout", "trunk"}, "antler": {"horn"}}
@@ -112,6 +136,52 @@ def generator(name: str):
     """The zoo generator of that name (the first zoo or zoo v2)."""
     import bodies_zoo as Z
     return {**Z.ZOO, **Z.ZOO_V2}[name]
+
+
+_POINT_KEYS = ("root", "tip", "root_design", "tip_design", "root_line", "root_line_design", "path")
+
+
+def place(ob, info, how: str) -> float:
+    """Put a freshly built body where --place says: 'origin' leaves it as the zoo built it,
+    'bbox' moves it along x so that its box is centred on x = 0, as the product's assemble step
+    places a body (geometry.py). The zoo's own positions (joint hints, bones, part roots, tips
+    and paths) move with it. Returns the x of the plane the body was built about, after the
+    move (0 for 'origin')."""
+    import numpy as np
+    if how != "bbox":
+        return 0.0
+    from mathutils import Matrix
+    me = ob.data
+    co = np.empty(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    dx = -0.5 * float(co[:, 0].min() + co[:, 0].max()) if len(co) else 0.0
+    me.transform(Matrix.Translation((dx, 0.0, 0.0)))
+    me.update()
+
+    def moved(p):
+        return (float(p[0]) + dx, float(p[1]), float(p[2]))
+
+    def moved_all(v):
+        a = np.asarray(v, float)
+        if a.ndim == 1 and len(a) == 3:
+            return moved(a)
+        if a.ndim == 2 and a.shape[1] == 3:
+            return [moved(q) for q in a]
+        return v
+    info["joints_hint"] = {j: moved(p) for j, p in info.get("joints_hint", {}).items()}
+    info["bones"] = {b: tuple(moved(p) for p in ht) for b, ht in (info.get("bones") or {}).items()}
+    for group in ("appendages", "limbs"):
+        for e in (info.get(group) or {}).values():
+            for k in _POINT_KEYS:
+                if e.get(k) is not None:
+                    e[k] = moved_all(e[k])
+            for b in e.get("branches") or []:
+                for k in ("root", "tip", "tip_design"):
+                    if b.get(k) is not None:
+                        b[k] = moved(b[k])
+    info["placed_dx"] = dx
+    return dx
 
 
 def comp(mask, lab, labels) -> dict:
@@ -349,7 +419,7 @@ class Original:
     """The body as built, measured once for every comparison of a result with it: positions,
     edges, area per vertex, a surface tree and a vertex tree, the sizes every tolerance is a ratio
     of, and how far the mirror image of each vertex lies from the surface (across the product's
-    own mirror plane, density.mirror_plane)."""
+    own mirror plane, density.mirror_plane). The noise floor is read across TAU_PLANE."""
 
     def __init__(self, me, lab, labels, flab, apps: dict):
         import numpy as np
@@ -368,8 +438,11 @@ class Original:
         self.plane = float(density.mirror_plane(me))
         self.gaps = mirror_gaps(self.co, self.tree, self.plane)
         # the noise floor (the plan's principle 7): 3 x the body's own median mirror gap. Below
-        # it a difference cannot be told from the surface's own asymmetry
-        self.noise = 3.0 * float(np.median(self.gaps[np.isfinite(self.gaps)]))
+        # it a difference cannot be told from the surface's own asymmetry. Across TAU_PLANE: the
+        # product's plane, or x = 0 (fixed between product versions)
+        self.tau_plane = {"product": self.plane, "zero": 0.0}.get(TAU_PLANE, TRUE_PLANE[0])
+        g = self.gaps if self.tau_plane == self.plane else mirror_gaps(self.co, self.tree, self.tau_plane)
+        self.noise = 3.0 * float(np.median(g[np.isfinite(g)]))
         self.tau = self.change_tau(self.edge)
 
     def change_tau(self, res_edge: float) -> float:
@@ -385,7 +458,7 @@ class Original:
         g = self.gaps[np.isfinite(self.gaps)]
         return {"median_mm": round(1000 * float(np.median(g)), 3),
                 "p90_mm": round(1000 * float(np.percentile(g, 90)), 3),
-                "plane": round(self.plane, 5)}
+                "plane": round(self.plane, 5), "tau_plane": TAU_PLANE}
 
 
 def median_edge(me) -> float:
@@ -494,6 +567,34 @@ def _ledger_module():
         return importlib.import_module("forge_bpy.ledger")
     except ImportError:
         return None
+
+
+def _symmetry_module():
+    """The product's mirror-match field (forge_bpy.symmetry: fit_plane, field, islands), or None
+    in a product that has none."""
+    try:
+        return importlib.import_module("forge_bpy.symmetry")
+    except ImportError:
+        return None
+
+
+def field_reading(me, budget: int) -> dict | None:
+    """What the product's own mirror-match field (symmetry.field / islands at this budget) reads
+    on the body: its plane, its noise floor (overall and per axis of the mirror frame), and the
+    islands it finds - how many, how many significant, and the share of the area the significant
+    ones cover. None in a product without the field."""
+    sym = _symmetry_module()
+    if sym is None:
+        return None
+    fld = sym.field(me, budget)
+    isl = sym.islands(me, fld)
+    area = max(float(fld["area"]), 1e-300)
+    sig = [i for i in isl if i["significant"]]
+    return {"x0_mm": round(1000 * fld["plane"]["x0"], 3), "yaw_deg": round(math.degrees(fld["plane"]["yaw"]), 4),
+            "mode": fld["plane"]["mode"], "noise_mm": round(1000 * fld["noise"], 3),
+            "noise_axes_mm": [round(1000 * a, 3) for a in fld["noise_axes"]], "islands": len(isl),
+            "significant": len(sig), "significant_area": round(sum(i["area"] for i in sig) / area, 5),
+            "faint": sum(1 for i in isl if i.get("faint")), "classes": sorted(i["cls"] for i in isl)}
 
 
 def stored_ledger(ob, me):
@@ -992,6 +1093,8 @@ def run_body(key, gen, kw, args) -> dict:
            "zoo": "v2" if gen in Z.ZOO_V2 or key.endswith("+ain") else "v1"}
     t0 = time.time()
     ob, info = generator(gen)(**kw)
+    TRUE_PLANE[0] = place(ob, info, PLACE)
+    rec["placed_dx_mm"] = round(1000 * TRUE_PLANE[0], 3)
     rec["timing"]["build"] = round(time.time() - t0, 2)
     me = ob.data
     lab, labels, voxel = info["truth"], info["labels"], info["voxel"]
@@ -1058,6 +1161,9 @@ def run_body(key, gen, kw, args) -> dict:
     # the original measured once for the new columns (sizes, trees, the mirror gap of every vertex)
     O = step("measure the original", lambda: Original(me, lab, labels, info["face_truth"], info["appendages"]),
              errors="errors_new")
+    fr = step("symmetry.field", lambda: field_reading(me, args.budget), errors="errors_new")
+    if fr is not None:
+        rec["symmetry"]["field"] = fr
     if O is not None:
         rec["symmetry"]["mirror_gap"] = O.gap_summary()
         rec["tolerances"] = {"tau_mm": round(1000 * O.tau, 2), "noise_floor_mm": round(1000 * O.noise, 2),
@@ -1452,17 +1558,35 @@ def totals(bodies: dict) -> dict:
     out["old_total"] = out["v1"]["old_lines"]
     out["new_lines_total"] = out["v1"]["new_lines"]
     out["zoo_v2_total"] = round(out["v2"]["old_lines"] + out["v2"]["new_lines"], 2)
-    # the plan's acceptance 'on +ain every symmetric body shows asymmetry > 0', read two ways:
-    # the product's own measure (density.asymmetry) and this harness's mirror gap
+    # the plan's acceptance 'on +ain every symmetric body shows asymmetry > 0', as the lead read
+    # it: the product's own noise floor sees the skew - symmetry.field's noise > 0 and at least a
+    # quarter of the skew's median displacement (bodies_zoo.SKEW) - while no significant island
+    # appears (they cover under 2% of the area: no false protection). Read two ways: the
+    # product's field and this harness's mirror gap
     ain = [r for k, r in sorted(bodies.items()) if k.endswith("+ain") and r.get("parts")
            and all(v.get("symmetry") in ("pair", "centre") for v in r["parts"].values())]
     gaps = [float((r.get("symmetry", {}).get("mirror_gap") or {}).get("median_mm") or 0.0) for r in ain]
+    fields = [r.get("symmetry", {}).get("field") for r in ain]
+    noise = [float(f["noise_mm"]) for f in fields if f]
     out["ain_symmetric"] = {
         "bodies": len(ain),
-        "asymmetry_above_0": sum(1 for r in ain if float(r.get("symmetry", {}).get("asymmetry") or 0.0) > 0),
+        "field_read": len(noise),
+        "field_sees_skew": sum(1 for f in fields
+                               if f and 0 < f["noise_mm"] and f["noise_mm"] >= SEES_SKEW * 1000 * AIN_SKEW),
+        "field_quiet": sum(1 for f in fields if f and f["significant_area"] < FALSE_SHARE),
+        "field_noise_mm": [round(min(noise), 3), round(max(noise), 3)] if noise else None,
         "mirror_gap_above_0": sum(1 for g in gaps if g > 0),
         "mirror_gap_median_mm": [round(min(gaps), 3), round(max(gaps), 3)] if gaps else None}
     return out
+
+
+def _field_words(f) -> str:
+    """The product's field on one line: plane, noise floor, islands."""
+    if not f:
+        return "-"
+    return (f"{{plane {f['x0_mm']} mm {f['yaw_deg']} deg {f['mode']}, noise {f['noise_mm']} mm (x/y/z "
+            f"{f['noise_axes_mm']}), islands {f['islands']} ({f['significant']} significant, "
+            f"{100 * f['significant_area']:.2f}% of the area) {f['classes']}}}")
 
 
 def _fmt_runs(rec, kind: str) -> list:
@@ -1500,14 +1624,25 @@ def write_summary(doc: dict, path: Path) -> str:
          f"{v2['by']['detect']:g}) + new lines {v2['new_lines']:g} {v2['new_by']}"]
     a = t.get("ain_symmetric") or {}
     if a.get("bodies"):
-        L.append(f"  +ain, {a['bodies']} bodies built symmetric: the product's asymmetry() > 0 on "
-                 f"{a['asymmetry_above_0']} (acceptance 'asymmetry > 0' "
-                 f"{'met' if a['asymmetry_above_0'] == a['bodies'] else 'NOT met'} for the product's measure), "
-                 f"the harness's mirror gap > 0 on {a['mirror_gap_above_0']} (median {a['mirror_gap_median_mm']} mm)")
+        met = a["field_sees_skew"] == a["field_quiet"] == a["field_read"] == a["bodies"]
+        L.append(f"  +ain, {a['bodies']} bodies built symmetric: the product's field (symmetry.field) read on "
+                 f"{a['field_read']}: its noise floor sees the skew (> 0 and >= a quarter of it) on "
+                 f"{a['field_sees_skew']} (noise {a['field_noise_mm']} mm), no significant island (< 2% of the "
+                 f"area) on {a['field_quiet']} (acceptance 'asymmetry > 0' {'met' if met else 'NOT met'} for the "
+                 f"product's field); the harness's mirror gap > 0 on {a['mirror_gap_above_0']} "
+                 f"(median {a['mirror_gap_median_mm']} mm)")
+    args = doc.get("args") or {}
+    across = {"product": "the product's own plane", "zero": "x = 0, fixed between product versions",
+              "true": "the plane the body was built about, fixed between product versions"}[
+        args.get("tau_plane", "product")]
+    placed = ("bodies centred on their box along x, as the product's assemble step places them"
+              if args.get("place") == "bbox" else "bodies as the zoo builds them (their plane at x = 0)")
     L += ["",
           "HOW TO READ",
+          f"  placement: {placed}.",
           "  unplanned change: label-free, original against result; tau = the body's noise floor (3 x its median "
-          "mirror gap), never under a quarter of the coarser mesh's edge (logged per run). A change smaller than "
+          f"mirror gap, across {across}), "
+          "never under a quarter of the coarser mesh's edge (logged per run). A change smaller than "
           "tau, or an island smaller than the smallest island, is not measured.",
           "  plan drift (fast): the plan's executor against a second run that decides the mirror as the product's "
           "run does (retopo's own helpers); an executor that does not repeat itself drifts too. Real: the plan's "
@@ -1517,6 +1652,7 @@ def write_summary(doc: dict, path: Path) -> str:
         sym = r.get("symmetry", {})
         L.append(f"== {k} [{r.get('zoo', 'v1')}]: {r['score']} {r.get('score_by', '')} | new {r.get('score_new', '-')} "
                  f"{r.get('score_new_by', '')} | asymmetry {sym.get('asymmetry')} mirror gap {sym.get('mirror_gap')} "
+                 f"field {_field_words(sym.get('field'))} "
                  f"| QR auto {sym.get('qr_symmetry_auto')} ({sym.get('qr_symmetry_auto_from', '-')})")
         for side in sorted(r.get("plan", {})):
             p = r["plan"][side]
@@ -1551,11 +1687,20 @@ def main(argv=None):
     ap.add_argument("--voxel", type=float, default=0.008)
     ap.add_argument("--budget", type=int, default=40000, help="triangles for the real run")
     ap.add_argument("--render", action="store_true")
+    ap.add_argument("--tau-plane", default="product", choices=("product", "zero", "true"),
+                    help="where the noise floor (the change tolerance) is measured: across the product's own "
+                         "mirror plane, across x = 0, or across the plane the zoo built the body about wherever "
+                         "--place put it ('zero' and 'true' are the same for every product version)")
+    ap.add_argument("--place", default="origin", choices=("origin", "bbox"),
+                    help="where each body is put first: as built (its plane at x = 0), or centred on its box "
+                         "along x, as the product's assemble step places a body")
     ap.add_argument("--rescore", action="store_true", help="only recompute the scores of the baseline.json in --out")
     ap.add_argument("--summary", action="store_true", help="only rewrite summary.txt from the baseline.json in --out")
     ap.add_argument("bodies", nargs="*")
     args = ap.parse_args(argv)
     args.sides = [s for s in args.side.split(",") if s in ("left", "right")]
+    global TAU_PLANE, PLACE
+    TAU_PLANE, PLACE = args.tau_plane, args.place
     _setup(Path(args.repo).resolve())
     out = Path(args.out)
     if args.rescore or args.summary:
