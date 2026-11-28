@@ -2687,7 +2687,9 @@ def verify(before: Geo, after: Geo, patch: Patch, target: Target, base: Geo | No
         fit_0 = _rms(out_0) + _rms(_back(base, base_faces, ua))
         fit_a0 = _rms(out_a) + _rms(_back(after, a_faces, ua))
         v.measures["fit_base"], v.measures["fit_after_vs_base"] = fit_0, fit_a0
-        if fit_a0 > FIT_GROWTH * fit_0 + floor:
+        # (beyond Step 4's own result - a hand edit, a defect made since - a fix may still bring
+        # the patch closer, but may not let it drift farther at all: no 2% allowance there)
+        if fit_a0 > FIT_GROWTH * fit_0 + floor and fit_a > fit_b + floor:
             v.fail("G4", GATE_ROWS["G4"])
     # -- G5
     v.measures["gaps"] = {"before": len(gb), "after": len(ga)}
@@ -2698,18 +2700,25 @@ def verify(before: Geo, after: Geo, patch: Patch, target: Target, base: Geo | No
     sb = _shape_stats(base, base_faces) if base_faces else s_before
     sa = _shape_stats(after, a_faces)
     v.measures["shape"] = {"base": sb, "before": s_before, "after": sa}
-    if sa["worst"] < min(sb["worst"], ANGLE_FLOOR) or sa["flat"] > max(sb["flat"], FLAT):
+    # (a corner already past the floor or the ceiling before this fix - a defect made since Step
+    # 4 - may stay as it is or get better, never worse)
+    if sa["worst"] < min(sb["worst"], ANGLE_FLOOR) and sa["worst"] < s_before["worst"]:
+        v.fail("G6", GATE_ROWS["G6"])
+    if sa["flat"] > max(sb["flat"], FLAT) and sa["flat"] > s_before["flat"]:
         v.fail("G6", GATE_ROWS["G6"])
     if sa["caved"] > s_before["caved"]:
         v.fail("G6", GATE_ROWS["G6"])
-    # the same face before and after (forge_was: its points, moved or not), its area
+    # the same face before and after (forge_was: its points, moved or not), its area: shrunk to a
+    # sliver - under AREA_FLOOR of its own area before and of the local quad's (e x e; a face a
+    # fold stretched may come back to its size)
     small = 1.0
+    quad = e * e
     for q in a_faces:
         k = int(after.was_fid[q])
         i = bf.get(k) if k in pf_ids else None
         if i is None:
             continue
-        a0 = float(before.areas[i])
+        a0 = min(float(before.areas[i]), quad)
         if a0 > 0.0:
             small = min(small, float(after.areas[q]) / a0)
     v.measures["area_smallest"] = small

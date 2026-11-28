@@ -231,8 +231,13 @@ def _project(loc: _Local, target: K.Target, P: np.ndarray, which: np.ndarray) ->
     idx = np.flatnonzero(which)
     if not len(idx):
         return out
-    N = loc.normals(P)
-    Q, _n, ok = target.project(P[idx], N[idx], loc.fit[idx], loc.e)
+    N = loc.normals(P)[idx]
+    # a point whose faces are turned over (its normal against the original's at its nearest
+    # point, within reach) looks for its original the way the original faces
+    near = target.nearest_many(P[idx], loc.fit[idx], K.REACH * loc.e)
+    back = near.found & ((near.no * N).sum(axis=1) < 0.0)
+    N[back] *= -1.0
+    Q, _n, ok = target.project(P[idx], N, loc.fit[idx], loc.e)
     out[idx[ok]] = Q[ok]
     return out
 
@@ -287,13 +292,16 @@ def _measure(loc: _Local, target: K.Target, P: np.ndarray, faces_idx) -> tuple:
 
 
 def _both_ways(loc, target, A, B, faces_idx) -> tuple:
-    """(out A, back A, dig A, out B, back B, dig B): the faces in two states measured on the same
-    original points (those under both)."""
-    ma, oa, ua, da = _measure(loc, target, A, faces_idx)
-    mb, ob, ub, db = _measure(loc, target, B, faces_idx)
-    idx = range(len(ma.faces))
-    back_a = K._rms(K._back(ma, idx, ua + ub))
-    back_b = K._rms(K._back(mb, idx, ub + ua))
+    """(out A, back A, dig A, out B, back B, dig B) of a point's faces in two states: out from
+    samples on them to the original; back from the original points under the samples of both
+    states to the patch's surface in each (all its faces: the original a moved face no longer
+    covers is covered by its neighbours, or not at all)."""
+    _ma, oa, ua, da = _measure(loc, target, A, faces_idx)
+    _mb, ob, ub, db = _measure(loc, target, B, faces_idx)
+    pts = ua + ub
+    idx = range(len(loc.faces))
+    back_a = K._rms(K._back(loc.mini(A), idx, pts))
+    back_b = K._rms(K._back(loc.mini(B), idx, pts))
     return K._rms(oa), back_a, da, K._rms(ob), back_b, db
 
 
@@ -308,9 +316,10 @@ def _shape_ok(loc, A, faces_idx, orig: dict) -> bool:
     quad = o.lt[faces_idx] == 4
     hi = float(np.maximum.reduceat(o.angles, o.ls)[faces_idx][quad].max()) if quad.any() else 0.0
     caved0 = int(((np.maximum.reduceat(o.angles, o.ls)[faces_idx] > K.REFLEX) & (o.lt[faces_idx] > 3)).sum())
-    if s["worst"] < min(lo, K.ANGLE_FLOOR) or s["flat"] > max(hi, K.FLAT) or s["caved"] > caved0:
+    if (s["worst"] < min(lo, K.ANGLE_FLOOR) and s["worst"] < lo) or (s["flat"] > max(hi, K.FLAT) and s["flat"] > hi) \
+            or s["caved"] > caved0:
         return False
-    a0 = o.areas[faces_idx]
+    a0 = np.minimum(o.areas[faces_idx], loc.e * loc.e)
     return not bool(np.any((a0 > 0) & (m.areas < K.AREA_FLOOR * a0)))
 
 
@@ -389,7 +398,7 @@ def _patch_fit(loc, target, P0, P, base) -> tuple:
             fit_0 = K._rms(out_0) + K._rms(K._back(base, bf, ua))
             fit_a0 = K._rms(out_a) + K._rms(K._back(ma, idx, ua))
             meas["fit_base"], meas["fit_after_vs_base"] = fit_0, fit_a0
-            ok = ok and fit_a0 <= K.FIT_GROWTH * fit_0 + floor
+            ok = ok and (fit_a0 <= K.FIT_GROWTH * fit_0 + floor or fit_a <= fit_b + floor)
     return ok, meas
 
 
@@ -674,17 +683,39 @@ class Tidy(Tool):
                 kill += [f for f in g if f is not best and f not in kill]
         if kill:
             bmesh.ops.delete(bm, geom=sorted(kill, key=lambda f: f[fl]), context="FACES_ONLY")
-        # openings among the patch's own edges
+        # openings: each whole opening (a loop of open edges) one of the patch's faces lies on,
+        # when every point of it is the patch's or on a face next to the patch (an opening that
+        # runs on beyond that - the rim of a one-layer sheet - is the part's own and stays open)
         faces = CleanTriangles._faces(bm, patch)
-        open_e = [e for e in sorted({e for f in faces for e in f.edges}, key=lambda e: _key_edge(e, vl))
-                  if e.is_boundary]
         pv = set(int(k) for k in patch.verts)
-        open_e = [e for e in open_e if all(v[vl] in pv or v[vl] == 0 for v in e.verts)]
+        # (... or on a face next to them: a hole the patch's ring reaches round)
+        pv |= {w[vl] for f in faces for v in f.verts for g in v.link_faces for w in g.verts}
+        seeds_e = [e for e in sorted({e for f in faces for e in f.edges}, key=lambda e: _key_edge(e, vl))
+                   if e.is_boundary]
+        open_e, seen = [], set()
+        for s0 in seeds_e:
+            if s0 in seen:
+                continue
+            comp, stack = [], [s0]
+            while stack:
+                e = stack.pop()
+                if e in seen:
+                    continue
+                seen.add(e)
+                comp.append(e)
+                for v in e.verts:
+                    stack += [x for x in v.link_edges if x.is_boundary and x not in seen]
+            if all(v[vl] in pv or v[vl] == 0 for e in comp for v in e.verts):
+                open_e += sorted(comp, key=lambda e: _key_edge(e, vl))
+        added = 0
         if open_e:
             res = bmesh.ops.holes_fill(bm, edges=open_e, sides=0)
-            ng = [f for f in res.get("faces", []) if len(f.verts) > 4]
+            made = list(res.get("faces", []))
+            ng = [f for f in made if len(f.verts) > 4]
             if ng:
-                bmesh.ops.triangulate(bm, faces=ng, quad_method="BEAUTY", ngon_method="BEAUTY")
+                made = [f for f in made if len(f.verts) <= 4] + \
+                    list(bmesh.ops.triangulate(bm, faces=ng, quad_method="BEAUTY", ngon_method="BEAUTY")["faces"])
+            added = sum(len(f.verts) - 2 for f in made if f.is_valid)
         self._wind(bm, patch)
         # loose edges and points among the patch's
         wire = [e for e in bm.edges if not e.link_faces and any(v[vl] in inner for v in e.verts)]
@@ -693,7 +724,7 @@ class Tidy(Tool):
         loose = [v for v in bm.verts if not v.link_faces and (v[vl] in inner or v[vl] == 0)]
         if loose:
             bmesh.ops.delete(bm, geom=sorted(loose, key=lambda v: v[vl]), context="VERTS")
-        self.info.update(welded=len(tm), stacked=len(kill), filled=len(open_e))
+        self.info.update(welded=len(tm), stacked=len(kill), filled=len(open_e), tris_added=added)
         del rescue
 
     @staticmethod
@@ -815,6 +846,9 @@ class _Chain:
             v.fail("G2", "Left as it was: the repair did not work")
             v.measures["error"] = str(ex)[:120]
             return v
+        if tool.info.get("tris_added"):
+            # (a tool that closes an opening says how many triangles it laid in it: G6 allows those)
+            goal.tris = max(int(goal.tris), int(tool.info["tris_added"]))
         if tool.topology:
             K.sort_new(cand, self.places)
         K.mark_new(cand, self.places)
@@ -876,22 +910,27 @@ def _changed(chain: _Chain) -> tuple:
     return changed, beyond, K._tris(g0, pf0), K._tris(g1, pf1)
 
 
-def _result_rows(res: IslandResult, before: list, after: list, off: tuple, changed: tuple, place: str) -> None:
-    cb, ca = K.counts(before), K.counts(after)
-    gone = [(k, cb[k] - ca[k]) for k in K.KINDS if cb[k] > ca[k]]
-    what = ", ".join(_count_words(k, n) for k, n in gone[:2]) or "shape better"
-    head = f"{place}: " if place else ""
-    rows = K.wrap(f"{head[:1].upper() + head[1:]}{what} fixed" if head else f"{what[:1].upper() + what[1:]} fixed")
-    rows += K.wrap(f"{_mm(off[1])} mm off the original (was {_mm(off[0])} mm)")
+def _changed_row(changed: tuple) -> list:
     n, beyond, t0, t1 = changed
     dt = t1 - t0
     tri = f", {dt:+d} triangles" if dt else ""
-    blend = f" ({beyond} beyond your selection, to blend in)" if beyond else ""
-    rows += K.wrap(f"{n} faces changed{tri}{blend}")
+    blend = f" ({beyond} to blend in)" if beyond else ""
+    return K.wrap(f"{n} face{'' if n == 1 else 's'} changed{blend}{tri}")
+
+
+def _result_rows(res: IslandResult, before: list, after: list, off: tuple, changed: tuple, place: str) -> None:
+    """One to four rows: what was fixed and where, how far off the original before and after,
+    how many faces changed, and what is left."""
+    cb, ca = K.counts(before), K.counts(after)
+    gone = [(k, cb[k] - ca[k]) for k in K.KINDS if cb[k] > ca[k]]
+    what = ", ".join(_count_words(k, n) for k, n in gone[:2]) or "the shape"
+    rows = K.wrap(f"{_cap(place)}: fixed {what}" if place else f"Fixed {what}")[:2]
+    rows += K.wrap(f"{_mm(off[1])} mm off the original (was {_mm(off[0])} mm)")
+    rows += _changed_row(changed)
     left = [(k, ca[k]) for k in K.KINDS if ca[k]]
     if left:
-        rows += K.wrap("Still here: " + ", ".join(_count_words(k, n) for k, n in left[:2]))
-    res.rows = rows
+        rows += K.wrap("Still here: " + ", ".join(_count_words(k, n) for k, n in left[:2]))[:1]
+    res.rows = rows[:4]
 
 
 def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", undo: bool = True) -> IslandResult:
@@ -1001,7 +1040,7 @@ def run_tool(ob, patch: K.Patch, target: K.Target, tool: str, base=None, place: 
             w0, w1 = t.info.get("worst", (0, 0))
             rows += K.wrap(f"worst corner {w1:.0f} deg (was {w0:.0f} deg)")
         rows += K.wrap(f"{_mm(off[1])} mm off the original (was {_mm(off[0])} mm)")
-        rows += K.wrap(f"{ch[0]} faces changed" + (f" ({ch[1]} beyond your selection, to blend in)" if ch[1] else ""))
+        rows += _changed_row(ch)
         res.rows = rows[:4]
         res.log = {"findings": [K.counts(f0), K.counts(chain.findings)], "fit_mm": [1000 * off[0], 1000 * off[1]],
                    "faces_changed": ch[0], "beyond": ch[1], "tris_delta": ch[3] - ch[2],
