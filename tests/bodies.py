@@ -387,3 +387,88 @@ def mouth_head(depth: float = 0.005, width: float = 0.003, voxel: float = 0.004,
     me.vertices.foreach_set("co", (co - nr * off[:, None]).astype(np.float32).ravel())
     me.update()
     return ob, smooth, off
+
+
+def _pair(lo, hi, name="Body"):
+    """Link a new mesh and its original as Step 4 leaves them (roles, part name)."""
+    out = []
+    for me, role, nm in ((lo, "low", f"{name}_low"), (hi, "high", name)):
+        ob = bpy.data.objects.new(nm, me)
+        bpy.context.scene.collection.objects.link(ob)
+        ob["forge_role"], ob["forge_part"] = role, name
+        out.append(ob)
+    return out[0], out[1]
+
+
+def sphere_pair(scale: float = 1.0, cuts: int = 16, subdivisions: int = 6):
+    """A smooth sphere of radius `scale` (the original: an icosphere, triangles) and a quad
+    sphere on it (the new mesh: a cube's grid pushed onto it, every point on the original),
+    fit source 'whole original'. Returns (low, high)."""
+    import bmesh
+    from mathutils.bvhtree import BVHTree
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bm = bmesh.new()
+    bmesh.ops.create_icosphere(bm, subdivisions=subdivisions, radius=scale)
+    hi = bpy.data.meshes.new("sphere_high")
+    bm.to_mesh(hi)
+    bm.free()
+    tree = BVHTree.FromPolygons([v.co.copy() for v in hi.vertices], [tuple(p.vertices) for p in hi.polygons])
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=2.0)
+    bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=cuts, use_grid_fill=True)
+    for v in bm.verts:
+        v.co = tree.find_nearest(v.co.normalized() * scale)[0]
+    lo = bpy.data.meshes.new("sphere_low")
+    bm.to_mesh(lo)
+    bm.free()
+    lo.attributes.new("forge_fit_src", "INT", "POINT").data.foreach_set("value", np.full(len(lo.vertices), 2, np.int32))
+    return _pair(lo, hi)
+
+
+def crease_plate(scale: float = 1.0, theta: float = 30.0, phi: float = 60.0, n_lo: int = 12, n_hi: int = 240,
+                 offset=(0.03, -0.02)):
+    """A plate with a sharp crease (the original's surface turns `phi` degrees across a straight
+    line at `theta` degrees to the new mesh's quads), and a quad grid of n_lo x n_lo on it, every
+    point on the original. The original's own grid runs along the crease, so the crease is
+    sharp at its resolution. At theta 0 with offset (0, 0) the crease lies on a grid line of the
+    new mesh (followed); at any other angle big faces cut across it (the stepped notch).
+    Returns (low, high)."""
+    import math
+    bpy.ops.wm.read_homefile(use_empty=True)
+    t = math.radians(theta)
+    du, dv = np.array([math.cos(t), math.sin(t)]), np.array([-math.sin(t), math.cos(t)])
+    k = math.tan(math.radians(phi))
+    c0 = np.array(offset, np.float64)
+
+    def z(xy):
+        return k * np.maximum((xy - c0) @ dv, 0.0)
+    m = n_hi
+    s = np.linspace(-1.6, 1.6, m + 1)
+    U, V = np.meshgrid(s, s, indexing="ij")
+    XY = c0 + U.reshape(-1, 1) * du + V.reshape(-1, 1) * dv
+    co = np.column_stack([XY, z(XY)])
+    keep = np.all(np.abs(co[:, :2]) <= 1.25, axis=1)
+    faces = []
+    for i in range(m):
+        for j in range(m):
+            a, b, c, d = i * (m + 1) + j, (i + 1) * (m + 1) + j, (i + 1) * (m + 1) + j + 1, i * (m + 1) + j + 1
+            for f in ((a, b, c), (a, c, d)):
+                if keep[list(f)].all():
+                    faces.append(f)
+    used = np.unique(np.array(faces).ravel())
+    remap = np.full(len(co), -1, np.int64)
+    remap[used] = np.arange(len(used))
+    hi = bpy.data.meshes.new("plate_high")
+    hi.from_pydata((co[used] * scale).tolist(), [], [tuple(int(remap[x]) for x in f) for f in faces])
+    hi.update()
+    g = np.linspace(-1.0, 1.0, n_lo + 1)
+    X, Y = np.meshgrid(g, g, indexing="ij")
+    XY = np.column_stack([X.ravel(), Y.ravel()])
+    lco = np.column_stack([XY, z(XY)])
+    lf = [(i * (n_lo + 1) + j, (i + 1) * (n_lo + 1) + j, (i + 1) * (n_lo + 1) + j + 1, i * (n_lo + 1) + j + 1)
+          for i in range(n_lo) for j in range(n_lo)]
+    lo = bpy.data.meshes.new("plate_low")
+    lo.from_pydata((lco * scale).tolist(), [], lf)
+    lo.update()
+    lo.attributes.new("forge_fit_src", "INT", "POINT").data.foreach_set("value", np.full(len(lo.vertices), 2, np.int32))
+    return _pair(lo, hi)

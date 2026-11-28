@@ -135,6 +135,10 @@ def prepare_retopo(only=None) -> list:
         except Exception:                             # noqa: BLE001
             pass
     STATUS["text"] = ""
+    if only:                                   # (parts not redone keep their fixes)
+        _clear_fixes_of(only)
+    else:
+        clear_fixes()
     low_col = c.get_collection(c.LOW_COLLECTION)
     out = []
     ps = parts()
@@ -754,10 +758,21 @@ def clay_lows() -> None:
             o.data.color_attributes.remove(a)
 
 
+def _clear_fixes_of(only) -> None:
+    try:
+        fk = _mod("fixkit")
+        for part in only:
+            fk.clear_part(str(part))
+        fk.clear_cache()
+    except Exception:                                 # noqa: BLE001
+        pass
+
+
 def undo_retopo() -> None:
     clear_rig()
     _clear("lod")
     _clear("low")
+    clear_fixes()
     for p in parts():
         p.location.x = 0.0
         p.hide_set(False)
@@ -849,8 +864,24 @@ def uv_engine_plan(choice: str, winner: str = "", split: str = "AUTO") -> dict:
 
 
 def uv_fingerprint() -> dict:
-    """{part: faces} of the new meshes: a comparison made on other meshes is marked as older."""
-    return {str(o.get(C().PART_PROP)): len(o.data.polygons) for o in lows()}
+    """{part: [faces, ordered fingerprint]} of the new meshes: a comparison made on other meshes
+    is marked as older (a fix that only moves points changes the fingerprint, not the faces)."""
+    return _mod("uv").meshes_now(lows())
+
+
+def low_fingerprints() -> dict:
+    """{part: the ordered fingerprint} of the new meshes, for the reports of Steps 5 and 6."""
+    dens = _mod("density")
+    return {str(o.get(C().PART_PROP)): dens.low_fp(o.data) for o in lows()}
+
+
+def clear_fixes() -> None:
+    """Run retopology / Undo retopology: the fix tools' undo copies, Step 4 bases and lookup
+    cache go with the new meshes they were made for."""
+    try:
+        _mod("fixkit").clear_all()
+    except Exception:                                 # noqa: BLE001
+        pass
 
 
 def _duration(seconds: float) -> str:

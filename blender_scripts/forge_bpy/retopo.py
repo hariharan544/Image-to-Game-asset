@@ -258,8 +258,39 @@ def _split_ngons(obj) -> int:
     return len(ngons)
 
 
+# What the new mesh keeps of what it inherited from the original (common.duplicate copies the
+# high's mesh and every object property): only what the later steps and the fix tools read. The
+# rest is the high's (the parts plan, the detail map, the strict face region, the cut records)
+# and stays on the high, which never changes after Step 3; a copy on the low would go stale.
+LOW_ATTRS = ("forge_fit_src", "forge_crease", "forge_made", "forge_fix", "forge_fix_keep")
+LOW_MESH_PROPS = ()              # (forge_* mesh properties the low keeps: none)
+HIGH_OBJECT_PROPS = ("forge_plan", "forge_fix_recipes", "forge_face_recipe", "forge_face_marks")
+
+
+def _keep_low_data(obj) -> list:
+    """Drop the high's leftovers from a new mesh: every forge_* attribute but LOW_ATTRS, the
+    detail map, every forge_* mesh property but LOW_MESH_PROPS, and the high-only object
+    properties. Geometry is not touched. Returns what was dropped."""
+    from .density import QR_ATTR
+    me = obj.data
+    gone = []
+    for a in [a for a in me.attributes if (a.name.startswith("forge_") and a.name not in LOW_ATTRS)
+              or a.name == QR_ATTR]:
+        gone.append(a.name)
+        me.attributes.remove(me.attributes[gone[-1]])
+    keys = list(me.keys())
+    for k in [k for k in keys if k.startswith("forge_") and k not in LOW_MESH_PROPS]:
+        gone.append(k)
+        del me[k]
+    for k in [k for k in HIGH_OBJECT_PROPS if k in obj]:
+        gone.append(k)
+        del obj[k]
+    return gone
+
+
 def _finish_part(obj, part_budget: int, used: str, before: int, report: dict, quad_method: bool,
                  joined: bool = False) -> None:
+    _keep_low_data(obj)
     split = _split_ngons(obj)
     after = C.tri_count(obj)
     over = 0
@@ -279,6 +310,62 @@ def _finish_part(obj, part_budget: int, used: str, before: int, report: dict, qu
                                     "tris_after": after, "method": used, "ngons_split": split}
     if over:
         report[obj.get(C.PART_PROP)]["over_budget"] = int(over)
+
+
+def _lid_faces(capped):
+    """Faces of a capped body that close a cut (every corner on the cut's ring or its fan:
+    forge_rim, written by rescue.split_off): not part of the original."""
+    import numpy as np
+    a = capped.attributes.get("forge_rim")
+    nf = len(capped.polygons)
+    if a is None or a.domain != "POINT" or a.data_type != "INT" or not nf:
+        return np.zeros(nf, bool)
+    rim = np.zeros(len(capped.vertices), np.int32)
+    a.data.foreach_get("value", rim)
+    ls = np.empty(nf, np.int64)
+    capped.polygons.foreach_get("loop_start", ls)
+    lv = np.empty(len(capped.loops), np.int64)
+    capped.loops.foreach_get("vertex_index", lv)
+    return np.minimum.reduceat((rim[lv] > 0).astype(np.int8), ls) > 0
+
+
+def _plug_faces(piece):
+    """Faces of a cut-off piece that belong to its plug (a corner from forge_plug_first on: the
+    plug reaches into the body, hidden; it is not part of the original)."""
+    import numpy as np
+    nf = len(piece.polygons)
+    first = piece.get("forge_plug_first")
+    if first is None or not nf:
+        return np.zeros(nf, bool)
+    ls = np.empty(nf, np.int64)
+    piece.polygons.foreach_get("loop_start", ls)
+    lv = np.empty(len(piece.loops), np.int64)
+    piece.loops.foreach_get("vertex_index", lv)
+    return np.maximum.reduceat((lv >= int(first)).astype(np.int8), ls) > 0
+
+
+def _unfitted(me, surface, faces_off, tree=None) -> int:
+    """forge_fit_src 0 on the points of `me` whose nearest point of the surface they were fitted
+    to lies on one of its faces_off (a lid, a plug: not the original). Only the record changes."""
+    import numpy as np
+    from mathutils import Vector
+
+    from . import density as _dens
+    if not faces_off.any() or not len(me.vertices):
+        return 0
+    tree = tree or _dens.source_tree(surface)
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    fit = _dens.read_fit_src(me)
+    n = 0
+    for i, p in enumerate(co.reshape(-1, 3)):
+        h = tree.find_nearest(Vector(p))
+        if h[0] is not None and faces_off[h[2]]:
+            fit[i] = _dens.FIT_NONE
+            n += 1
+    if n:
+        _dens.write_fit_src(me, fit)
+    return n
 
 
 def _opts(args: dict) -> dict:
@@ -414,7 +501,12 @@ def _run_builtin(args: dict) -> dict:
             bpy.data.meshes.remove(keep)
         if method == "quadremesher":
             used = "quadremesher-unavailable>" + used
+        from . import density as _dens
+        _dens.write_fit_src(obj.data, _dens.FIT_WHOLE)   # (remeshed from the original as it is)
         _finish_part(obj, budgets[obj.name], used, before, report, True)
+        r = report[obj.get(C.PART_PROP)]
+        r["fit_target"] = {"mirror": "", "x0": 0.0, "side": str(args.get("symmetry", "auto"))}
+        r["low_fp"] = _dens.low_fp(obj.data)
     return {"parts": report, "total_tris": sum(r["tris_after"] for r in report.values())}
 
 
@@ -937,6 +1029,15 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
             split_pieces = []
             obj["forge_symmetry_x"] = False       # (the original is not the mirrored body)
             used = "quadremesher-failed>" + _retopo_part(obj, budget, "quadremesher", _opts(args))
+        # the surface each point was fitted to (forge_fit_src, read by the fix tools): the body
+        # as the remesher got it - made symmetric from the kept side, or the original as it is
+        # (no mirror, or the fallback, which remeshes the whole unmirrored original). Cut-off
+        # parts and the weld band are written where they are fitted (below, rescue._bridge)
+        _dens.write_fit_src(obj.data, _dens.FIT_MIRRORED if ok and mirror else _dens.FIT_WHOLE)
+        if ok and split_pieces:
+            # the lids that closed the cuts are not on the original: points fitted to a lid
+            # have no fit record (0: the fix tools pin them and do not judge them)
+            _unfitted(obj.data, backup, _lid_faces(backup), fit["tree"])
         piece_fallbacks: list = []
         joints: list = []
         if ok and not fit["fitted"] and args.get("carve", True):
@@ -979,6 +1080,8 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
                                             "decimate": "a reduced copy"}.get(how, "the cut piece as it was"))
                 for a in list(piece.data.color_attributes):   # no detail-map colours on the result
                     piece.data.color_attributes.remove(a)
+                _dens.write_fit_src(piece.data, _dens.FIT_PART + int(k))   # (fitted to its own piece)
+                _unfitted(piece.data, src, _plug_faces(src))     # (its plug, hidden in the body, is not)
                 STATUS["text"] = f"{_short(obj.name)}: joining thin part {k} to the body"
                 yield 0.05
                 info: dict = {}
@@ -1032,6 +1135,10 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
             st = stacked()
         r["open_edges"], r["bad_edges"], r["loose"] = int(d[0]), int(d[1]), int(d[2])
         r["stacked"] = st
+        # what the fix tools need to reproduce the fit: the mirror (the kept side and the plane,
+        # x = x0 in the part's own space) and the new mesh exactly as Step 4 left it
+        r["fit_target"] = {"mirror": side if ok and mirror else "", "x0": float(shift), "side": side}
+        r["low_fp"] = _dens.low_fp(obj.data)
         r["separate_parts"] = len(split_pieces)
         if piece_fallbacks:
             r["piece_fallbacks"] = piece_fallbacks

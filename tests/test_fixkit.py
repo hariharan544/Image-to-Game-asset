@@ -1,0 +1,1128 @@
+"""Fix selected, the shared machinery (fixkit) and its groundwork in Step 4.
+
+- Step 4 records what each point of the new mesh was fitted to (forge_fit_src): on the bull
+  with its tail to the mirrored side, mirrored from the left (through retopo._run_qr with a
+  QuadriFlow stand-in for Quad Remesher), the body carries 1, the weld band 2 and the tail 3 + k;
+  the report has the fit target and the new mesh's fingerprint; the new mesh keeps only the
+  attributes and properties the later steps read.
+- Target looks up each point's own surface: a tail point lands on the real tail, not on the
+  mirror image of the other side (which is not there); a body point on the mirrored side lands
+  on the reflected kept side; the fit target measured without the report is the report's.
+- diagnose finds each injected defect (a dent, a bump, a fold, a needle and a long face, a
+  density jump, a flat corner, an opening; on a plate with a sharp crease at 30 degrees to the
+  quads: the crease cut across and bends in the wrong place; a pole on the crease) and finds
+  nothing on clean bodies.
+- verify refuses a move that sinks a patch: the edit mesh is bit for bit as it was; a fix that
+  passes is written back in Edit Mode; Undo last / Undo all restore bit-exact in Edit Mode.
+- Edit Mode reads are current (bm_arrays; sync), patches follow the selection in every mode and
+  leave out made and kept faces (their records INT8, BOOLEAN or INT), and everything gives the
+  same answers at x0.01 and x100 and in a fresh process with another hash seed - on Step 4's own
+  output (the bull) at x0.01, x100 and x7.3 too.
+- The gate compares each face with itself before (a move-only fix that shrinks a face below
+  0.3 of its area, or caves a quad in, is refused), judges gaps over a float-noise floor, and a
+  local target crops the original by its polygons' extent (a box of 12 big triangles) and
+  answers every lookup as the whole one does.
+- Speed on an 84k-point original with a 24k-face new mesh: Find problems and one fix.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+bpy = pytest.importorskip("bpy")
+HERE = Path(__file__).resolve().parent
+for _p in (HERE, HERE.parent / "blender_scripts", HERE.parent / "blender_addon"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import bmesh
+import numpy as np
+
+MARK = "FIXKIT "
+
+
+# ----------------------------------------------------------------------------- helpers
+
+def _edit(ob):
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    return bmesh.from_edit_mesh(ob.data)
+
+
+def _object_mode():
+    if bpy.context.object is not None and bpy.context.object.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def _geo(ob):
+    from forge_bpy import fixkit as F
+    bm = F.edit_bmesh(ob)
+    if bm is not None:
+        return F.Geo(bm, ob.data)
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    g = F.Geo(bm, ob.data)
+    bm.free()
+    return g
+
+
+def _nearest_face(geo, p):
+    C = np.array([geo.co[list(f)].mean(axis=0) for f in geo.faces])
+    return int(np.argmin(np.linalg.norm(C - np.asarray(p), axis=1)))
+
+
+def _inner_vertex(geo, f):
+    """A corner of face f whose faces are all quads (4 of them): an inner point of the grid."""
+    for v in geo.faces[f]:
+        if len(geo.vert_faces[v]) == 4 and all(len(geo.faces[g]) == 4 for g in geo.vert_faces[v]):
+            return int(v)
+    return int(geo.faces[f][0])
+
+
+def _bm_of(ob):
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    return bm
+
+
+def _write(ob, bm):
+    bm.to_mesh(ob.data)
+    ob.data.update()
+    bm.free()
+
+
+def inject(ob, kind: str, at) -> int:
+    """Put one defect into the new mesh near point `at`; returns the face (index) it is on."""
+    geo = _geo(ob)
+    f0 = _nearest_face(geo, at)
+    v = _inner_vertex(geo, f0)
+    tol = geo.tol
+    nrm = geo.vertex_normals([v])[0]
+    bm = _bm_of(ob)
+    if kind in ("dent", "bump"):
+        # a point and its neighbours pushed 4 x tol in (out)
+        ring = [v] + [int(geo.edges[e][0] if geo.edges[e][1] == v else geo.edges[e][1]) for e in geo.vert_edges[v]]
+        s = -4.0 if kind == "dent" else 4.0
+        from mathutils import Vector
+        for w in ring:
+            bm.verts[w].co += Vector(nrm * s * tol)
+    elif kind == "fold":
+        # a point moved past its neighbour (one and a half edges beyond it: its faces turn over)
+        w = int(geo.edges[geo.vert_edges[v][0]][0] if geo.edges[geo.vert_edges[v][0]][1] == v
+                else geo.edges[geo.vert_edges[v][0]][1])
+        bm.verts[v].co = bm.verts[w].co + (bm.verts[w].co - bm.verts[v].co) * 1.5
+    elif kind == "needle":
+        # a quad split from a corner to 0.05 along the far edge
+        f = bm.faces[f0]
+        a, b, c = f.verts[0], f.verts[1], f.verts[2]
+        e = bm.edges.get((b, c))
+        _ne, nv = bmesh.utils.edge_split(e, b, 0.05)
+        bmesh.utils.face_split(f, a, nv)
+    elif kind == "density jump":
+        f = bm.faces[f0]
+        bmesh.ops.subdivide_edges(bm, edges=list(f.edges), cuts=3, use_grid_fill=True)
+    elif kind == "flat corner":
+        # a corner of a quad pulled almost onto the line of its two neighbours
+        f = bm.faces[f0]
+        lp = next(lp for lp in f.loops if lp.vert.index == v)
+        a, b = lp.link_loop_prev.vert.co, lp.link_loop_next.vert.co
+        mid = (a + b) * 0.5
+        opp = lp.link_loop_next.link_loop_next.vert.co
+        bm.verts[v].co = mid + (opp - mid) * 0.04
+    elif kind == "defect":
+        bmesh.ops.delete(bm, geom=[bm.faces[f0]], context="FACES_ONLY")
+    else:
+        raise ValueError(kind)
+    _write(ob, bm)
+    return f0
+
+
+def _summary(findings) -> list:
+    return [[f.kind, list(f.faces)] for f in findings]
+
+
+# ----------------------------------------------------------------------------- Step 4's records (F0)
+
+def _step4_bull():
+    """The bull with its tail curling to the mirrored side (-X), mirrored from the left, through
+    Step 4 (retopo._run_qr, QuadriFlow standing in for Quad Remesher). Returns plain arrays: the
+    next test resets the scene."""
+    import bodies
+    import test_retopo_shape as T
+    from forge_bpy import density, parts, retopo
+    ob = bodies.bull(tail_r=0.035, tail_side=-0.30)
+    ob.name = "Body_low"
+    ob["forge_role"], ob["forge_part"] = "low", "Body"
+    ob["forge_plan"] = {"parts": "a plan the high made"}            # (an object property the low inherits)
+    me = ob.data
+    density.write_split(me, parts.one_sided_parts(me))
+    density.write_qr_density(me, np.zeros(len(me.vertices)))     # (a high-only attribute: the detail map)
+    me["forge_onesided_planned"] = True
+    high = me.copy()
+    keep = retopo._qr_part
+    retopo._qr_part = T._stand_in_qr()
+    try:
+        rep = T._run({"target_tris": 12000, "qr_timeout": 5, "symmetry": "left"})
+    finally:
+        retopo._qr_part = keep
+    low = ob.data
+    out = {"rep": rep["parts"]["Body"], "attrs": sorted(a.name for a in low.attributes),
+           "mesh_props": sorted(low.keys()), "obj_props": sorted(ob.keys()), "low_fp_now": density.low_fp(low)}
+    for key, m in (("low", low), ("high", high)):
+        out[key] = {"co": bodies.coords(m), "faces": [tuple(p.vertices) for p in m.polygons]}
+    out["fit"] = density.read_fit_src(low)
+    out["split"] = density.read_split(high)
+    return out
+
+
+@pytest.fixture(scope="module")
+def bull():
+    return _step4_bull()
+
+
+def _rebuild(b):
+    """The bull's Step 4 result and its original as objects again (low, high)."""
+    import bodies
+    from forge_bpy import density, fixkit
+    fixkit.clear_cache()
+    bpy.ops.wm.read_homefile(use_empty=True)
+    lo = bpy.data.meshes.new("Body_low")
+    lo.from_pydata(b["low"]["co"].tolist(), [], b["low"]["faces"])
+    lo.update()
+    density.write_fit_src(lo, b["fit"])
+    hi = bpy.data.meshes.new("Body")
+    hi.from_pydata(b["high"]["co"].tolist(), [], b["high"]["faces"])
+    hi.update()
+    if b["split"] is not None:
+        density.write_split(hi, b["split"])
+    return bodies._pair(lo, hi)
+
+
+def test_step4_records_the_fit_source_and_keeps_only_low_data(bull):
+    from forge_bpy import density, retopo
+    fit, r = bull["fit"], bull["rep"]
+    vals = {int(k): int(n) for k, n in zip(*np.unique(fit, return_counts=True))}
+    assert r["joint"] == "welded" and r["fit_target"]["mirror"] == "left", (r["joint"], r["fit_target"])
+    # the body mirrored, the weld band on the whole original, the tail on its own piece; no
+    # point without a record (a welded joint leaves no lid and no plug)
+    assert vals.get(density.FIT_MIRRORED, 0) > 1000 and vals.get(density.FIT_WHOLE, 0) > 20, vals
+    assert vals.get(density.FIT_PART + 1, 0) > 50 and vals.get(density.FIT_NONE, 0) == 0, vals
+    assert set(vals) == {1, 2, 4}, vals
+    assert r["low_fp"] == bull["low_fp_now"] and r["fit_target"]["x0"] == pytest.approx(0.0, abs=0.02)
+    # only what the low needs: no high-only attribute, mesh or object property
+    assert not [a for a in bull["attrs"] if a.startswith("forge_") and a not in retopo.LOW_ATTRS], bull["attrs"]
+    assert density.QR_ATTR not in bull["attrs"] and "forge_fit_src" in bull["attrs"]
+    assert not [k for k in bull["mesh_props"] if k.startswith("forge_")], bull["mesh_props"]
+    assert "forge_plan" not in bull["obj_props"] and "forge_symmetry_x" in bull["obj_props"]
+
+
+def test_target_follows_the_fit_source(bull):
+    """The design's check: a tail point (fitted to its own piece) snaps onto the real tail; looked
+    up as mirrored body (the reflection of the kept side, where no tail is) it would land more
+    than tol away. A body point on the mirrored side lands on the reflected kept side; a weld
+    band point on the whole original. Without the report, the same fit target is measured."""
+    from forge_bpy import density
+    from forge_bpy import fixkit as F
+    from mathutils import Vector
+    low, high = _rebuild(bull)
+    tg = F.Target.for_low(low, high, bull["rep"]["fit_target"])
+    assert F.Target.for_low(low, high, None).src.mirror == "left"
+    assert F.Target.for_low(low, high, None).src.x0 == pytest.approx(tg.src.x0, abs=1e-9)
+    geo = _geo(low)
+    fit = geo.fit
+    size, tol = geo.size, geo.tol
+    nrm = geo.vertex_normals(range(len(geo.co)))
+    whole = density.source_tree(high.data)
+    e = float(np.median(np.linalg.norm(geo.co[geo.edges[:, 0]] - geo.co[geo.edges[:, 1]], axis=1)))
+    tail = np.flatnonzero(fit == density.FIT_PART + 1)
+    tail = tail[geo.co[tail, 0] < -0.1]                          # (out along the tail, off the root)
+    on_real, wrong = [], []
+    for i in tail:
+        h = tg.surface(geo.co[i], nrm[i], int(fit[i]), e)
+        assert h is not None
+        on_real.append(whole.find_nearest(Vector(h.co))[3])
+        w = tg.surface(geo.co[i], nrm[i], density.FIT_MIRRORED, e)
+        wrong.append(np.inf if w is None else float(np.linalg.norm(w.co - h.co)))
+    assert len(tail) > 30 and max(on_real) < 1e-6 * size, (len(tail), max(on_real) / size)
+    assert np.mean(np.array(wrong) > tol) > 0.9, np.mean(np.array(wrong) > tol)
+    kept, _pm = tg.tree_for(density.FIT_MIRRORED)
+    body = np.flatnonzero((fit == density.FIT_MIRRORED) & (geo.co[:, 0] < -0.05))
+    for i in body[:: max(1, len(body) // 40)]:
+        h = tg.nearest(geo.co[i], density.FIT_MIRRORED)
+        q = geo.co[i] * np.array([-1.0, 1.0, 1.0]) + np.array([2.0 * tg.src.x0, 0.0, 0.0])
+        k = np.array(kept.find_nearest(Vector(q))[0][:])
+        assert np.allclose(h.co, k * np.array([-1.0, 1.0, 1.0]) + np.array([2.0 * tg.src.x0, 0, 0]), atol=1e-7 * size)
+    band = np.flatnonzero(fit == density.FIT_WHOLE)
+    for i in band[:10]:
+        h = tg.nearest(geo.co[i], density.FIT_WHOLE)
+        assert np.allclose(h.co, np.array(whole.find_nearest(Vector(geo.co[i]))[0][:]), atol=1e-7 * size)
+    # Compare with original moves the high aside: the lookups do not move with it
+    high.location.x = 3.0
+    bpy.context.view_layer.update()
+    moved = F.Target.for_low(low, high, bull["rep"]["fit_target"])
+    for i in tail[:5]:
+        assert np.array_equal(moved.nearest(geo.co[i], int(fit[i])).co, tg.nearest(geo.co[i], int(fit[i])).co)
+    high.location.x = 0.0
+    bpy.context.view_layer.update()
+    # cropped per patch: the same hits as the whole-part trees near the patch
+    loc = tg.local(geo.co[tail[:20]], 4.0 * e)
+    for i in tail[:20]:
+        a, b = tg.nearest(geo.co[i], int(fit[i])), loc.nearest(geo.co[i], int(fit[i]))
+        assert np.allclose(a.co, b.co, atol=1e-7 * size) and a.index == b.index
+
+
+def test_source_tree_from_object_gives_the_same_hits():
+    """density.source_tree builds in C (FromObject) only where that is the very same tree: a
+    triangle mesh. Every hit (point, normal, index, distance) equals FromPolygons'; a quad mesh
+    keeps FromPolygons (its triangles differ)."""
+    import bodies
+    from forge_bpy import density
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    ob = bodies.bull()
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    tri = bpy.data.meshes.new("tri")
+    bm.to_mesh(tri)
+    bm.free()
+    rng = np.random.default_rng(3)
+    for me in (tri, ob.data):
+        a = BVHTree.FromPolygons([v.co.copy() for v in me.vertices], [tuple(p.vertices) for p in me.polygons])
+        b = density.source_tree(me)
+        co = np.array([v.co[:] for v in me.vertices])
+        P = co[rng.integers(0, len(co), 500)] + rng.normal(0, 0.01, (500, 3))
+        D = rng.normal(0, 1, (500, 3))
+        for p, d in zip(P, D):
+            x, y = a.find_nearest(Vector(p)), b.find_nearest(Vector(p))
+            assert tuple(x[0]) == tuple(y[0]) and tuple(x[1]) == tuple(y[1]) and x[2] == y[2] and x[3] == y[3]
+            x, y = a.ray_cast(Vector(p), Vector(d), 1.0), b.ray_cast(Vector(p), Vector(d), 1.0)
+            assert (x[0] is None) == (y[0] is None)
+            if x[0] is not None:
+                assert tuple(x[0]) == tuple(y[0]) and tuple(x[1]) == tuple(y[1]) and x[2] == y[2]
+    assert not [o for o in bpy.data.objects if o.name.startswith("forge_source_tree")]
+
+
+def test_carve_marks_its_crease_edges():
+    """carve cuts a narrow groove (a smile on a head, narrower than the quads, which cross it
+    diagonally) in along new edges and marks them forge_crease: the edges joining its crossing
+    points - each runs between two points carve made, and lies in the groove."""
+    import test_retopo_shape as T
+    from forge_bpy import density
+    from mathutils import Vector
+    src, floor, size = T._grooved_head()
+    low = T._rotated_quad_sphere(0.06)
+    nv0 = len(low.vertices)
+    res = density.carve(low, src)
+    a = low.attributes.get(density.CREASE_ATTR)
+    assert a is not None and a.domain == "EDGE" and a.data_type == "BOOLEAN"
+    flags = np.zeros(len(low.edges), bool)
+    a.data.foreach_get("value", flags)
+    assert res["splits"] > 20 and flags.sum() > 10, (res, int(flags.sum()))
+    ev = np.array([e.vertices[:] for e in low.edges])[flags]
+    assert (ev >= nv0).all()                                   # (both ends are carve's new points)
+    co = np.array([v.co[:] for v in low.vertices])
+    fl = np.array([v.co[:] for v in src.vertices])[floor]
+    from mathutils.kdtree import KDTree
+    kd = KDTree(len(fl))
+    for i, c in enumerate(fl):
+        kd.insert(c, i)
+    kd.balance()
+    mids = 0.5 * (co[ev[:, 0]] + co[ev[:, 1]])
+    near = np.array([kd.find(Vector(m))[2] for m in mids])
+    assert np.median(near) < 0.03 * size, np.median(near) / size
+
+
+# ----------------------------------------------------------------------------- Edit Mode reads
+
+def test_edit_mode_reads_are_current_and_patches_follow_the_selection():
+    """R1: in Edit Mode the Mesh keeps the mesh as it was on entering; bm_arrays reads the edit
+    mesh (its hash is the synced Mesh's), sync makes the Mesh current, and a change made in Edit
+    Mode is seen by diagnose. Patches: faces, edges or points; made and kept faces left out and
+    pinned; points with no fit record pinned; the size cap's row; the disc test."""
+    import bodies
+    from forge_bpy import density
+    from forge_bpy import fixkit as F
+    low, high = bodies.sphere_pair()
+    h0 = density.exact_hash(low.data)
+    bm = _edit(low)
+    geo = F.Geo(bm)
+    f0 = _nearest_face(geo, (0.0, -1.0, 0.0))
+    v = _inner_vertex(geo, f0)
+    bm.verts.ensure_lookup_table()
+    bm.verts[v].co -= bm.verts[v].normal * (6 * geo.tol)
+    bmesh.update_edit_mesh(low.data)
+    assert density.exact_hash(low.data) == h0                         # (stale: as on entering)
+    hb = F.bm_hash(bm)
+    assert hb != h0 and F.mesh_hash(low) == hb
+    tg = F.Target.for_low(low, high)
+    p = F.patches(F.Geo(bm), seeds=[f0])[0]
+    assert "dent" in F.counts(F.diagnose(bm, p, tg)) and F.counts(F.diagnose(bm, p, tg))["dent"] == 1
+    F.sync(low)
+    assert density.exact_hash(low.data) == hb and low.mode == "EDIT" and bm.is_valid
+    assert F.bm_fingerprint(bm) == density.fingerprint(low.data)
+    # -- selection in each mode
+    for f in bm.faces:
+        f.select_set(False)
+    bm.faces.ensure_lookup_table()
+    bm.select_mode = {"FACE"}
+    bm.faces[f0].select_set(True)
+    ps = F.patches(F.Geo(bm))
+    assert len(ps) == 1 and ps[0].selected == [f0 + 1] and len(ps[0].faces) == 9 and ps[0].disc, ps
+    assert len(ps[0].inner) == 4 and len(ps[0].border) == 12 and ps[0].grown() == 8
+    bm.faces[f0].select_set(False)
+    bm.select_mode = {"EDGE"}
+    e0 = bm.faces[f0].edges[0]
+    e0.select_set(True)
+    ps = F.patches(F.Geo(bm))
+    assert len(ps) == 1 and len(ps[0].selected) == 2, ps
+    e0.select_set(False)
+    bm.select_mode = {"VERT"}
+    bm.verts[v].select_set(True)
+    w = bm.faces[f0 + 1].verts[0] if bm.faces[f0 + 1].verts[0].index != v else bm.faces[f0 + 1].verts[1]
+    w.select_set(True)
+    ps = F.patches(F.Geo(bm))
+    assert ps[0].points == sorted([v + 1, w.index + 1]) and len(ps[0].selected) >= 4
+    for x in bm.verts:
+        x.select_set(False)
+    bm.select_flush_mode()
+    _object_mode()
+    # -- made and kept faces left out and pinned; no fit record pinned
+    me = low.data
+    made = np.zeros(len(me.polygons), np.int32)
+    made[f0] = 1
+    me.attributes.new(F.MADE_ATTR, "INT", "FACE").data.foreach_set("value", made)
+    keep = np.zeros(len(me.polygons), np.int32)
+    nb = [g for g in _geo(low).face_ring([f0], 1)][:2]
+    keep[nb] = 1
+    me.attributes.new(F.KEEP_ATTR, "INT", "FACE").data.foreach_set("value", keep)
+    fit = density.read_fit_src(me)
+    far = _nearest_face(_geo(low), (0.0, 1.0, 0.0))
+    fit[_geo(low).faces[far][0]] = 0
+    density.write_fit_src(me, fit)
+    geo = _geo(low)
+    p = F.patches(geo, seeds=[f0] + nb + [far])
+    made_ids = {f0 + 1}
+    kept_ids = {f + 1 for f in nb}
+    assert all(not (set(q.faces) & (made_ids | kept_ids)) for q in p), p
+    assert p[0].left_out == {"made": 1, "kept": 2}
+    pinned = {int(geo.vid[x]) for x in geo.faces[f0]}
+    assert all(not (set(q.inner) & pinned) for q in p)
+    nofit = int(geo.vid[geo.faces[far][0]])
+    assert all(nofit not in q.inner for q in p) and any(nofit in q.pinned or nofit in q.border for q in p)
+    assert F.patches(geo, seeds=[f0])[0].rows == ["Nothing to fix here: these faces have no", "original under them."]
+    # the cap: a patch over 15% of the part is refused, in rows of 44
+    big = F.patches(geo, seeds=list(range(0, len(geo.faces), 2)))
+    assert any(q.refused == "too big" for q in big)
+    for q in big:
+        assert all(len(r) <= 44 for r in q.rows)
+    # the disc test: a band all the way round is not a disc
+    band = [i for i, f in enumerate(geo.faces) if 0.2 < geo.co[list(f)].mean(axis=0)[2] < 0.45]
+    pb = F.patches(geo, seeds=band, grow=0, cap=1.0)
+    assert len(pb) == 1 and pb[0].loops == 2 and pb[0].euler == 0 and not pb[0].disc
+    assert pb[0].disc_rows() == ["This goes all the way round: select one side", "of it."]
+
+
+# ----------------------------------------------------------------------------- diagnose
+
+DEFECTS = ["dent", "bump", "fold", "needle", "long face", "density jump", "flat corner", "defect"]
+INJECT = {"long face": "needle"}       # (the needle split makes a long face too)
+
+
+def _patch_round(ob, f0, grow=2):
+    from forge_bpy import fixkit as F
+    geo = _geo(ob)
+    return geo, F.patches(geo, seeds=[f0], grow=grow)[0]
+
+
+@pytest.mark.parametrize("kind", DEFECTS)
+def test_diagnose_finds_each_injected_defect(kind):
+    """On the clean quad sphere, the patch round a spot has no finding; with the defect put in,
+    diagnose finds that kind there (and on the bull's Step 4 belly, where Step 4's own result is
+    the reference, the count of that kind goes up)."""
+    import bodies
+    from forge_bpy import fixkit as F
+    at = (-0.35, -0.85, 0.35)
+    low, high = bodies.sphere_pair()
+    tg = F.Target.for_low(low, high)
+    geo = _geo(low)
+    f0 = _nearest_face(geo, at)
+    _g, p = _patch_round(low, f0)
+    assert F.diagnose(geo, p, tg) == [], F.diagnose(geo, p, tg)
+    inject(low, INJECT.get(kind, kind), at)
+    geo = _geo(low)
+    f1 = _nearest_face(geo, at)
+    _g, p = _patch_round(low, f1)
+    found = F.diagnose(geo, p, tg)
+    assert F.counts(found)[kind] >= 1, (kind, found)
+    for f in found:
+        assert len(f.words) <= 44 and f.faces and set(f.faces) <= set(p.faces)
+
+
+def test_diagnose_on_step4_output_finds_injected_defects(bull):
+    """The bull's Step 4 result (mirrored body, the belly on the mirrored side): each injected
+    kind adds a finding of that kind to the patch."""
+    from forge_bpy import fixkit as F
+    at = (-0.12, -0.24, 0.42)
+    for kind in ("dent", "fold", "needle", "density jump"):
+        low, high = _rebuild(bull)
+        tg = F.Target.for_low(low, high, bull["rep"]["fit_target"])
+        geo = _geo(low)
+        f0 = _nearest_face(geo, at)
+        _g, p = _patch_round(low, f0)
+        before = F.counts(F.diagnose(geo, p, tg))
+        inject(low, kind, at)
+        geo = _geo(low)
+        _g, p = _patch_round(low, _nearest_face(geo, at))
+        after = F.counts(F.diagnose(geo, p, tg))
+        assert after[kind] > before[kind], (kind, before, after)
+
+
+def test_crease_cut_across_and_bends_in_the_wrong_place():
+    """A sharp crease (60 deg) at 30 deg to the quads: diagnose finds it cut across (its points
+    farther than tol from every edge, in runs) and the faces bent where the original is not
+    (the stepped facets). The same crease lying on a grid line is followed: neither finding.
+    A point of 5 edges on that followed crease is a pole on a crease."""
+    import bodies
+    from forge_bpy import fixkit as F
+    low, high = bodies.crease_plate(theta=30.0)
+    tg = F.Target.for_low(low, high)
+    geo = _geo(low)
+    inner = [i for i, f in enumerate(geo.faces) if np.abs(geo.co[list(f)][:, :2]).max() < 0.75]
+    p = F.patches(geo, seeds=inner, grow=0, cap=1.0)[0]
+    c = F.counts(F.diagnose(geo, p, tg))
+    assert c["crease cut across"] >= 1 and c["bend in the wrong place"] >= 1, c
+    cut = next(f for f in F.diagnose(geo, p, tg) if f.kind == "crease cut across")
+    assert cut.extra["followed"] < 0.5 and len(cut.points) >= F.RUN
+    low, high = bodies.crease_plate(theta=0.0, offset=(0.0, 0.0))
+    tg = F.Target.for_low(low, high)
+    geo = _geo(low)
+    p = F.patches(geo, seeds=inner, grow=0, cap=1.0)[0]
+    assert F.diagnose(geo, p, tg) == [], F.diagnose(geo, p, tg)
+    # a pole on the crease: one quad on the crease split along its diagonal (a point of 5 edges)
+    f0 = _nearest_face(geo, (0.25, 0.08, 0.0))
+    bm = _bm_of(low)
+    f = bm.faces[f0]
+    on = [lp for lp in f.loops if abs(lp.vert.co.y) < 1e-6]
+    a = on[0].vert
+    bmesh.utils.face_split(f, a, on[0].link_loop_next.link_loop_next.vert)
+    _write(low, bm)
+    geo = _geo(low)
+    inner = [i for i, f in enumerate(geo.faces) if np.abs(geo.co[list(f)][:, :2]).max() < 0.75]
+    p = F.patches(geo, seeds=inner, grow=0, cap=1.0)[0]
+    found = F.counts(F.diagnose(geo, p, tg))
+    assert found["pole on a crease"] == 1, found
+
+
+def test_painted_full_red_is_an_annotation_with_the_advice():
+    """Thin triangles where full-red detail paint on the original ends: the finding carries the
+    advice (four rows of at most 44 characters); the same thin triangles away from the paint
+    have none."""
+    import bodies
+    from forge_bpy import density
+    from forge_bpy import fixkit as F
+    low, high = bodies.sphere_pair()
+    co = bodies.coords(high.data)
+    density.boost(high.data, co[:, 2] > 0.3, rings=0, edge_factor=4.0)      # the top painted full red
+    tg = F.Target.for_low(low, high)
+    for at, want in (((0.0, -0.95, 0.3), 1), ((0.0, -0.95, -0.3), 0)):
+        inject(low, "needle", at)
+        geo = _geo(low)
+        p = F.patches(geo, seeds=[_nearest_face(geo, at)], grow=2)[0]
+        found = F.diagnose(geo, p, tg)
+        red = [f for f in found if f.kind == "painted full red"]
+        assert len(red) == want and F.counts(found)["needle"] >= 1, (at, found)
+        for f in red:
+            assert f.extra["advice"] == F.RED_ADVICE and all(len(r) <= 44 for r in F.RED_ADVICE)
+
+
+def test_nothing_found_on_clean_bodies():
+    """False positives: a quad sphere on its smooth original, the plate whose crease a grid
+    line follows, and the same sphere at x0.01 and x100 - no finding of any kind, part-wide."""
+    import bodies
+    from forge_bpy import fixkit as F
+    found = {}
+    for name, make in (("sphere", lambda: bodies.sphere_pair()), ("sphere x0.01", lambda: bodies.sphere_pair(0.01)),
+                       ("sphere x100", lambda: bodies.sphere_pair(100.0)),
+                       ("plate on its crease", lambda: bodies.crease_plate(theta=0.0, offset=(0.0, 0.0)))):
+        low, high = make()
+        tg = F.Target.for_low(low, high)
+        geo = _geo(low)
+        # (the plate's own open rim is an opening by definition: its inside is judged)
+        judged = None if "plate" not in name else \
+            [i for i, f in enumerate(geo.faces) if np.abs(geo.co[list(f)][:, :2]).max() < 0.85]
+        found[name] = F.counts(F.diagnose(geo, None, tg, faces=judged))
+    assert all(sum(c.values()) == 0 for c in found.values()), found
+
+
+# ----------------------------------------------------------------------------- verify, transactions, undo
+
+def _sink(depth):
+    def tool(bm, patch, target):
+        from forge_bpy import fixkit as F
+        lay = bm.verts.layers.int.get(F.ID_LAYER)
+        inner = set(patch.inner)
+        bm.normal_update()
+        for v in bm.verts:
+            if v[lay] in inner:
+                v.co -= v.normal * depth
+    return tool
+
+
+def _snap(bm, patch, target):
+    """Each inner point back onto its own surface (a stand-in for Snap to original)."""
+    from forge_bpy import fixkit as F
+    lay = bm.verts.layers.int.get(F.ID_LAYER)
+    fit = bm.verts.layers.int.get(F.FIT_ATTR)
+    inner = set(patch.inner)
+    bm.normal_update()
+    vs = [v for v in bm.verts if v[lay] in inner]
+    P = np.array([v.co[:] for v in vs])
+    N = np.array([v.normal[:] for v in vs])
+    out, _n, ok = target.project(P, N, [v[fit] for v in vs], patch.e_loc)
+    for v, q, k in zip(vs, out, ok):
+        if k:
+            v.co = q
+
+
+def test_refused_fix_leaves_the_mesh_bit_identical_and_a_good_one_is_written_in_edit_mode():
+    import bodies
+    from forge_bpy import fixkit as F
+    low, high = bodies.sphere_pair()
+    F.make_base(low)                                   # (Step 4's result)
+    at = (-0.35, -0.85, 0.35)
+    inject(low, "dent", at)
+    bm = _edit(low)
+    tg = F.Target.for_low(low, high)
+    geo = F.Geo(bm)
+    p = F.patches(geo, seeds=[_nearest_face(geo, at)], grow=2)[0]
+    h0 = F.bm_hash(bm)
+    v = F.run_fix(low, p, tg, _sink(4 * geo.tol))
+    assert not v.ok and "G4" in v.failed and v.rows and all(len(r) <= 44 for r in v.rows), v
+    bm = bmesh.from_edit_mesh(low.data)
+    assert F.bm_hash(bm) == h0 and F.undo_count(low) == 0
+    assert bm.verts.layers.int.get(F.ID_LAYER) is None and bm.faces.layers.int.get(F.ID_LAYER) is None
+    # G1: a tool that moves a point outside the patch (its pinned border) is refused too
+    border = set(p.border)
+
+    def nudge_border(bm, patch, target):
+        lay = bm.verts.layers.int.get(F.ID_LAYER)
+        for x in bm.verts:
+            if x[lay] in border:
+                x.co.x += 1e-3 * geo.size
+                break
+    v = F.run_fix(low, p, tg, nudge_border)
+    assert not v.ok and "G1" in v.failed and F.bm_hash(bmesh.from_edit_mesh(low.data)) == h0, v
+    # ... and one that cuts a face outside the patch (the op copies ids into what it makes:
+    # mark_new still sees the face changed)
+    outside = min(set(range(1, len(geo.faces) + 1)) - set(p.faces))
+
+    def cut_outside(bm, patch, target):
+        lay = bm.faces.layers.int.get(F.ID_LAYER)
+        f = next(f for f in bm.faces if f[lay] == outside)
+        bmesh.ops.subdivide_edges(bm, edges=list(f.edges), cuts=1, use_grid_fill=True)
+    v = F.run_fix(low, p, tg, cut_outside)
+    assert not v.ok and "G1" in v.failed and F.bm_hash(bmesh.from_edit_mesh(low.data)) == h0, v
+    v = F.run_fix(low, p, tg, _snap)
+    assert v.ok, (v, v.measures.get("findings"))
+    bm = bmesh.from_edit_mesh(low.data)
+    assert low.mode == "EDIT" and F.bm_hash(bm) != h0 and F.undo_count(low) == 1
+    assert bm.verts.layers.int.get(F.ID_LAYER) is None
+    assert F.counts(F.diagnose(F.Geo(bm), p, tg))["dent"] == 0
+    _object_mode()
+
+
+def test_new_elements_are_sorted_by_place():
+    """After a topology op on a work copy, sort_new puts the old elements in forge_id order and
+    the new ones by where they are: the same op made in another order gives the same mesh."""
+    import bodies
+    from forge_bpy import fixkit as F
+    low, _high = bodies.sphere_pair()
+    out = []
+    for flip in (False, True):
+        bm = _bm_of(low)
+        F.stamp_ids(bm)
+        places = F.id_places(bm)
+        fl = bm.faces.layers.int.get(F.ID_LAYER)
+        faces = [f for f in bm.faces if f[fl] in (10, 11, 12)]
+        edges = sorted({e for f in faces for e in f.edges}, key=lambda e: tuple(sorted(v.index for v in e.verts)))
+        bmesh.ops.subdivide_edges(bm, edges=edges[::-1] if flip else edges, cuts=1, use_grid_fill=True)
+        F.sort_new(bm, places)
+        vl = bm.verts.layers.int.get(F.ID_LAYER)
+        ids = [v[vl] for v in bm.verts]
+        k = ids.index(0)
+        assert ids[:k] == list(range(1, k + 1)) and not any(ids[k:])
+        F.drop_ids(bm)
+        out.append(F.bm_hash(bm))
+        bm.free()
+    assert out[0] == out[1]
+
+
+def test_undo_restores_bit_exact_in_edit_mode():
+    import bodies
+    from forge_bpy import fixkit as F
+    low, high = bodies.sphere_pair()
+    F.make_base(low)
+    h_base = F.mesh_hash(low)
+    spots = ((-0.35, -0.85, 0.35), (0.6, -0.6, -0.5))
+    for at in spots:
+        inject(low, "bump", at)
+    bm = _edit(low)
+    tg = F.Target.for_low(low, high)
+    hashes = [F.bm_hash(bm)]
+    for at in spots:
+        geo = F.Geo(bm)
+        p = F.patches(geo, seeds=[_nearest_face(geo, at)], grow=2)[0]
+        assert F.run_fix(low, p, tg, _snap).ok
+        bm = bmesh.from_edit_mesh(low.data)
+        hashes.append(F.bm_hash(bm))
+    assert len(set(hashes)) == 3 and F.undo_count(low) == 2
+    assert F.undo_last(low) and low.mode == "EDIT"
+    bm = bmesh.from_edit_mesh(low.data)
+    assert F.bm_hash(bm) == hashes[1] and F.undo_count(low) == 1
+    F.sync(low)
+    from forge_bpy import density
+    assert density.exact_hash(low.data) == hashes[1]
+    assert F.undo_all(low) and low.mode == "EDIT"
+    bm = bmesh.from_edit_mesh(low.data)
+    assert F.bm_hash(bm) == h_base and F.undo_count(low) == 0
+    assert not F.undo_last(low)
+    _object_mode()
+    F.clear_part("Body")
+    assert F.base_mesh(low) is None
+
+
+def _plate_face(theta=0.0):
+    """The crease plate (the crease on a grid line), a face on its flat side (z = 0) and the
+    patch round it (9 faces; the face's 4 corners are the inner points)."""
+    import bodies
+    low, high = bodies.crease_plate(theta=theta, offset=(0.0, 0.0))
+    geo = _geo(low)
+    f0 = _nearest_face(geo, (-0.55, -0.55, 0.0))
+    return low, high, geo, f0
+
+
+def _move_tool(moves: dict):
+    """A move-only 'fix': point id -> its new place."""
+    from mathutils import Vector
+
+    def tool(bm, patch, target):
+        from forge_bpy import fixkit as F
+        lay = bm.verts.layers.int.get(F.ID_LAYER)
+        for v in bm.verts:
+            if v[lay] in moves:
+                v.co = Vector(moves[v[lay]])
+    return tool
+
+
+def test_gate_compares_each_face_with_itself_and_sees_caved_in_faces():
+    """A move-only fix changes faces without changing their points: the gate still knows each
+    face (forge_was) and compares its area with its own before - a face shrunk to 0.29 of its
+    area (convex, square corners, no other gate touched) is refused by G6. A corner pushed past
+    the line of its neighbours caves the quad in: its corner reads over 180 degrees (signed
+    against the face's normal), diagnose calls it a face caved in at a corner, and a fix that
+    makes one - while it fixes a long face - is refused. Both leave the mesh bit for bit."""
+    from forge_bpy import fixkit as F
+    # -- a convex shrink: the face's corners drawn in to its middle, to 0.29 of its area (its
+    # neighbours stay well shaped: no needle, long face, flat corner or density jump)
+    low, high, geo, f0 = _plate_face()
+    F.make_base(low)
+    tg = F.Target.for_low(low, high)
+    p = F.patches(geo, seeds=[f0], grow=1)[0]
+    corners = geo.faces[f0]
+    assert {int(geo.vid[x]) for x in corners} == set(p.inner)
+    mid = geo.co[list(corners)].mean(axis=0)
+    moves = {int(geo.vid[x]): mid + (geo.co[x] - mid) * np.sqrt(0.29) for x in corners}
+    bm = _edit(low)
+    h0 = F.bm_hash(bm)
+    v = F.run_fix(low, p, tg, _move_tool(moves), goal=F.Goal("none"))
+    m = v.measures
+    assert not v.ok and v.failed == ["G6"], (v, m.get("shape"))
+    assert m["area_smallest"] == pytest.approx(0.29, abs=0.005)
+    assert all(m["shape_faces"]["after"][k] == m["shape_faces"]["before"][k] == 0 for k in F.SHAPE_KINDS), m
+    sa = m["shape"]["after"]
+    assert sa["caved"] == 0 and sa["worst"] > 45 and sa["flat"] < F.FLAT, sa      # (only the area rule)
+    assert F.bm_hash(bmesh.from_edit_mesh(low.data)) == h0
+    _object_mode()
+    # -- a caved-in quad: a long face fixed, another corner pushed into a dart
+    low, high, geo, f0 = _plate_face()
+    a, bv, c, d = geo.faces[f0]
+    bm = _bm_of(low)
+    home = bm.verts[bv].co.copy()
+    nb = [e.other_vert(bm.verts[bv]).co.copy() for e in bm.verts[bv].link_edges]
+    bm.verts[bv].co = home + (nb[0] - home) * 0.7                 # a long face, in the plane
+    _write(low, bm)
+    F.clear_all()
+    F.make_base(low)
+    geo = _geo(low)
+    tg = F.Target.for_low(low, high)
+    p = F.patches(geo, seeds=[f0], grow=1)[0]
+    assert "long face" in F.counts(F.diagnose(geo, p, tg)) and F.counts(F.diagnose(geo, p, tg))["long face"]
+    dart = geo.co[a] + (geo.co[c] - geo.co[a]) * 0.32
+    tool = _move_tool({int(geo.vid[bv]): np.array(home[:]), int(geo.vid[c]): dart})
+    bm = _edit(low)
+    h0 = F.bm_hash(bm)
+    v = F.run_fix(low, p, tg, tool, goal=F.Goal("auto"))
+    assert not v.ok and "G6" in v.failed, v
+    assert v.measures["shape"]["after"]["caved"] == 1 and v.measures["shape"]["before"]["caved"] == 0
+    assert v.measures["area_smallest"] < F.AREA_FLOOR
+    assert F.bm_hash(bmesh.from_edit_mesh(low.data)) == h0
+    _object_mode()
+    # the dart as a mesh: its corner reads over 180, and diagnose names it
+    bm = _bm_of(low)
+    bm.verts[bv].co = home
+    bm.verts[c].co = dart
+    _write(low, bm)
+    geo = _geo(low)
+    ang = geo.corners(f0)
+    assert max(ang) > 200.0 and sum(ang) == pytest.approx(360.0, abs=1e-6), ang
+    flat = [f for f in F.diagnose(geo, p, tg) if f.kind == "flat corner"]
+    assert flat and "caved in" in flat[0].words and len(flat[0].words) <= 44, flat
+    assert F.caved(geo, range(len(geo.faces))) == [f0]
+
+
+def _box_pair(hi_cuts=0, lo_cuts=30):
+    """An original of big faces (a 1 m box of 12 triangles) and a fine quad grid on it."""
+    import bodies
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    if hi_cuts:
+        bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=hi_cuts, use_grid_fill=True)
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    hi = bpy.data.meshes.new("box_high")
+    bm.to_mesh(hi)
+    bm.free()
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=lo_cuts, use_grid_fill=True)
+    lo = bpy.data.meshes.new("box_low")
+    bm.to_mesh(lo)
+    bm.free()
+    lo.attributes.new("forge_fit_src", "INT", "POINT").data.foreach_set("value", np.full(len(lo.vertices), 2, np.int32))
+    return bodies._pair(lo, hi)
+
+
+def test_local_target_answers_as_the_whole_one_on_a_coarse_original():
+    """Target.local crops the original round a patch by its polygons' extent: on a box of 12
+    big triangles (no corner near the patch) the crop still holds the face under it, and every
+    lookup - from the patch points and from points far beyond the crop - gives the whole
+    target's own answer (a lookup the crop cannot answer for sure goes to the whole tree). So
+    the dent is found and a fix that sinks the patch is refused through the local target too."""
+    from forge_bpy import fixkit as F
+    low, high = _box_pair()
+    F.make_base(low)
+    at = (0.1, -0.5, 0.1)
+    inject(low, "dent", at)
+    geo = _geo(low)
+    p = F.patches(geo, seeds=[_nearest_face(geo, at)], grow=2)[0]
+    whole = F.Target.for_low(low, high)
+    pts = geo.co[F.patch_verts(geo, p.verts)]
+    loc = whole.local(pts, F.CROP * p.e_loc)
+    tree, pmap = loc.tree_for(2)
+    assert tree is not None and pmap is not None and len(pmap) < len(high.data.polygons)
+    nrm = geo.vertex_normals(F.patch_verts(geo, p.verts))
+    e = p.e_loc
+    for off in (0.0, 0.5, 2.0, 6.0, 40.0):                   # (40 e: far outside the crop)
+        P = pts + nrm * off * e
+        S = np.full(len(P), 2)
+        for a, b in ((whole.nearest_many(P, S), loc.nearest_many(P, S)),
+                     (whole.ray_many(P, -nrm, S, 50 * e), loc.ray_many(P, -nrm, S, 50 * e)),
+                     (whole.surface_many(P, nrm, S, e), loc.surface_many(P, nrm, S, e))):
+            assert np.array_equal(a.found, b.found) and np.array_equal(a.index, b.index), off
+            assert np.array_equal(a.co, b.co) and np.array_equal(a.dist, b.dist), off
+    assert _summary(F.diagnose(geo, p, loc)) == _summary(F.diagnose(geo, p, whole))
+    assert F.counts(F.diagnose(geo, p, loc))["dent"] == 1
+    bm = _edit(low)
+    h0 = F.bm_hash(bm)
+    v = F.run_fix(low, p, loc, _sink(4 * geo.tol), goal=F.Goal("none"))
+    assert not v.ok and "G4" in v.failed and v.measures["fit_after"] > v.measures["fit_before"] > 0, v
+    assert F.bm_hash(bmesh.from_edit_mesh(low.data)) == h0
+    _object_mode()
+
+
+def test_the_original_turns_smoothly_under_a_point():
+    """The original's normal at a point (Target.normal_at: its facets within a small disc,
+    weighted) moves smoothly as the point crosses a facet border; the nearest facet's own normal
+    jumps by the facets' bend. So the bend and fold tests do not flip on the model's last
+    float bits."""
+    import bodies
+    from forge_bpy import fixkit as F
+    low, high = bodies.sphere_pair(subdivisions=3)
+    tg = F.Target.for_low(low, high)
+    S = tg.src
+    PN = S.poly_normals()
+    loops, owner, nxt = S.poly_loops(np.arange(len(S.ls)))
+    A, B = S.lv[loops], S.lv[nxt]
+    lo_v, hi_v = np.minimum(A, B), np.maximum(A, B)
+    order = np.lexsort((owner, hi_v, lo_v))
+    lo_v, hi_v, own = lo_v[order], hi_v[order], owner[order]
+    pair = np.flatnonzero((lo_v[1:] == lo_v[:-1]) & (hi_v[1:] == hi_v[:-1]))
+    seen, jumps = 0, []
+    for k in pair[:: max(1, len(pair) // 60)].tolist():
+        a, b, f, g = int(lo_v[k]), int(hi_v[k]), int(own[k]), int(own[k + 1])
+        mid = 0.5 * (S.co[a] + S.co[b])
+        bend = np.degrees(np.arccos(np.clip(PN[f] @ PN[g], -1, 1)))
+        u = np.cross(PN[f] + PN[g], S.co[b] - S.co[a])
+        u /= np.linalg.norm(u)
+        eps = 1e-7 * S.size
+        p, q = mid + u * eps, mid - u * eps
+        hp, hq = tg.nearest(p, 2), tg.nearest(q, 2)
+        if hp.index == hq.index:
+            continue
+        na, nb = tg.normal_at(p, 2, 0.01 * S.size), tg.normal_at(q, 2, 0.01 * S.size)
+        smooth = np.degrees(np.arccos(np.clip(na @ nb, -1, 1)))
+        jump = np.degrees(np.arccos(np.clip(hp.no @ hq.no, -1, 1)))
+        seen += 1
+        jumps.append((bend, jump, smooth))
+    assert seen >= 10, seen
+    for bend, jump, smooth in jumps:
+        assert jump > 0.5 * bend and smooth < 1e-3 * bend + 1e-6, (bend, jump, smooth)
+    # a point over a groove (the crease plate's floor meeting its 60 deg ramp), as near to both
+    # sides: its nearest point jumps from the floor to the ramp as it moves by 1e-7 of the size
+    # (the foot is farther from the groove than the disc reaches), the normal under it does not
+    low, high = bodies.crease_plate(theta=0.0, offset=(0.0, 0.0))
+    tg = F.Target.for_low(low, high)
+    size = tg.src.size
+    n1, n2 = np.array([0.0, 0.0, 1.0]), np.array([0.0, -np.sin(np.radians(60)), np.cos(np.radians(60))])
+    bis = (n1 + n2) / np.linalg.norm(n1 + n2)
+    w = np.cross(bis, [1.0, 0.0, 0.0])
+    radius = 0.01 * size
+    for x in (-0.31, 0.0, 0.47):
+        Q = np.array([x, 0.0, 0.0]) + bis * 0.2
+        assert abs(Q[1]) > 2.0 * radius                     # (the foot's disc does not reach the groove)
+        eps = 1e-7 * size
+        p, q = Q + w * eps, Q - w * eps
+        hp, hq = tg.nearest(p, 2), tg.nearest(q, 2)
+        assert hp.index != hq.index
+        jump = np.degrees(np.arccos(np.clip(hp.no @ hq.no, -1, 1)))
+        na, nb = tg.normal_at(p, 2, radius), tg.normal_at(q, 2, radius)
+        smooth = np.degrees(np.arccos(np.clip(na @ nb, -1, 1)))
+        assert jump > 50.0 and smooth < 1e-3 * jump, (x, jump, smooth)
+        sides = [np.degrees(np.arccos(np.clip(na @ n, -1, 1))) for n in (n1, n2)]
+        assert all(15.0 < a < 45.0 for a in sides), (x, sides)    # (both sides count, neither alone)
+
+
+def test_same_findings_on_step4_output_at_any_scale(bull):
+    """Universality on real Step 4 output: the bull's low and original (mirrored body, side
+    tail) scaled together by 0.01, 100 and 7.3 give, part-wide, the same findings on the same
+    faces as at x1."""
+    from forge_bpy import fixkit as F
+    from mathutils import Matrix
+    out = {}
+    for s in (1.0, 0.01, 100.0, 7.3):
+        low, high = _rebuild(bull)
+        for o in (low, high):
+            o.data.transform(Matrix.Scale(s, 4))
+            o.data.update()
+        ft = dict(bull["rep"]["fit_target"])
+        ft["x0"] = float(ft["x0"]) * s
+        tg = F.Target.for_low(low, high, ft)
+        out[s] = _summary(F.diagnose(_geo(low), None, tg))
+    kinds = {f[0] for f in out[1.0]}
+    assert {"bend in the wrong place", "fold", "crease cut across", "dent"} <= kinds, kinds
+    for s in (0.01, 100.0, 7.3):
+        assert out[s] == out[1.0], (s, [f for f in out[s] if f not in out[1.0]][:4],
+                                    [f for f in out[1.0] if f not in out[s]][:4])
+
+
+def test_no_gap_is_judged_below_the_floats_where_the_low_lies_on_the_original():
+    """On a flat area the new mesh lies on exactly, both gaps are float noise: G4 judges growth
+    over a floor (FIT_FLOOR x tol), so in-plane fixes that improve the shape are not refused as
+    'farther from the original', and a Snap there finds nothing to gain (G7) rather than a
+    random ratio of noise."""
+    from forge_bpy import fixkit as F
+    from mathutils import Vector
+    rng = np.random.default_rng(11)
+    refused = []
+    for _t in range(8):
+        low, high, geo, f0 = _plate_face()
+        vtx = geo.faces[f0][2]
+        bm = _bm_of(low)
+        home = bm.verts[vtx].co.copy()
+        d = rng.normal(0, 1, 2)
+        d /= np.linalg.norm(d)
+        bm.verts[vtx].co = home + Vector((d[0], d[1], 0.0)) * (0.05 + 0.6 * rng.random()) * (2.0 / 12)
+        _write(low, bm)
+        F.clear_all()
+        F.make_base(low)
+        geo = _geo(low)
+        tg = F.Target.for_low(low, high)
+        p = F.patches(geo, seeds=[f0], grow=1)[0]
+        q = geo.co[vtx] + (np.array(home[:]) - geo.co[vtx]) * 0.5
+        v = F.run_fix(low, p, tg, _move_tool({int(geo.vid[vtx]): q}), goal=F.Goal("none"))
+        assert v.measures["fit_before"] < 1e-3 * geo.tol and v.measures["fit_after"] < 1e-3 * geo.tol
+        if "G4" in v.failed:
+            refused.append(v.measures)
+        if v.ok:
+            F.undo_last(low)
+        # a Snap on a patch already on the original: nothing to gain
+        w = F.run_fix(low, p, tg, _snap, goal=F.Goal("fit"))
+        assert not w.ok and w.failed == ["G7"], w
+    assert not refused, refused
+
+
+@pytest.mark.parametrize("dtype", ["INT8", "BOOLEAN", "INT"])
+def test_made_and_kept_records_of_any_type_are_read_in_edit_mode(dtype):
+    """forge_made and forge_fix_keep as the face kit may write them (INT8, BOOLEAN or INT) are
+    read in Edit Mode, where every fix runs: the made face and the kept faces are left out of
+    the patch whether it is read from the edit bmesh, a Geo of it or a fix's before state."""
+    import bodies
+    from forge_bpy import fixkit as F
+    low, high = bodies.sphere_pair()
+    me = low.data
+    geo = _geo(low)
+    f0 = _nearest_face(geo, (0.0, -1.0, 0.0))
+    nb = geo.face_ring([f0], 1)[:2]
+    np_type = {"INT8": np.int8, "BOOLEAN": bool, "INT": np.int32}[dtype]
+    for name, faces in ((F.MADE_ATTR, [f0]), (F.KEEP_ATTR, nb)):
+        vals = np.zeros(len(me.polygons), np_type)
+        vals[faces] = 1
+        me.attributes.new(name, dtype, "FACE").data.foreach_set("value", vals)
+    bm = _edit(low)
+    for src in (bm, F.Geo(bm)):
+        ps = F.patches(src, seeds=[f0] + nb)
+        assert ps[0].left_out == {"made": 1, "kept": 2} and ps[0].refused == "left out", (dtype, ps)
+        assert ps[0].rows and all(len(r) <= 44 for r in ps[0].rows)
+        q = F.patches(src, seeds=geo.face_ring([f0], 2))
+        assert all(not ({f0 + 1} | {f + 1 for f in nb}) & set(x.faces) for x in q), dtype
+    tx = F.Transaction(low)
+    before = tx.before_geo()
+    assert before.made[f0] and before.keep[nb].all() and before.made.sum() == 1 and before.keep.sum() == 2
+    work = tx.work_geo()
+    assert work.made[f0] and work.keep[nb].all()
+    tx.abort()
+    _object_mode()
+
+
+def test_fix_speed_on_a_dense_body():
+    """Speed on an 84k-point original (the zoo dragon, triangulated) and a 24k-face new mesh on
+    it: Find problems (diagnose over the whole part) and one Snap through the gate on a 250-face
+    patch, in this process's CPU time (other jobs on the machine do not count)."""
+    import time
+    import bodies_zoo as Z
+    from forge_bpy import density, retopo
+    from forge_bpy import fixkit as F
+    bpy.ops.wm.read_homefile(use_empty=True)
+    high, _info = Z.ZOO["dragon"](voxel=0.008, blend=0.03, noise=0.004, tris=True)
+    hme = high.data
+    low = bpy.data.objects.new("Body_low", hme.copy())
+    bpy.context.scene.collection.objects.link(low)
+    retopo._retopo_part(low, 24000, "quadriflow", {"symmetry_x": False, "preserve_hard_edges": False})
+    lo = low.data
+    tree = density.source_tree(hme)
+    for v in lo.vertices:
+        v.co = tree.find_nearest(v.co)[0]
+    lo.update()
+    density.write_fit_src(lo, density.FIT_WHOLE)
+    high.name = "Body"
+    for ob, role in ((low, "low"), (high, "high")):
+        ob["forge_role"], ob["forge_part"] = role, "Body"
+    assert len(hme.vertices) > 60000 and len(lo.polygons) > 20000
+    F.make_base(low)
+    bm = _edit(low)
+    geo = F.Geo(bm)
+    tg = F.Target.for_low(low, high)
+    tg.tree_for(density.FIT_WHOLE)
+    F.base_geo(low)
+    t = time.process_time()
+    F.diagnose(geo, None, tg)
+    part = time.process_time() - t
+    C = np.array([geo.co[list(f)].mean(axis=0) for f in geo.faces])
+    f0 = int(np.argmin(np.linalg.norm(C - geo.co[np.argmax(geo.co[:, 2])], axis=1)))
+    p = F.patches(geo, seeds=list(np.argsort(np.linalg.norm(C - C[f0], axis=1))[:220]), grow=1)[0]
+    assert 200 <= len(p.faces) <= 320, len(p.faces)
+    loc = tg.local(geo.co[F.patch_verts(geo, p.verts)], F.CROP * p.e_loc)
+    fix = []
+    for _k in range(2):
+        t = time.process_time()
+        v = F.run_fix(low, p, loc, _snap, goal=F.Goal("none"))
+        fix.append(time.process_time() - t)
+        assert v.ok, v
+        F.undo_last(low)
+    _object_mode()
+    # (design 12: Find problems about 10 s on the bull, one fix under 0.5 s; measured here about
+    # 4 s and 0.45 s, against 20 s and 1.0 s before the lookups were batched and cached)
+    assert part < 10.0 and min(fix) < 0.75, (part, fix)
+
+
+# ----------------------------------------------------------------------------- the same everywhere
+
+def _run_record(scale: float) -> dict:
+    """Findings and gate decisions on the sphere (each defect put in, in turn) and the crease
+    plate, at one scale; ids and kinds only (the measures scale with the model)."""
+    import bodies
+    from forge_bpy import fixkit as F
+    out = {}
+    at = (-0.35, -0.85, 0.35)
+    for kind in ("dent", "fold", "needle", "density jump", "flat corner"):
+        low, high = bodies.sphere_pair(scale)
+        tg = F.Target.for_low(low, high)
+        F.make_base(low)
+        inject(low, kind, tuple(scale * x for x in at))
+        geo = _geo(low)
+        p = F.patches(geo, seeds=[_nearest_face(geo, tuple(scale * x for x in at))], grow=2)[0]
+        rec = {"patch": [p.faces, p.inner, p.border], "found": _summary(F.diagnose(geo, p, tg))}
+        bm = _edit(low)
+        v = F.run_fix(low, p, tg, _snap)
+        rec["verdict"] = [v.ok, v.failed]
+        rec["hash_changed"] = F.bm_hash(bmesh.from_edit_mesh(low.data)) != F.bm_hash(bm) if not v.ok else True
+        _object_mode()
+        out[kind] = rec
+    low, high = bodies.crease_plate(scale=scale, theta=30.0)
+    tg = F.Target.for_low(low, high)
+    geo = _geo(low)
+    inner = [i for i, f in enumerate(geo.faces) if np.abs(geo.co[list(f)][:, :2]).max() < 0.75 * scale]
+    p = F.patches(geo, seeds=inner, grow=0, cap=1.0)[0]
+    out["crease"] = _summary(F.diagnose(geo, p, tg))
+    return json.loads(json.dumps(out))
+
+
+def test_same_answers_at_any_scale_and_in_a_fresh_process():
+    first = _run_record(1.0)
+    assert first["dent"]["found"] and first["crease"], first
+    for scale in (0.01, 100.0):
+        other = _run_record(scale)
+        assert other == first, (scale, other, first)
+    env = {**os.environ, "PYTHONHASHSEED": "4242"}
+    child = subprocess.run([sys.executable, str(Path(__file__).resolve())], env=env, capture_output=True,
+                           text=True, timeout=600, check=False)
+    line = next((ln for ln in child.stdout.splitlines() if ln.startswith(MARK)), None)
+    assert line is not None, child.stdout[-2000:] + child.stderr[-2000:]
+    assert json.loads(line[len(MARK):]) == first
+
+
+def test_compare_with_original_works_in_edit_mode():
+    """The Step 4 button Compare with original does not leave Edit Mode (a spot is being fixed)."""
+    import bodies
+    import forge_send as FS
+    FS.register()
+    try:
+        from forge_send import geometry as G
+        low, high = bodies.sphere_pair()
+        col = bpy.data.collections.new(G.PARTS_COLLECTION)
+        bpy.context.scene.collection.children.link(col)
+        col.objects.link(high)
+        high.hide_set(True)
+        _edit(low)
+        assert bpy.ops.forge.step(action="retopo_compare") == {"FINISHED"}
+        assert low.mode == "EDIT" and not high.hide_get() and high.location.x > 0
+        assert bpy.ops.forge.step(action="retopo_compare") == {"FINISHED"}
+        assert low.mode == "EDIT" and high.hide_get()
+        _object_mode()
+    finally:
+        FS.unregister()
+
+
+if __name__ == "__main__":
+    print(MARK + json.dumps(_run_record(1.0)))
