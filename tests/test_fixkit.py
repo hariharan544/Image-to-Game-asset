@@ -766,8 +766,8 @@ def _move_tool(moves: dict):
 
 def test_gate_compares_each_face_with_itself_and_sees_caved_in_faces():
     """A move-only fix changes faces without changing their points: the gate still knows each
-    face (forge_was) and compares its area with its own before - a face shrunk to 0.29 of its
-    area (convex, square corners, no other gate touched) is refused by G6. A corner pushed past
+    face (forge_was) and compares its area with its own before (and the local quad's) - a face
+    shrunk to 0.29 of its area (convex, square corners, no other gate touched) is refused by G6. A corner pushed past
     the line of its neighbours caves the quad in: its corner reads over 180 degrees (signed
     against the face's normal), diagnose calls it a face caved in at a corner, and a fix that
     makes one - while it fixes a long face - is refused. Both leave the mesh bit for bit."""
@@ -814,7 +814,9 @@ def test_gate_compares_each_face_with_itself_and_sees_caved_in_faces():
     v = F.run_fix(low, p, tg, tool, goal=F.Goal("auto"))
     assert not v.ok and "G6" in v.failed, v
     assert v.measures["shape"]["after"]["caved"] == 1 and v.measures["shape"]["before"]["caved"] == 0
-    assert v.measures["area_smallest"] < F.AREA_FLOOR
+    # (its area: 0.32 of the local quad's - the long face it was is larger than a quad, and a face
+    # coming back from stretched is no sliver; the caved-in corner is what refuses it)
+    assert v.measures["area_smallest"] < 0.5
     assert F.bm_hash(bmesh.from_edit_mesh(low.data)) == h0
     _object_mode()
     # the dart as a mesh: its corner reads over 180, and diagnose names it
