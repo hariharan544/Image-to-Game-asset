@@ -364,10 +364,12 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                 p["forge_plan"] = plan
             return plan
         first_plan = "forge_plan_mirror" not in me
-        J = _mod("joints").estimate(p)
-        apps = _mod("appendages").from_object(p, J)
         arr = parts_mod.MeshArrays(me)
         arr.to_world(np.array(p.matrix_world))   # the same space the parts were measured in
+        # the limb ends a cut may never take, worked out once for every region of this plan
+        terms = _mod("rings").limb_ends(arr)
+        J = _mod("joints").estimate(p)
+        apps = _mod("appendages").from_object(p, J, terminals=terms)
         ids = np.zeros(len(me.vertices), np.int32)
         names: dict = {}                         # part id -> its name (the panel names it so)
         k = 0
@@ -375,6 +377,12 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
         blocked: list = []
         guard = _mod("limb_guard").Guard(arr=arr)    # measured once, asked for every region
         found = np.zeros(len(me.vertices), bool)     # every region the finder reported
+        rm: list = []
+
+        def twin_root(ring) -> bool:
+            if not rm:                          # (the ring mesh: once, when first needed)
+                rm.append(_mod("rings").Mesh.of(arr))
+            return parts_mod.twin_root(rm[0], ring)
         for a in apps:
             m = np.zeros(len(me.vertices), bool)
             m[a["vert_idx"]] = True
@@ -405,6 +413,11 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                 # would copy or delete it, so this body must not be mirrored
                 blocked.append((a["name"], m))
                 out[a["name"]] = "with the body (no clean cut): body NOT mirrored"
+            elif a.get("thin") and not twin and a["kind"] not in ("ear", "horn") and twin_root(a.get("ring")):
+                # one of a pair whose twin no longer matches it (an arm bent at the elbow, or
+                # holding a sword): a limb, never cut at its root; mirroring would change it
+                blocked.append((a["name"], m))
+                out[a["name"]] = "with the body (one of a pair, its twin differs): body NOT mirrored"
             elif a.get("thin") and not twin and a["kind"] not in ("ear", "horn"):
                 k += 1
                 ids[m & (ids == 0)] = k
@@ -416,7 +429,10 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                 out[a["name"]] = "with the body"
         if mirror and dens.straddles_middle(me):
             rep: list = []
-            extra = parts_mod.one_sided_parts(me, taken=ids, arr=arr, report=rep)
+            # a part whose cut was refused above is not cut again when found a second time
+            # (grown wider by the mirror test: the hand with the sword)
+            extra = parts_mod.one_sided_parts(me, taken=ids, arr=arr, report=rep, terminals=terms,
+                                              refused=[m for _name, m in blocked if m is not None])
             for kk in [int(x) for x in np.unique(extra) if x > 0]:
                 m = extra == kk
                 name = next((a["name"] for a, am in regions if (am & m).sum() > 0.3 * m.sum()), f"part_{kk}")
@@ -443,18 +459,10 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
         elif "forge_onesided_planned" in me:
             del me["forge_onesided_planned"]
         me["forge_plan_mirror"] = mirror
-        # a part the bone-based finder could not cut, but the one-sided cut took after all,
-        # blocks nothing: it is cut (found twice - by the skeleton and by the mirror test)
-        still = []
-        for name, m in blocked:
-            if m is not None and (ids[m] > 0).mean() > 0.6:
-                if str(out.get(name, "")).startswith("with the body"):
-                    out[name] = "separate: one-sided, kept as it is when mirroring"
-                elif str(out.get(name, "")).startswith(IGNORED):
-                    out[name] = str(out[name]).replace(": body NOT mirrored", "")
-                continue
-            still.append(name)
-        blocked = still
+        # (a part whose cut was refused - by the cut check or by the limb guard - stays refused:
+        # the mirror test does not cut it again when it finds it a second time, so it keeps
+        # blocking the mirror)
+        blocked = [name for name, _m in blocked]
         if mirror and blocked:
             me["forge_mirror_blocked"] = ", ".join(blocked)[:120]
         elif "forge_mirror_blocked" in me:

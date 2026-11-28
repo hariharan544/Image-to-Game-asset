@@ -271,26 +271,16 @@ def _star_radial(loop, out, radial: dict, rounds: int = 400) -> dict | None:
     """The loop's offsets from the axis, smoothed along the loop until the loop goes round the
     axis once, always the same way (star-shaped: a fan from the axis then never folds).
     None when it never does (the loop does not go round the axis)."""
-    import math
+    from .rings import star_offsets               # (the cut verdict reads rings with the same test)
     if len(loop) < 3:
         return None
     e1 = out.orthogonal().normalized()
     e2 = out.cross(e1)
     r = np.array([[radial[v].dot(e1), radial[v].dot(e2)] for v in loop])
-
-    def star(a) -> bool:
-        th = np.arctan2(a[:, 1], a[:, 0])
-        d = np.diff(np.append(th, th[0]))
-        d = (d + math.pi) % (2 * math.pi) - math.pi
-        return bool((np.all(d > 0) or np.all(d < 0)) and abs(abs(d.sum()) - 2 * math.pi) < 1e-3
-                    and np.all(np.linalg.norm(a, axis=1) > 1e-12))
-    for _ in range(rounds):
-        if star(r):
-            break
-        r = 0.5 * r + 0.25 * (np.roll(r, 1, axis=0) + np.roll(r, -1, axis=0))
-    else:
+    got = star_offsets(r, rounds)
+    if got is None:
         return None
-    return {v: e1 * float(x) + e2 * float(y) for v, (x, y) in zip(loop, r)}
+    return {v: e1 * float(x) + e2 * float(y) for v, (x, y) in zip(loop, got[0])}
 
 
 def _plug(bm, open_edges, depth: float = 1.0, width: float = 1.0, level: float | None = None):

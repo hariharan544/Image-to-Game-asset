@@ -412,23 +412,25 @@ def test_mirror_plane_is_measured_from_the_shape_not_the_box():
 
 
 LONG = [(0, 0.0, 0.97), (0, 0.12, 0.95), (0.0, 0.22, 0.80), (0.0, 0.27, 0.55), (0.0, 0.28, 0.30),
-        (0.05, 0.28, 0.12), (0.25, 0.27, 0.08), (0.45, 0.25, 0.10)]
+        (0.05, 0.28, 0.12), (0.25, 0.27, 0.08), (0.45, 0.25, 0.10)]       # (its curl rests on the ground)
+LONG_UP = [(x, y, z + 0.06 if z < 0.5 else z) for x, y, z in LONG]         # (its curl just off the ground)
 
 
 @pytest.mark.parametrize("kind", ["long", "thick", "big"])
 def test_hard_one_sided_tails_are_still_cut_at_the_root(kind):
     """Review cases: a tail hanging far before it curls (its fragment is far from the rump),
     a thick tail next to legs about as thick, a tail with a big share of the vertices: each is
-    cut at the rump, and mirroring from either side leaves no copy and loses nothing."""
+    cut at the rump, and mirroring from either side leaves no copy and loses nothing. (Their
+    curls hang just off the ground: one resting on it is not cut, see the next test.)"""
     import numpy as np
     from mathutils import Vector
 
     import bodies
     from forge_bpy import density, parts, rescue
-    path = LONG if kind == "long" else None
+    path = LONG_UP if kind == "long" else None
     r = {"long": 0.022, "thick": 0.035, "big": 0.03}[kind]
     if kind == "big":
-        path = LONG + [(0.62, 0.30, 0.20), (0.75, 0.38, 0.35)]
+        path = LONG_UP + [(0.62, 0.30, 0.20), (0.75, 0.38, 0.35)]
     body, P = bodies.curled_tail(1.0, r=r, path=path)
     me = body.data
     co = bodies.coords(me)
@@ -610,25 +612,52 @@ def test_ragged_cut_borders_are_closed_on_the_first_attempt():
         rescue._rim_cut = real
 
 
-def test_a_part_the_one_sided_cut_takes_does_not_block_the_mirror(monkeypatch):
-    """On the director's bull the skeleton-based finder could not cut the tail ('extra_l')
-    while the one-sided cut took it: the first verdict blocked the mirror anyway."""
+def test_a_tail_resting_on_the_ground_is_not_cut():
+    """The long tail whose curl rests on the ground: the cut would reach the ground, which the
+    verdict cannot tell from a leg (the limb guard's ground contacts, or its stand-in, the
+    ground band, while the guard is not there), so it is kept: 'it takes part of the body
+    itself' (fail toward less change)."""
+    from forge_bpy import parts, rings
+
+    import bodies
+    body, _P = bodies.curled_tail(1.0, r=0.022, path=LONG)
+    try:
+        rep = []
+        ids = parts.one_sided_parts(body.data, report=rep)
+        assert ids.max() == 0, rep
+        assert [w for k, _c, w in rep if k == "kept"] == [rings.WHY_CORE], rep
+    finally:
+        bpy.ops.wm.read_homefile(use_empty=True)
+
+
+def test_a_part_whose_cut_was_refused_is_not_cut_when_found_again(monkeypatch):
+    """A part the skeleton-based finder found and whose cut the verdict refused is not cut when
+    the mirror test finds it a second time (as a wider region grown from it, it took the hand
+    with a sword): the body is not mirrored, and the part has one row - its own. Without the
+    stand-in refusal, the real finders cut the curled tail at its root and the mirror goes on
+    (the director's bull: the skeleton-based finder's region now passes the verdict itself)."""
     import numpy as np
 
     import bodies
-    from forge_bpy import appendages
+    from forge_bpy import appendages, density
     body, P = bodies.curled_tail(1.0)
     S = _as_forge_body(body)
-    co = bodies.coords(body.data)
-    al = np.array([bodies.arc(P, c) for c in co])
-    tail = np.nonzero((al[:, 0] < 0.06) & (al[:, 1] > 0.2))[0]
-    fake = [{"name": "extra_l", "kind": "extra", "thin": True, "cut_ok": False, "vert_idx": tail,
-             "width": 0.04, "thickness": 0.04, "chain": [(0, 0, 0)] * 6, "verts": len(tail)}]
-    monkeypatch.setattr(appendages, "from_object", lambda *a, **k: fake)
     try:
         plan = S.plan_parts(recompute=True, side="left")
         assert "forge_mirror_blocked" not in body.data, body.data.get("forge_mirror_blocked")
-        assert plan["extra_l"].startswith("separate"), plan
+        assert plan["tail"].startswith("separate"), plan
+        co = bodies.coords(body.data)
+        al = np.array([bodies.arc(P, c) for c in co])
+        tail = np.nonzero((al[:, 0] < 0.06) & (al[:, 1] > 0.2))[0]
+        fake = [{"name": "extra_l", "kind": "extra", "thin": True, "cut_ok": False, "vert_idx": tail,
+                 "width": 0.04, "thickness": 0.04, "chain": [(0, 0, 0)] * 6, "verts": len(tail)}]
+        monkeypatch.setattr(appendages, "from_object", lambda *a, **k: fake)
+        plan = S.plan_parts(recompute=True, side="left")
+        assert body.data.get("forge_mirror_blocked") == "extra_l", body.data.get("forge_mirror_blocked")
+        assert plan["extra_l"].startswith("with the body (no clean cut)"), plan
+        assert not [k for k in plan if k.startswith("one-sided")], plan
+        ids = density.read_split(body.data)
+        assert ids is None or not (ids > 0).any()
     finally:
         bpy.ops.wm.read_homefile(use_empty=True)
 
@@ -655,6 +684,25 @@ def _tree(me):
     return BVHTree.FromPolygons([v.co.copy() for v in me.vertices], [tuple(p.vertices) for p in me.polygons])
 
 
+def _cut_where_grown(find):
+    """find() with every part the verdict lets through cut on the ring where the grow step
+    found it, not moved to the fold: the ragged cases rag that ring (a ring already in the
+    fold, ragged six rings either way, runs into the rump, where no plug can be made)."""
+    from forge_bpy import rings
+    real = rings.verdict
+
+    def where_grown(me, region, *a, **k):
+        v = real(me, region, *a, **k)
+        if v["kind"] in rings.CUTTABLE:
+            v["region"] = rings._mask(region, len(v["region"]))
+        return v
+    rings.verdict = where_grown
+    try:
+        return find()
+    finally:
+        rings.verdict = real
+
+
 def _plug_case(case):
     """(mesh, split ids) for the plug cases of the review: curled tails on the round rump,
     ragged cut borders, the bull's thick tail, faces wound inward, a thick tail on a narrow
@@ -671,9 +719,11 @@ def _plug_case(case):
     else:
         ob = bodies.curled_tail(1.0, r=0.022 if case.startswith("curl22") else 0.035)[0]
     me = ob.data
-    ids = parts.one_sided_parts(me)                 # (found before the faces are turned)
     if "ragged" in case:
+        ids = _cut_where_grown(lambda: parts.one_sided_parts(me))
         ids = bodies.ragged(me, ids, 1, int(case.split("ragged")[1][0]))
+    else:
+        ids = parts.one_sided_parts(me)             # (found before the faces are turned)
     if case.endswith("inward"):
         bm = bmesh.new()
         bm.from_mesh(me)
@@ -830,7 +880,10 @@ def test_a_part_whose_root_runs_along_the_body_stays_with_it(pose):
     """A tail lying along the back as it leaves the body (graze), or leaving it sideways along
     the rump (side): its cut ring runs up and down the body so far that every plug folds back
     into the tail. It is not cut (kept with the body, and said why) instead of being attached
-    as a crumpled, overlapping root (measured before: 61-104 faces facing the wrong way)."""
+    as a crumpled, overlapping root (measured before: 61-104 faces facing the wrong way).
+    The cut verdict (rings.verdict) refuses it in the plan, on its ring moved to the fold: the
+    part leaves the ring along the body. Was: the plan cut it and split_off refused; split_off
+    still refuses the region the tail grew to."""
     import numpy as np
 
     import bodies
@@ -840,8 +893,16 @@ def test_a_part_whose_root_runs_along_the_body_stays_with_it(pose):
             "side": [(0, 0.0, 0.97), (0.04, 0.08, 0.97), (0.15, 0.09, 0.97), (0.3, 0.08, 0.95), (0.4, 0.05, 0.95)]}[pose]
     ob = bodies.curled_tail(1.0, r=0.035, path=path)[0]
     me = ob.data
-    ids = (parts.one_sided_parts(me) == 1).astype(np.int32)
-    assert ids.any()
+    rep: list = []
+    why = "its root lies along the body"
+    assert not parts.one_sided_parts(me, report=rep).any()
+    assert [(kind, w) for kind, _c, w in rep] == [("kept", why)], rep
+    # the region the cut would take (grown to its neck from the same seed): split_off agrees
+    arr = parts.MeshArrays(me)
+    far = parts.mirror_far(arr.co, 0.012 * arr.size)
+    grown = parts.neck_region(arr, far & (np.abs(arr.co[:, 0]) > 0.02), body=~far)
+    assert grown is not None and not grown["ok"] and grown["why"] == why
+    ids = grown["mask"].astype(np.int32)
     body = me.copy()
     report: list = []
     assert rescue.split_off(body, ids, report) == []

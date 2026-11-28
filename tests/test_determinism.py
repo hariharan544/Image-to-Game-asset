@@ -154,7 +154,11 @@ def test_the_runs_cut_and_mirror_something(runs):
     first = runs[0]
     assert any(first[n][s]["pieces"] for n in NAMES for s in SIDES)
     assert any(first[n][s]["mirrored"] for n in NAMES for s in SIDES)
-    assert any(first[n][s]["refused"] for n in NAMES for s in SIDES)
+    # a part that cannot be cut: refused by split_off, or (now that the cut verdict reads its
+    # ring in the plan, rings.verdict) kept with the body by the plan itself
+    assert any(first[n][s]["refused"] or any("no clean cut" in str(v) or "not cut" in str(v)
+                                             for _k, v in first[n][s]["plan"])
+               for n in NAMES for s in SIDES)
 
 
 def _mesh(verts, faces, name="fp"):

@@ -1323,11 +1323,15 @@ CHIBI = {"pelvis": ((0, 0, 0.47), (0.14, 0.11, 0.09)), "torso": ((0, 0, 0.62), (
 
 
 def humanoid_base(k: Kit, P: dict | None = None, head=None, head_c=None, legs: bool = True,
-                  arm_dz: float = 0.0, raised: str = "l") -> None:
+                  arm_dz: float = 0.0, raised: str = "l", elbow: float = 0.0, bent: str = "r",
+                  elbow_dir: str = "up") -> None:
     """A plain T-pose humanoid (ADULT: 1.8 m; CHIBI: a big head): trunk + head in "body", arms
     and legs as limbs; anchors for the parts and a skeleton. arm_dz: the `raised` arm turns up
     about its shoulder until its wrist is that much higher (m): both arms are then a posed pair
-    (same shape, another pose), and the joints, bones and anchors of that arm turn with it."""
+    (same shape, another pose), and the joints, bones and anchors of that arm turn with it.
+    elbow: the `bent` arm's forearm and hand turn this many degrees at the elbow, up (+Z) or
+    forward (-Y) as elbow_dir says (a held weapon's pose); what the hand holds turns with it
+    when it points along the arm ("out")."""
     P = dict(P or ADULT)
     if head is not None:
         P["head"] = head
@@ -1364,6 +1368,26 @@ def humanoid_base(k: Kit, P: dict | None = None, head=None, head_c=None, legs: b
             return tuple(map(float, p))
         R, c = T
         return tuple(map(float, c + R @ (np.asarray(p, float) - c)))
+
+    def elbow_of(s, x):
+        """(rotation, pivot) of a forearm bent at the elbow; None for a straight one."""
+        if not elbow or s != bent:
+            return None
+        return _rot("y" if elbow_dir == "up" else "z", -math.radians(elbow) * x), np.array([ax[1] * x, 0.0, sz])
+
+    def fore(p, s, x) -> tuple:
+        """A point of the forearm or the hand: bent at the elbow, then turned with the arm."""
+        E = elbow_of(s, x)
+        if E is None:
+            return turn(p, s, x)
+        R, c = E
+        return turn(c + R @ (np.asarray(p, float) - c), s, x)
+
+    def hand_rot(s, x):
+        T, E = turn_of(s, x), elbow_of(s, x)
+        if E is None:
+            return None if T is None else T[0]
+        return E[0] if T is None else T[0] @ E[0]
     k.anchor.update({"head": (np.asarray(hc, float), np.asarray(hr, float)), "front": np.array([0, -1.0, 0]),
                      "back": {"axis": 1, "sign": 1.0, "n": np.array([0, 1.0, 0]), "a": np.array([0, 0, 1.0]),
                               "along_axis": 2, "along_sign": 1.0, "t": (pc[2] + 0.03, sz + 0.07)},
@@ -1371,14 +1395,13 @@ def humanoid_base(k: Kit, P: dict | None = None, head=None, head_c=None, legs: b
                      "rump": lambda x, z=pc[2] + 0.01: np.array([x, k.surface(1, 1.0, x, z), z]),
                      "shoulder": {}, "arm": {}, "hand": {}, "leg": {}, "P": P})
     for x, s in ((1, "l"), (-1, "r")):
-        T = turn_of(s, x)
-        arm = [turn(p, s, x) for p in ((ax[0] * x, 0, sz), (ax[1] * x, 0, sz), (ax[2] * x, 0, sz))]
+        arm = [turn((ax[0] * x, 0, sz), s, x), turn((ax[1] * x, 0, sz), s, x), fore((ax[2] * x, 0, sz), s, x)]
         k.path(f"arm_{s}", arm, list(ar))
-        hcen = turn((hx * x, -0.005, sz), s, x)
-        k.ball(f"arm_{s}", hcen, 1.0, hd, rot=None if T is None else T[0])
-        tip = turn((hand_tip * x, -0.005, sz), s, x)
+        hcen = fore((hx * x, -0.005, sz), s, x)
+        k.ball(f"arm_{s}", hcen, 1.0, hd, rot=hand_rot(s, x))
+        tip = fore((hand_tip * x, -0.005, sz), s, x)
         k.limb(f"arm_{s}", "arm", s, tip, arm + [tip], parent=f"clavicle_{s}",
-               symmetry="pair_posed" if arm_dz else "pair")
+               symmetry="pair_posed" if arm_dz or elbow else "pair")
         k.anchor["shoulder"][s] = (np.array([sx * x, 0, sz]), P["sh_r"])
         k.anchor["arm"][s] = ([np.asarray(p, float) for p in arm], list(ar))
         k.anchor["hand"][s] = (np.asarray(hcen, float), np.asarray(hd, float), np.asarray(tip, float))
@@ -1399,8 +1422,8 @@ def humanoid_base(k: Kit, P: dict | None = None, head=None, head_c=None, legs: b
     for x, s in ((1, "l"), (-1, "r")):
         k.joints.update({f"shoulder_{s}": turn(((ax[0] + 0.02) * x, 0, sz), s, x),
                          f"elbow_{s}": turn((ax[1] * x, 0, sz), s, x),
-                         f"wrist_{s}": turn((ax[2] * x, 0, sz), s, x),
-                         f"hand_{s}": turn((hand_tip * x, -0.005, sz), s, x)})
+                         f"wrist_{s}": fore((ax[2] * x, 0, sz), s, x),
+                         f"hand_{s}": fore((hand_tip * x, -0.005, sz), s, x)})
         if legs:
             lx, lz = P["leg_x"], P["leg_z"]
             k.joints.update({f"hip_{s}": (lx[0] * x, 0, lz[0] - 0.05), f"knee_{s}": (lx[1] * x, 0, lz[1]),
@@ -1414,8 +1437,8 @@ def humanoid_base(k: Kit, P: dict | None = None, head=None, head_c=None, legs: b
     for x, s in ((1, "l"), (-1, "r")):
         k.bones.update({f"clavicle_{s}": ((0.02 * x, 0, sz + 0.01), (sx * x, 0, sz)),
                         f"upperarm_{s}": (turn((sx * x, 0, sz), s, x), turn((ax[1] * x, 0, sz), s, x)),
-                        f"forearm_{s}": (turn((ax[1] * x, 0, sz), s, x), turn((ax[2] * x, 0, sz), s, x)),
-                        f"hand_{s}": (turn((ax[2] * x, 0, sz), s, x), turn((hand_tip * x, -0.005, sz), s, x))})
+                        f"forearm_{s}": (turn((ax[1] * x, 0, sz), s, x), fore((ax[2] * x, 0, sz), s, x)),
+                        f"hand_{s}": (fore((ax[2] * x, 0, sz), s, x), fore((hand_tip * x, -0.005, sz), s, x))})
         if legs:
             lx, lz = P["leg_x"], P["leg_z"]
             fc, fr = P["foot"]
@@ -2015,17 +2038,24 @@ def extra_arms(k: Kit, drop: float = 0.17, reach: float = 0.92, name: str = "arm
                     path=[tuple(root)] + arm[1:] + [tip], group=name, shape=(drop, reach))
 
 
-def weapon(k: Kit, side: str = "r", point: str = "out", length: float = 0.75, name: str = "sword") -> None:
+def weapon(k: Kit, side: str = "r", point: str = "out", length: float = 0.75, name: str = "sword",
+           through: bool = False) -> None:
     """A sword fused into the hand (humanoid): grip through the fist, guard, blade. point "out"
-    (along the arm: it moves the T-pose hand extent), "up", "down" or "forward"."""
+    (along the arm: it moves the T-pose hand extent), "up", "down" or "forward". through: the
+    grip runs on out of the other side of the fist to a pommel, so the sword passes through
+    the hand (off: the grip ends inside the fist; meant for "up", "down" and "forward": pointing
+    out, the other side of the fist is the wrist)."""
     x = 1 if side == "l" else -1
     nm = f"{name}_{side}"
-    hc, hd, _tip = k.anchor["hand"][side]
-    d = {"out": np.array([x, 0, 0.0]), "up": np.array([0, 0, 1.0]), "down": np.array([0, 0, -1.0]),
-         "forward": np.array([0, -1.0, 0])}[point]
+    hc, hd, tip = k.anchor["hand"][side]
+    d = {"out": _unit(np.asarray(tip, float) - hc), "up": np.array([0, 0, 1.0]), "down": np.array([0, 0, -1.0]),
+         "forward": np.array([0, -1.0, 0])}[point]                       # (out: along the forearm)
     w = np.array([0, 0, 1.0]) if point in ("out", "forward") else np.array([0, -1.0, 0])
     nrm = _unit(np.cross(d, w))
     k.tube(nm, hc, hc + d * 0.10, 0.017)                                 # grip (out of the fist on one side)
+    if through:                                                          # ... and out of the other, to a pommel
+        k.tube(nm, hc - d * 0.09, hc, 0.017)
+        k.ball(nm, hc - d * 0.095, 1.0, (0.026, 0.026, 0.026))
     k.ball(nm, hc + d * 0.11, 1.0, (0.085, 0.013, 0.018), rot=np.stack([w, d, nrm], axis=1))   # guard
     s0, s1 = 0.12, 0.12 + length
     outline = [(s0, -0.026), (s1 - 0.07, -0.024), (s1, 0.0), (s1 - 0.07, 0.024), (s0, 0.026)]
@@ -2238,11 +2268,13 @@ TAIL_PATHS = {   # (out from the middle, back, down) from a point inside the rum
 
 
 def tail(k: Kit, side: str = "c", style: str = "hang", r: float = 0.035, length: float = 1.0, sway: float = 0.0,
-         turns: float = 1.25, name: str = "tail") -> None:
+         turns: float = 1.25, name: str = "tail", root_r: float = 1.05) -> None:
     """A tail from the rump (any base with a rump): style "hang" (out behind then down), "out"
     (out to its side and down), "long" (a dragon's), "curl" (a helix spiral to its side). side
     "c" on the centre line (sway: how far its tip drifts to +X: then not its own mirror image),
-    "l"/"r" beside the middle (two tails)."""
+    "l"/"r" beside the middle (two tails). root_r: its radius where it leaves the rump, in tail
+    radii (a lizard's tail leaves the body nearly as thick as the body's end and narrows along
+    its length: the body tapers into it, with no fold at its root)."""
     sgn = -1.0 if side == "r" else 1.0
     x0 = 0.0 if side == "c" else 0.05 * sgn
     B, D = k.anchor["tail_frame"]
@@ -2263,7 +2295,7 @@ def tail(k: Kit, side: str = "c", style: str = "hang", r: float = 0.035, length:
     if sway:
         f = _arc_params(pts) ** 2
         pts[:, 0] += sway * f
-    radii = list(np.linspace(1.05, 0.42 if style != "hang" else 0.46, len(pts)) * r)
+    radii = list(np.linspace(root_r, 0.42 if style != "hang" else 0.46, len(pts)) * r)
     pts = k.path(name, pts, radii, seg=12 if style == "curl" else 16, smooth=style != "curl")
     root = k.root_of(name, pts, hint=k.exit_point(pts))
     sym = None if side != "c" else ("centre_asym" if abs(sway) > 1e-9 else "centre")
@@ -2437,19 +2469,29 @@ def horns_asym(voxel: float = 0.008, scale: float = 1.0, shells: int = 0, stub: 
 
 
 def quadruped(voxel: float = 0.008, scale: float = 1.0, shells: int = 0, tail: bool = True, ears: bool = True,
-              leg_r: float = 0.06, sway: float = 0.05, reset: bool = True, **opts):
+              leg_r: float = 0.06, sway: float = 0.05, reset: bool = True, tail_root: float = 0.0,
+              tail_style: str = "hang", **opts):
     """11. A quadruped on all fours: four legs, neck forward, a tail swaying a little to +X
-    (sway 0: straight), small ears. No arms, no T-pose."""
-    parts = ([("ears", {})] if ears else []) + ([("tail", {"style": "hang", "sway": sway})] if tail else [])
+    (sway 0: straight), small ears. No arms, no T-pose. tail_root (off by default): the tail
+    leaves the rump that many tail radii thick and narrows along its length (a lizard's: the body
+    tapers into it); tail_style: its path (tail(): "hang", "out", "long")."""
+    tkw = {"style": tail_style, "sway": sway, **({"root_r": tail_root} if tail_root else {})}
+    parts = ([("ears", {})] if ears else []) + ([("tail", tkw)] if tail else [])
     return compose("quadruped", "quadruped", parts, voxel, scale, shells, reset, base_kw={"leg_r": leg_r},
                    notes="Four legs, head forward: limbs are legs (4), the tail the only chain behind.", **opts)
 
 
 def weapon_in_hand(voxel: float = 0.008, scale: float = 1.0, shells: int = 0, side: str = "r", point: str = "out",
-                   length: float = 0.75, reset: bool = True, **opts):
-    """12. A sword fused into one hand; pointing out it moves the T-pose hand extent."""
-    return compose("weapon_in_hand", "humanoid", [("weapon", dict(side=side, point=point, length=length))],
-                   voxel, scale, shells, reset, notes="A weapon fused to a hand: a prop on the hand bone.", **opts)
+                   length: float = 0.75, reset: bool = True, through: bool = False, elbow: float = 0.0,
+                   elbow_dir: str = "up", **opts):
+    """12. A sword fused into one hand; pointing out it moves the T-pose hand extent. through:
+    its grip passes through the fist to a pommel on the other side. elbow: the arm that holds
+    it is bent this many degrees at the elbow, up or forward (elbow_dir; off by default)."""
+    return compose("weapon_in_hand", "humanoid", [("weapon", dict(side=side, point=point, length=length,
+                                                                   through=through))],
+                   voxel, scale, shells, reset,
+                   base_kw={"elbow": elbow, "bent": side, "elbow_dir": elbow_dir} if elbow else None,
+                   notes="A weapon fused to a hand: a prop on the hand bone.", **opts)
 
 
 def forearm_shield(voxel: float = 0.008, scale: float = 1.0, shells: int = 0, side: str = "l", radius: float = 0.22,
@@ -2614,12 +2656,15 @@ ZOO = {
 # ----------------------------------------------------------------------------- zoo v2: what the first zoo cannot test
 
 def humanoid_raised_arm(voxel: float = 0.008, scale: float = 1.0, shells: int = 0, arm_dz: float = 0.2,
-                        side: str = "l", reset: bool = True, **opts):
+                        side: str = "l", reset: bool = True, elbow: float = 0.0, elbow_dir: str = "up", **opts):
     """30. A plain humanoid with one arm raised (its wrist arm_dz higher than T-pose): a pair
     of the same shape in another pose, fused like every limb. Mirroring from one side may make
-    both arms match (the chosen side wins); keeping both poses is the other choice."""
+    both arms match (the chosen side wins); keeping both poses is the other choice. elbow: that
+    arm is also bent this many degrees at the elbow, up or forward (elbow_dir; off by default;
+    with arm_dz=0 a T-pose humanoid with one bent elbow)."""
     return compose("humanoid_raised_arm", "humanoid", [], voxel, scale, shells, reset,
-                   base_kw={"arm_dz": arm_dz, "raised": side},
+                   base_kw={"arm_dz": arm_dz, "raised": side,
+                            **({"elbow": elbow, "bent": side, "elbow_dir": elbow_dir} if elbow else {})},
                    notes="One raised arm: a posed pair of limbs, not a one-sided part.", **opts)
 
 
