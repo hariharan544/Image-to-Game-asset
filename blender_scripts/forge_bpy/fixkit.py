@@ -127,6 +127,12 @@ SHARP = 25.0             # deg: the original's normal turns this much across +- 
 SHARP_HALF = 1.0 / 16.0  # (the half width of the sharpness test, x e)
 SHARP_STEP = 1.0 / 40.0  # (sampled every this x e across)
 RUN = 3                  # crease points in a row, not followed, make a 'crease cut across'
+CREASE_LINE = 1.0        # x e: a crease is a line an edge loop could follow only if it runs at least one
+                         # local edge (its points' extent along the line); shorter is a dimple of the
+                         # original's own facets
+CREASE_WHERE = "strict"  # crease points are taken where Step 4's plan holds the original strictly (the
+                         # face), or everywhere when the original carries no plan ("all": everywhere)
+STRICT_BELOW = 0.999     # a strict factor under this is the plan's strict region
 BEND = 20.0              # deg: a low edge bending this much ...
 BEND_HALF = 1.0 / 8.0    # ... where the original turns less than half as much across +- e/8
 FOLD_DIHEDRAL = 100.0    # deg: a dihedral over this where the original turns less than FOLD_TURN is a fold
@@ -917,6 +923,11 @@ class _Source:
         self.lv = np.empty(len(me.loops), np.int64)
         me.loops.foreach_get("vertex_index", self.lv)
         self.split = density.read_split(me)
+        sa = me.attributes.get(density.STRICT_ATTR)
+        self.strict = None                    # Step 4's plan: where the original is held strictly (the face)
+        if sa is not None and sa.domain == "POINT" and sa.data_type == "FLOAT" and len(sa.data) == nv:
+            self.strict = np.empty(nv, np.float32)
+            sa.data.foreach_get("value", self.strict)
         self.me = me
         self.name = high.name
         self.fit_target = dict(fit_target or {})
@@ -1549,6 +1560,12 @@ class Target:
         na, nb = PN[fa], PN[fb]
         dots = np.clip((na * nb).sum(axis=1), -1.0, 1.0)
         sharp = np.flatnonzero(np.degrees(np.arccos(dots)) >= SHARP)
+        if S.strict is not None and CREASE_WHERE == "strict":
+            # where Step 4's plan holds the original strictly (the face: carve cuts its creases
+            # in, its rows measure how many it keeps); elsewhere a crease the remesher bridges
+            # goes into the detail bake's normal map, as Step 4 says
+            st = S.strict < STRICT_BELOW
+            sharp = sharp[st[ea[sharp]] & st[eb[sharp]]]
         if not len(sharp):
             return empty
         mid = 0.5 * (S.co[ea] + S.co[eb])
@@ -2048,13 +2065,14 @@ def diagnose(geo_or_bm, patch: Patch | None, target: Target, kinds=None, crease=
     if "fold" in want:
         found += _folds(geo, judged_faces, target, e)
     need_crease = want & {"crease cut across", "bend in the wrong place", "pole on a crease"}
-    cp = None
+    cp = lines = None
     if need_crease:
         cp = crease if crease is not None else _patch_creases(geo, judged_faces, target, e)
+        lines = _crease_lines(geo, judged_faces, cp, tol, e)
     if "crease cut across" in want and cp is not None:
-        found += _cut_across(geo, judged_faces, target, cp, tol, e)
+        found += _cut_across(geo, judged_faces, target, cp, tol, e, lines)
     if "bend in the wrong place" in want and cp is not None:
-        found += _wrong_bends(geo, judged_faces, target, cp, e)
+        found += _wrong_bends(geo, judged_faces, target, cp, e, lines)
     shape = _shape_faults(geo, judged_faces)
     for kind in ("needle", "long face", "flat corner"):
         if kind in want and shape[kind]:
@@ -2062,7 +2080,7 @@ def diagnose(geo_or_bm, patch: Patch | None, target: Target, kinds=None, crease=
                             lambda i, v, k=kind: _shape_words(k, len(i), any(x * FLAT > REFLEX for x in v)),
                             lambda v: 0.0, lambda v: float(max(v)))
     if "pole on a crease" in want and cp is not None:
-        found += _crease_poles(geo, judged_faces, cp, e, fs, patch)
+        found += _crease_poles(geo, judged_faces, cp, e, fs, patch, lines)
     jumps = {}
     if want & {"density jump", "painted full red"}:
         jumps = _jumps(geo, judged_faces)
@@ -2156,9 +2174,9 @@ def _patch_creases(geo: Geo, faces, target: Target, e: float) -> dict:
     face each lies on (the nearest low face within e)."""
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
-    out = {"co": [], "no": [], "dir": [], "edge": [], "face": []}
+    out = {"co": [], "no": [], "dir": [], "edge": [], "face": [], "surf": []}
     if not faces:
-        return {k: np.array(v) for k, v in out.items()}
+        return _crease_arrays(out)
     by_src: dict = {}
     for f in faces:
         by_src.setdefault(face_source(geo, f), []).append(f)
@@ -2194,9 +2212,61 @@ def _patch_creases(geo: Geo, faces, target: Target, e: float) -> dict:
             out["dir"].append(cp["dir"][i])
             out["edge"].append(cp["edge"][i] + 10 ** 12 * (src + 1))   # (chains within one source)
             out["face"].append(f)
-    return {"co": np.array(out["co"]).reshape(-1, 3), "no": np.array(out["no"]).reshape(-1, 3),
-            "dir": np.array(out["dir"]).reshape(-1, 3), "edge": np.array(out["edge"], np.int64).reshape(-1, 2),
-            "face": np.array(out["face"], np.int64)}
+            out["surf"].append(float(h[3]))                           # (how far the low's surface is)
+    return _crease_arrays(out)
+
+
+def _crease_arrays(out: dict) -> dict:
+    return {"co": np.array(out["co"], np.float64).reshape(-1, 3), "no": np.array(out["no"], np.float64).reshape(-1, 3),
+            "dir": np.array(out["dir"], np.float64).reshape(-1, 3),
+            "edge": np.array(out["edge"], np.int64).reshape(-1, 2), "face": np.array(out["face"], np.int64),
+            "surf": np.array(out["surf"], np.float64)}
+
+
+def _extent(P: np.ndarray) -> float:
+    """How far some points reach along their own main direction (a line's length; the same
+    however the line lies)."""
+    P = np.asarray(P, np.float64).reshape(-1, 3)
+    if len(P) < 2:
+        return 0.0
+    Q = P - P.mean(axis=0)
+    axis = np.linalg.svd(Q, full_matrices=False)[2][0]
+    t = Q @ axis
+    return float(t.max() - t.min())
+
+
+def _crease_lines(geo: Geo, faces, cp: dict, tol: float, e: float) -> dict:
+    """Which crease points stand for a crease the faces should show (design 4.4, calibrated on
+    Step 4's own output, X7):
+      line: points of a crease that runs at least CREASE_LINE x e (an edge loop could follow
+            it; a shorter run is a dimple of the original's own facets, below the faces' size);
+      off:  points the new mesh does not show: farther than tol from every edge of the patch
+            and from its surface (Step 4's crease_kept rule: within tol of the new mesh is kept;
+            a face passing over a crease point within tol shows it, edge or no edge);
+      cut:  off points in runs of at least RUN along the crease that themselves reach
+            CREASE_LINE x e (the faces cut across the crease, not one point of it).
+    Also 'dist' (to the nearest edge) and 'chains' (the cut runs). e: the local edge, one for
+    all points or one per point (a run is held to the median of its points')."""
+    n = len(cp["co"])
+    ee = np.broadcast_to(np.asarray(e, np.float64), (n,)) if n else np.zeros(0)
+    out = {"line": np.zeros(n, bool), "off": np.zeros(n, bool), "cut": np.zeros(n, bool),
+           "dist": np.full(n, np.inf), "chains": []}
+    if not n:
+        return out
+    E = _patch_edges(geo, list(faces) + geo.face_ring(faces, 1))
+    d = _seg_dist(cp["co"], geo.co[E[:, 0]], geo.co[E[:, 1]])
+    surf = cp.get("surf")
+    surf = d if surf is None or len(surf) != n else np.asarray(surf, np.float64)
+    out["dist"] = d
+    out["off"] = (d > tol) & (surf > tol)
+    for chain in _chains(cp["edge"], range(n)):
+        if _extent(cp["co"][chain]) >= CREASE_LINE * float(np.median(ee[chain])):
+            out["line"][chain] = True
+    for chain in _chains(cp["edge"], np.flatnonzero(out["off"] & out["line"])):
+        if len(chain) >= RUN and _extent(cp["co"][chain]) >= CREASE_LINE * float(np.median(ee[chain])):
+            out["cut"][chain] = True
+            out["chains"].append(chain)
+    return out
 
 
 def _chains(edge_pairs: np.ndarray, sel) -> list:
@@ -2230,18 +2300,17 @@ def _patch_edges(geo: Geo, faces) -> np.ndarray:
     return geo.edges[es] if es else np.zeros((0, 2), np.int64)
 
 
-def _cut_across(geo: Geo, faces, target: Target, cp: dict, tol: float, e: float) -> list:
-    """Crease points of the original on the patch farther than tol from every low edge, in runs
-    of at least RUN along the crease: big faces cut across the crease (the stepped notch)."""
+def _cut_across(geo: Geo, faces, target: Target, cp: dict, tol: float, e: float, lines: dict | None = None) -> list:
+    """Crease points of the original on the patch the new mesh does not show (farther than tol
+    from every edge and from its surface), in runs of at least RUN along a crease line that
+    reach at least CREASE_LINE x e (_crease_lines): big faces cut across the crease (the stepped
+    notch)."""
     if not len(cp["co"]):
         return []
-    E = _patch_edges(geo, faces + geo.face_ring(faces, 1))
-    d = _seg_dist(cp["co"], geo.co[E[:, 0]], geo.co[E[:, 1]])
-    off = np.flatnonzero(d > tol)
+    lines = lines if lines is not None else _crease_lines(geo, faces, cp, tol, e)
+    d = lines["dist"]
     out = []
-    for chain in _chains(cp["edge"], off):
-        if len(chain) < RUN:
-            continue
+    for chain in lines["chains"]:
         fl = sorted({int(cp["face"][i]) for i in chain})
         worst = float(d[chain].max())
         share = len(chain) / max(1, len(cp["co"]))
@@ -2252,19 +2321,24 @@ def _cut_across(geo: Geo, faces, target: Target, cp: dict, tol: float, e: float)
     return out
 
 
-def _wrong_bends(geo: Geo, faces, target: Target, cp: dict, e: float) -> list:
+def _wrong_bends(geo: Geo, faces, target: Target, cp: dict, e: float, lines: dict | None = None) -> list:
     """A low edge bending BEND degrees or more where the original turns less than half as much
-    across it, with a sharp crease of the original within one e: the faceting of a crease the
-    faces cut across. The original's turn is measured right across the edge (+- BEND_HALF x e,
-    clear of a crease beside it; _turns_across) and taken over the same span as the low's own
-    bend (between its two faces' middles): where the original curves smoothly (a horn, a limb)
-    the low bends with it at every edge and that is no fault; where it is flat across the edge,
-    the bend belongs to the crease beside it."""
+    across it, with a crease the faces cut across within one e (a point of a 'crease cut across'
+    run: _crease_lines; next to a crease the faces show, the bend is the crease's own): the
+    faceting of a crease the faces cut across. The original's turn is measured right across the
+    edge (+- BEND_HALF x e, clear of a crease beside it; _turns_across) and taken over the same
+    span as the low's own bend (between its two faces' middles): where the original curves
+    smoothly (a horn, a limb) the low bends with it at every edge and that is no fault; where it
+    is flat across the edge, the bend belongs to the crease beside it."""
     if not len(cp["co"]):
         return []
+    lines = lines if lines is not None else _crease_lines(geo, faces, cp, geo.tol, e)
+    near = np.flatnonzero(lines["cut"])
+    if not len(near):
+        return []
     from mathutils.kdtree import KDTree
-    kd = KDTree(len(cp["co"]))
-    for i, c in enumerate(cp["co"].tolist()):
+    kd = KDTree(len(near))
+    for i, c in enumerate(cp["co"][near].tolist()):
         kd.insert(c, i)
     kd.balance()
     fs = set(int(f) for f in faces)
@@ -2351,12 +2425,17 @@ def irregular(geo: Geo, v) -> bool:
     return abs(tot - 360.0) > 1e-6
 
 
-def _crease_poles(geo: Geo, faces, cp: dict, e: float, fs, patch) -> list:
+def _crease_poles(geo: Geo, faces, cp: dict, e: float, fs, patch, lines: dict | None = None) -> list:
     """An inner pole (irregular(): on quads a point of other than 4 edges) whose faces a crease
-    of the original crosses."""
+    the new mesh does not show crosses (a point of a 'crease cut across' run: _crease_lines). A
+    pole on a crease the faces do show (within tol: carve's line, an edge loop along it) shows
+    nothing wrong."""
     if not len(cp["co"]):
         return []
-    crossed = {int(f) for f in cp["face"]}
+    lines = lines if lines is not None else _crease_lines(geo, faces, cp, geo.tol, e)
+    crossed = {int(f) for f in cp["face"][lines["cut"]]}
+    if not crossed:
+        return []
     border = set()
     for f in faces:
         for v in geo.faces[f]:

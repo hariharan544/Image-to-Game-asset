@@ -509,7 +509,8 @@ def test_crease_cut_across_and_bends_in_the_wrong_place():
     geo = _geo(low)
     p = F.patches(geo, seeds=inner, grow=0, cap=1.0)[0]
     assert F.diagnose(geo, p, tg) == [], F.diagnose(geo, p, tg)
-    # a pole on the crease: one quad on the crease split along its diagonal (a point of 5 edges)
+    # a pole on the crease the faces follow (one quad on it split along its diagonal: a point of
+    # 5 edges) shows nothing wrong: the faces show the crease within tol (calibration X7)
     f0 = _nearest_face(geo, (0.25, 0.08, 0.0))
     bm = _bm_of(low)
     f = bm.faces[f0]
@@ -521,7 +522,26 @@ def test_crease_cut_across_and_bends_in_the_wrong_place():
     inner = [i for i, f in enumerate(geo.faces) if np.abs(geo.co[list(f)][:, :2]).max() < 0.75]
     p = F.patches(geo, seeds=inner, grow=0, cap=1.0)[0]
     found = F.counts(F.diagnose(geo, p, tg))
-    assert found["pole on a crease"] == 1, found
+    assert found["pole on a crease"] == 0 and sum(found.values()) == 0, found
+    # ... on a crease the faces cut across, a pole is a pole on a crease: a quad the crease run
+    # crosses split along its diagonal
+    low, high = bodies.crease_plate(theta=30.0)
+    tg = F.Target.for_low(low, high)
+    geo = _geo(low)
+    inner = [i for i, f in enumerate(geo.faces) if np.abs(geo.co[list(f)][:, :2]).max() < 0.75]
+    p = F.patches(geo, seeds=inner, grow=0, cap=1.0)[0]
+    cut = next(f for f in F.diagnose(geo, p, tg) if f.kind == "crease cut across")
+    by = geo.face_by_id()
+    f0 = next(by[k] for k in cut.faces if len(geo.faces[by[k]]) == 4 and
+              all(len(geo.vert_faces[v]) == 4 for v in geo.faces[by[k]]))
+    bm = _bm_of(low)
+    f = bm.faces[f0]
+    bmesh.utils.face_split(f, f.verts[0], f.verts[2])
+    _write(low, bm)
+    geo = _geo(low)
+    inner = [i for i, f in enumerate(geo.faces) if np.abs(geo.co[list(f)][:, :2]).max() < 0.75]
+    p = F.patches(geo, seeds=inner, grow=0, cap=1.0)[0]
+    assert F.counts(F.diagnose(geo, p, tg))["pole on a crease"] >= 1
 
 
 def test_painted_full_red_is_an_annotation_with_the_advice():
