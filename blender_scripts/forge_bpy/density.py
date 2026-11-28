@@ -694,10 +694,70 @@ def conform(low_me, src_me, max_rel: float = 0.04, relax: int = 2, tree=None, to
 
 # ----------------------------------------------------------------------------- carve creases
 
-def source_tree(src_me):
+def _all_triangles(me) -> bool:
+    if not len(me.polygons):
+        return False
+    lt = np.empty(len(me.polygons), np.int32)
+    me.polygons.foreach_get("loop_total", lt)
+    return bool((lt == 3).all())
+
+
+def source_tree(src_me, obj=None):
+    """A BVH tree of the original (its hit index names the polygon, in the mesh's own space).
+
+    Built in C with BVHTree.FromObject (several times faster than from Python lists, measured
+    about 4-7x: 0.014 s against 0.10 s on 82k triangles) when that gives the very same tree:
+    the mesh is all triangles, so the triangles are the polygons themselves, in their order, and
+    every hit (point, normal, index, distance) is bit for bit the one FromPolygons gives - a
+    polygon of more corners is split by FromPolygons and by the mesh's own triangulation along
+    different diagonals, and Step 4's fit must not change. obj: an object whose evaluated mesh
+    stands for src_me (no modifiers: the guard checks that its evaluated polygon count equals
+    the mesh's); without it the mesh is read through a temporary object that is never linked
+    (FromObject without deform needs no evaluated scene). Otherwise FromPolygons."""
     from mathutils.bvhtree import BVHTree
+    if _all_triangles(src_me):
+        tmp = None
+        try:
+            ob = obj
+            if ob is None or ob.type != "MESH" or ob.data != src_me or len(getattr(ob, "modifiers", ())):
+                ob = tmp = bpy_objects().new("forge_source_tree", src_me)
+            dg = _depsgraph()
+            if dg is not None:
+                tree = BVHTree.FromObject(ob, dg, deform=False)
+                n = _tree_faces(ob, dg)
+                if n is None or n == len(src_me.polygons):
+                    return tree
+        except (RuntimeError, ValueError, TypeError, AttributeError):
+            pass
+        finally:
+            if tmp is not None:
+                bpy_objects().remove(tmp)
     return BVHTree.FromPolygons([v.co.copy() for v in src_me.vertices],
                                 [tuple(p.vertices) for p in src_me.polygons])
+
+
+def bpy_objects():
+    import bpy
+    return bpy.data.objects
+
+
+def _depsgraph():
+    import bpy
+    try:
+        return bpy.context.view_layer.depsgraph
+    except (AttributeError, RuntimeError):
+        return None
+
+
+def _tree_faces(ob, dg) -> int | None:
+    """Polygons of the object as FromObject reads it (the guard): its own mesh for an object
+    outside the scene (never evaluated), else its evaluated mesh."""
+    try:
+        ev = ob.evaluated_get(dg)
+        me = ev.data if ev is not None and ev.type == "MESH" else None
+        return len(me.polygons) if me is not None else None
+    except (RuntimeError, ReferenceError, AttributeError):
+        return None
 
 
 def _poly_strict(src_me) -> "np.ndarray | None":
@@ -736,6 +796,39 @@ def _groove_pair(f, is_new, tree):
     return None if best is None else best[1:]
 
 
+CREASE_ATTR = "forge_crease"     # per edge of the new mesh: an edge of a crease line carve cut (or a fix tool laid)
+FIT_SRC_ATTR = "forge_fit_src"   # per vertex of the new mesh: the surface Step 4 fitted it to (see FIT_*)
+FIT_NONE = 0                     # no record (made later with no fit, or unknown): pinned, never judged
+FIT_MIRRORED = 1                 # the body made symmetric from the kept side
+FIT_WHOLE = 2                    # the whole original as it is (weld band, fallbacks, no mirror)
+FIT_PART = 3                     # 3 + k: cut-off part k, fitted to its own piece (forge_split == k)
+
+
+def write_fit_src(me, value) -> None:
+    """Record on every vertex of the new mesh (or per vertex, an array) which surface Step 4
+    fitted it to: FIT_MIRRORED, FIT_WHOLE or FIT_PART + k. Written where the fit happens;
+    bmesh appends (from_mesh), to_mesh, transform and remove_doubles keep the values."""
+    n = len(me.vertices)
+    vals = np.broadcast_to(np.asarray(value, np.int32), (n,)).astype(np.int32)
+    a = me.attributes.get(FIT_SRC_ATTR)
+    if a is not None and (a.domain != "POINT" or a.data_type != "INT"):
+        me.attributes.remove(a)
+        a = None
+    if a is None:
+        a = me.attributes.new(FIT_SRC_ATTR, "INT", "POINT")
+    if n:
+        a.data.foreach_set("value", vals)
+
+
+def read_fit_src(me) -> np.ndarray | None:
+    a = me.attributes.get(FIT_SRC_ATTR)
+    if a is None or a.domain != "POINT" or a.data_type != "INT":
+        return None
+    out = np.empty(len(me.vertices), np.int32)
+    a.data.foreach_get("value", out)
+    return out
+
+
 def carve(low_me, src_me, tree=None, tol_rel: float = 0.0012, passes: int = 2, samples: int = 5,
           max_add: float = 0.06, min_edge_rel: float = 0.0015, reach_rel: float = 0.02) -> dict:
     """Cut narrow creases (mouth line, lid crease, corner pocket) into the new mesh.
@@ -758,6 +851,10 @@ def carve(low_me, src_me, tree=None, tol_rel: float = 0.0012, passes: int = 2, s
     if not bm.verts:
         bm.free()
         return {"added": 0, "splits": 0}
+    # the edges of the crease lines cut here are marked (forge_crease): the fix tools leave
+    # them alone and do not count carve's own thin triangles along them as faults. (The layer
+    # is made before any element is held: a new layer would invalidate them.)
+    crease = bm.edges.layers.bool.get(CREASE_ATTR) or bm.edges.layers.bool.new(CREASE_ATTR)
     co = np.array([v.co[:] for v in bm.verts])
     size = float(np.linalg.norm(co.max(axis=0) - co.min(axis=0))) or 1.0
     tol, reach, min_edge = tol_rel * size, reach_rel * size, min_edge_rel * size
@@ -831,7 +928,8 @@ def carve(low_me, src_me, tree=None, tol_rel: float = 0.0012, passes: int = 2, s
             if pair is None:
                 continue
             try:
-                bmesh.utils.face_split(f, *pair)
+                _nf, loop = bmesh.utils.face_split(f, *pair)
+                loop.edge[crease] = True
             except (ValueError, RuntimeError):
                 pass
         ng = [f for f in bm.faces if len(f.verts) > 4]
@@ -1068,9 +1166,17 @@ def exact_hash(me) -> str:
     to the last bit; one coordinate a single float step off gives another hash. fingerprint is
     the comparison on a grid; this one shows drift in the last bits too, which a remesher can
     turn into a different mesh."""
+    return hash_arrays(*_mesh_arrays(me))
+
+
+def hash_arrays(co, ev, lt, lv) -> str:
+    """exact_hash of a mesh given as its arrays (_mesh_arrays' layout: coordinates float32 (n, 3),
+    edges int32 (m, 2), each face's corner count int32, the corners int32): the same arrays read
+    from an edit bmesh (fixkit.bm_arrays) give the hash of the Mesh it is written to."""
     import hashlib
     h = hashlib.sha1()
-    for a in _mesh_arrays(me):
+    for a in (np.asarray(co, np.float32).reshape(-1, 3), np.asarray(ev, np.int32).reshape(-1, 2),
+              np.asarray(lt, np.int32), np.asarray(lv, np.int32)):
         h.update(np.int64(len(a)).tobytes())         # (each array's length: no two meshes read alike)
         h.update(np.ascontiguousarray(a).tobytes())
     return h.hexdigest()
@@ -1148,8 +1254,15 @@ def fingerprint(me, ordered: bool = True) -> tuple:
     vertex is known by its place (and where points share a place, by its neighbours: see
     _vertex_names), each face by those names from its lowest corner on in its own winding, each
     edge by its two names; all of them sorted."""
+    return fingerprint_arrays(*_mesh_arrays(me), ordered=ordered)
+
+
+def fingerprint_arrays(co, ev, lt, lv, ordered: bool = True) -> tuple:
+    """fingerprint of a mesh given as its arrays (_mesh_arrays' layout; see hash_arrays)."""
     import hashlib
-    co, ev, lt, lv = _mesh_arrays(me)
+    co = np.asarray(co, np.float32).reshape(-1, 3)
+    ev = np.asarray(ev, np.int32).reshape(-1, 2)
+    lt, lv = np.asarray(lt, np.int32), np.asarray(lv, np.int32)
     nv, nf = len(co), len(lt)
     co = co.astype(np.float64)
     size = float((co.max(axis=0) - co.min(axis=0)).max()) if nv else 0.0
@@ -1177,6 +1290,14 @@ def fingerprint(me, ordered: bool = True) -> tuple:
     hf.update(b"edges")
     hf.update(pairs[np.lexsort(pairs.T[::-1])].tobytes())
     return nv, nf, hv.hexdigest(), hf.hexdigest()
+
+
+def low_fp(me) -> str:
+    """The new mesh's ordered fingerprint as one string ("vertices:faces:points:faces"): Step 4's
+    report keeps it, and later steps (UVs, bake) see a changed low by it - a fix that only moves
+    points changes it, the face count alone does not."""
+    nv, nf, hv, hf = fingerprint(me)
+    return f"{nv}:{nf}:{hv}:{hf}"
 
 
 def pick_side(me) -> str:

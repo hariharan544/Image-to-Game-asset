@@ -1617,6 +1617,15 @@ def _bridge(bm, t_full, before: int, cuts: int, rad: float = 0.0, seat: bool = T
         why = _joint_faults(bm, band, t_full, before, rad)
         if why not in ("thin faces", "off the surface"):
             break
+    # the band was laid on the uncut original: that is the surface its points were fitted to
+    # (forge_fit_src). Written here, not left to the copy: subdivide_edges gives new points a
+    # neighbour's value, which would call the band body or part
+    from .density import FIT_SRC_ATTR, FIT_WHOLE
+    fit = bm.verts.layers.int.get(FIT_SRC_ATTR)
+    if fit is not None:
+        for v in band_l:
+            if v.is_valid:
+                v[fit] = FIT_WHOLE
     return why
 
 

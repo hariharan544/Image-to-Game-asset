@@ -230,7 +230,9 @@ class FORGE_OT_step(bpy.types.Operator):
             return {"CANCELLED"}
         a = self.action
         try:
-            if context.mode != "OBJECT" and a not in ("rig_pose_stop", "colour_save", "retopo_map_paint"):
+            # (Compare with original also works in Edit Mode, while a spot is being fixed)
+            if context.mode != "OBJECT" and a not in ("rig_pose_stop", "colour_save", "retopo_map_paint",
+                                                      "retopo_compare"):
                 bpy.ops.object.mode_set(mode="OBJECT")
             getattr(self, "do_" + a)(context, st)
         except Exception as exc:                          # noqa: BLE001
@@ -427,6 +429,7 @@ class FORGE_OT_step(bpy.types.Operator):
         uvpm = S.has_addon_op("uvpackmaster4.pack")
 
         def done(st, rep):
+            rep = dict(rep or {}, low_fp=S.low_fingerprints())     # (the new meshes it was made on)
             _save_rep(st, "uv_rep", rep)
             st.uv = "review"
         run(st, S.UV_JOB, lambda: S.run_uv(int(st.tex_size), uvpm, engine=st.uv_engine,
@@ -449,6 +452,7 @@ class FORGE_OT_step(bpy.types.Operator):
         S.work_dir()                                      # asks to save first
 
         def done(st, rep):
+            rep = dict(rep or {}, low_fp=S.low_fingerprints())
             _save_rep(st, "bake_rep", rep)
             st.bake = "review"
         run(st, "baking", lambda: S.run_bake(int(st.tex_size)), done)
@@ -1591,6 +1595,10 @@ def _on_load(*_args):
     for sc in bpy.data.scenes:
         if hasattr(sc, "forge_stage") and sc.forge_stage.busy:
             sc.forge_stage.busy = ""
+    try:                                  # (the fix tools' lookups were made in the other file)
+        S._mod("fixkit").clear_cache()
+    except Exception:                     # noqa: BLE001
+        pass
 
 
 def register_handlers():
@@ -1656,7 +1664,7 @@ class FORGE_OT_uv_compare(bpy.types.Operator):
             if res.get("winner") and rep:          # the winner's UVs are on the model now
                 _start_step(st, "uv")
                 st.uv_engine = "AUTO"              # Auto = the winner, for this model
-                _save_rep(st, "uv_rep", rep)
+                _save_rep(st, "uv_rep", dict(rep, low_fp=S.low_fingerprints()))
                 st.uv = "review"
         run(st, S.UV_COMPARE_JOB, lambda: S.run_uv_compare(int(st.tex_size), uvpm, st.partuv_split), done)
         return {"FINISHED"}

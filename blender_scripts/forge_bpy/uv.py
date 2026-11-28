@@ -864,16 +864,24 @@ def _settle(held: dict, results: dict, winner: str) -> None:
             pass
 
 
+def meshes_now(lows) -> dict:
+    """{part: [faces, ordered fingerprint]} of the new meshes: a comparison (or a report) made on
+    other meshes reads as older - also after a fix that only moved points (the face count alone
+    would not show it)."""
+    from .density import low_fp
+    return {str(o.get(C.PART_PROP)): [len(o.data.polygons), low_fp(o.data)] for o in lows}
+
+
 def compare(args: dict):
     """Generator: Compare engines. Returns {'rows': [...], 'winner', 'why', 'report' (the winner's
-    Step 5 report, its UVs left on the model), 'meshes' {part: faces}}."""
+    Step 5 report, its UVs left on the model), 'meshes' {part: [faces, fingerprint]}}."""
     import time
     import traceback
     engines = [e for e in uvgami_engines() if e["installed"]]
     lows = C.meshes_with_role("low")
     status = uvgami_status()
     out = {"rows": [], "winner": "", "why": "", "report": {},
-           "meshes": {str(o.get(C.PART_PROP)): len(o.data.polygons) for o in lows}}
+           "meshes": meshes_now(lows)}
     if status or not engines or not lows:
         out["why"] = status or ("no UVgami engine is downloaded" if not engines else "no new meshes yet")
         return out
@@ -915,7 +923,7 @@ def compare(args: dict):
         _settle(held, results, winner)         # also on Stop (GeneratorExit) and on an error
         STATUS["text"], STATUS["step"] = "", ""
     out["winner"] = winner
-    out["meshes"] = {str(o.get(C.PART_PROP)): len(o.data.polygons) for o in lows}   # as they are now
+    out["meshes"] = meshes_now(lows)                    # as they are now
     return out
 
 
