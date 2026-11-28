@@ -357,9 +357,81 @@ def test_no_plane_when_left_and_right_differ_too_much():
             out = _smin(out, d[:, k])
         return out, np.zeros(len(p), int)
     V, F = _nets(sdf, (-0.2, -0.9, 0.2), (1.0, 0.2, 1.5), 0.02)
-    pl = SY.fit_plane(SY.Surface.from_faces(V, F))
+    S = SY.Surface.from_faces(V, F)
+    pl = SY.fit_plane(S)
     assert pl["mode"] == "none" and pl["matched_share"] < SY.NO_PLANE, pl["matched_share"]
     assert f"{round(100 * pl['matched_share'])}% match" in pl["why"]
+    assert SY.islands(S, SY.field(S, 40000, pl)) == []          # (no plane: nothing measured across one)
+
+
+def _ellipsoid(nu, nv, a=0.22, b=0.16, c=0.85):
+    """A closed smooth ellipsoid standing on z = 0 (nu around, nv from pole to pole), exactly its
+    own mirror image across x = 0 (no vertex on the plane)."""
+    th = np.linspace(0, math.pi, nv + 1)[1:-1]
+    ph = np.linspace(0, 2 * math.pi, nu, endpoint=False) + math.pi / nu
+    T, P = np.meshgrid(th, ph, indexing="ij")
+    V = np.stack([a * np.sin(T) * np.cos(P), b * np.sin(T) * np.sin(P), c * np.cos(T)], -1).reshape(-1, 3)
+    V = np.vstack([V, [[0, 0, c], [0, 0, -c]]])
+    top, bot, rows = len(V) - 2, len(V) - 1, nv - 1
+    F = []
+    for i in range(rows - 1):
+        for j in range(nu):
+            a0, a1 = i * nu + j, i * nu + (j + 1) % nu
+            b0, b1 = (i + 1) * nu + j, (i + 1) * nu + (j + 1) % nu
+            F += [(a0, b0, b1), (a0, b1, a1)]
+    for j in range(nu):
+        F += [(top, (j + 1) % nu, j), (bot, (rows - 1) * nu + j, (rows - 1) * nu + (j + 1) % nu)]
+    V[:, 2] += c
+    return V, F
+
+
+@toy
+@pytest.mark.parametrize("where", [(0.08, -0.16, 0.85), (0.22, 0.0, 0.85)])
+def test_one_sided_bump_is_found_at_any_mesh_density(where):
+    """A clean ellipsoid body (2 m tall) with a one-sided bump 6 cm across and 16 mm high, facing
+    front or sideways, meshed with edges about 1.2 and 0.6 finest export quad edges long: the
+    bump is a significant island either way. Islands are closed and opened by a length (about
+    one finest quad edge), not by a count of edge rings - two rings of the coarse mesh's edges
+    were wider than the bump's core and opened it away."""
+    for nu, nv in ((160, 96), (320, 192)):
+        V, F = _ellipsoid(nu, nv)
+        S0 = SY.Surface.from_faces(V, F)
+        c = S0.V[np.argmin(np.linalg.norm(S0.V - np.asarray(where), axis=1))]
+        S, core = _bump(S0, np.linalg.norm(S0.V - c, axis=1) < 1e-9, 0.016)
+        isl = SY.islands(S, SY.field(S, 40000))
+        sig = np.zeros(S.n, bool)
+        for i in isl:
+            sig[i["verts"]] |= i["significant"]
+        assert sig[core].mean() >= 0.8, (nu, S.edge / math.sqrt(S.area / SY.EXPORT_QUADS), sig[core].mean())
+
+
+def test_sheet_match_finds_the_face_a_shifted_thin_sheet_belongs_to():
+    """A thin sheet (10 mm) on the middle, shifted 3.75 mm along x (as a skew shifts a fin):
+    the mirror image of its -x face lands inside the sheet, 2.5 mm from that same face (facing
+    the other way: no match) and 7.5 mm from the +x face it belongs to. Looked for along its
+    own facing, the +x face is found at 7.5 mm; with a tolerance under that, none is."""
+    t, s = 0.010, 0.00375
+    V = np.array([[x, y, z] for x in (s - t / 2, s + t / 2) for y in (-0.2, 0.2) for z in (0.0, 0.4)])
+    F = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    S = SY.Surface.from_faces(V, F, engine="numpy")
+    Fr = SY._Frame(S, _plane_x(0.0))
+    p = np.array([[s - t / 2, 0.0, 0.2]])                  # on the -x face, facing -x
+    Q = p * [-1.0, 1.0, 1.0]
+    nm = np.array([[1.0, 0.0, 0.0]])                         # its normal mirrored
+    got = SY._sheet_match(Fr, Q, nm, np.array([0.01]), np.array([True]))
+    assert abs(got[0] - 2 * s) < 1e-9, got
+    assert SY._sheet_match(Fr, Q, nm, np.array([0.007]), np.array([True]))[0] == np.inf
+
+
+def test_samples_of_a_piece_with_no_area_are_still_cubes():
+    """voxel_sample on points with no area (a collapsed piece): cubes no smaller than a
+    billionth of the points' spread - no division by a vanishing cube, no warning."""
+    import warnings
+    V = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.0, 0.0], [0.2, 0.0, 0.0]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        idx, owner = SY.voxel_sample(V, 0.0, 200)
+    assert idx.tolist() == [0, 1, 2] and owner.tolist() == [0, 1, 2, 2]
 
 
 def _ball(c, r, n=12):
@@ -606,29 +678,92 @@ def test_zoo_halo_is_a_loose_shell_that_mirrors_onto_itself():
     assert got == {"staff_r": ("crossing", "one-sided"), "halo": ("loose", "self")}, got
 
 
+def _placed(S, how):
+    """The surface moved along x: by a number of metres, or 'bbox' (centred on its box along x, as
+    the product's assemble step places a body). Returns (surface, where the built plane is now)."""
+    dx = -0.5 * float(S.V[:, 0].min() + S.V[:, 0].max()) if how == "bbox" else float(how)
+    return SY.Surface(S.V + [dx, 0.0, 0.0], S.T, S.ev), dx
+
+
+def _plane_x(x0):
+    return {"x0": x0, "yaw": 0.0, "pivot_y": 0.0, "matrix": SY._plane_matrix(x0, 0.0, 0.0).tolist()}
+
+
 @pytest.mark.parametrize("key", ["four_arms", "chibi", "shoulder_pauldron"])
-def test_plane_lands_between_the_two_sides_of_an_ai_skew(key):
+def test_plane_lands_between_the_two_sides_of_an_ai_skew_wherever_the_body_is(key):
     """+ain: the body built symmetric about x = 0, then skewed: a point and its mirror image move
-    the same way along x (median 3 mm, at most 4). The median of the mirror distances sits on
-    one of the skew's two groups (about 3 mm off, where the old plane landed); the fit lands
-    between them, so close to x = 0 that the body's own noise cannot tell the move from none:
-    the plane stays at x = 0 (twice the offset within 3 overall noise floors of the true
-    plane), and it does not turn. density.mirror_plane gives the same offset, and the whole fit
-    with_yaw."""
+    the same way along x (median 3 mm, at most 4), some of the body one way, some the other. The
+    median of the mirror distances sits on one of the skew's two ways (about 3 mm off, where the
+    old plane landed); the fit lands between them, within 3 noise floors of the plane the body
+    was built about (twice the offset: the mirror image's move), and does not turn. The same
+    body moved 2 mm, 3.3 mm the other way, or centred on its box as the product places it: the
+    fit moves with it (to a tenth of a noise floor) - nothing pulls it to x = 0.
+    density.mirror_plane gives the same offset, and the whole fit with_yaw."""
     pytest.importorskip("bpy")
     import bodies_zoo as Z
     from forge_bpy import density
     ob, _info = zoo_body(key, "+ain")
-    S = SY.Surface.from_mesh(ob.data)
-    pl = SY.fit_plane(S)
-    assert abs(pl["x0"]) <= 0.5 * Z.SKEW and abs(math.degrees(pl["yaw"])) < 0.1, (pl["x0"], math.degrees(pl["yaw"]))
-    true = {"x0": 0.0, "yaw": 0.0, "pivot_y": 0.0, "matrix": np.eye(4).tolist()}
-    fld = SY.field(S, 40000, true)
-    assert 2 * abs(pl["x0"]) <= SY.NOISE_TIMES * fld["noise"], (pl["x0"], fld["noise"])
-    assert pl["x0"] == 0.0
+    S0 = SY.Surface.from_mesh(ob.data)
+    noise = SY.field(S0, 40000, _plane_x(0.0))["noise"]
+    errs = []
+    for how in (0.0, 0.002, -0.0033, "bbox"):
+        S, true = _placed(S0, how)
+        pl = SY.fit_plane(S)
+        err = pl["x0"] - true
+        assert abs(err) <= 0.5 * Z.SKEW and abs(math.degrees(pl["yaw"])) < 0.1, (how, err, math.degrees(pl["yaw"]))
+        assert 2 * abs(err) <= SY.NOISE_TIMES * noise, (how, err, noise)
+        errs.append(err)
+    assert max(errs) - min(errs) < 0.1 * noise, (errs, noise)
+    pl = SY.fit_plane(S0)
     assert density.mirror_plane(ob.data) == pl["x0"]
     full = density.mirror_plane(ob.data, with_yaw=True)
     assert full["x0"] == pl["x0"] and full["yaw"] == pl["yaw"] and full["mode"] == "mirror"
+
+
+def test_zoo_body_placed_far_off_its_middle_has_no_plane_and_says_why():
+    """A body holding a sword out to one side, centred on its box as the product's assemble step
+    places it: its own plane lies about 40 cm off x = 0, beyond the search (3% of its size). No
+    plane is found (mode 'none'), the reason says a plane beyond the search matches, and there
+    are no islands - nothing is measured across a plane that is not there."""
+    ob, _info = zoo_body("weapon_in_hand")
+    S, true = _placed(SY.Surface.from_mesh(ob.data), "bbox")
+    assert true > 0.3, true
+    pl = SY.fit_plane(S)
+    assert pl["mode"] == "none" and "placed far off its own middle" in pl["why"], pl["why"]
+    assert SY.islands(S, SY.field(S, 40000, pl)) == []
+
+
+@pytest.mark.parametrize("key, variant", [("dorsal_fin", "+ain"), ("dorsal_fin_quadruped", "+ain"), ("chibi", "+ain"),
+                                          ("one_wing_bat", "+ain"), ("horns_asym", "+ain"), ("naga", "+ain")])
+def test_zoo_islands_do_not_depend_on_where_the_body_is_placed(key, variant):
+    """The same body moved 2 mm along x, and centred on its box as the product's assemble step
+    places it (the plane it was built about then lies 0.1-4 mm off x = 0): the same islands -
+    vertices, sides, classes, significance - as where the zoo built it, and the significant
+    ones cover under 2% of the surface whose mirror image matches. The dorsal fin, its own
+    mirror image, gives no island at any placement (on +ain only faint ones)."""
+    ob, info = zoo_body(key, variant)
+    S0 = SY.Surface.from_mesh(ob.data)
+    ref = SY.islands(S0, SY.field(S0, 40000))
+    d = S0.engine.nearest(S0.V * [-1.0, 1.0, 1.0])[2]
+    one = np.zeros(S0.n, bool)
+    for n, e in info["appendages"].items():
+        if e["symmetry"] in ("one-sided", "pair_asym", "centre_asym"):
+            one |= info["truth"] == info["labels"].index(n)
+    matched = (d <= 1.5 * info["voxel"]) & ~one
+    for how in (0.002, "bbox"):
+        S, _true = _placed(S0, how)
+        got = SY.islands(S, SY.field(S, 40000))
+        assert [(i["side"], i["cls"], i["significant"], i["faint"]) for i in got] == \
+            [(i["side"], i["cls"], i["significant"], i["faint"]) for i in ref], how
+        for i, j in zip(got, ref):
+            both = len(np.intersect1d(i["verts"], j["verts"]))
+            assert both >= 0.97 * max(len(i["verts"]), len(j["verts"])), (how, both, len(i["verts"]), len(j["verts"]))
+        sig = np.zeros(S.n, bool)
+        for i in got:
+            sig[i["verts"]] |= i["significant"]
+        assert S.VA[sig & matched].sum() < 0.02 * S.area, (how, S.VA[sig & matched].sum() / S.area)
+        if key.startswith("dorsal_fin"):
+            assert [i for i in got if not i["faint"]] == [], how
 
 
 def test_zoo_islands_do_not_change_with_scale_or_a_small_turn():
@@ -673,19 +808,25 @@ def _turned(S, degrees):
     return SY.Surface(S.V @ R.T, S.T, S.ev)
 
 
-@pytest.mark.parametrize("key, variant, part", [("quadruped_shells", "+ai", "tail"), ("naga", "+ain", "snake")])
-def test_zoo_small_turn_is_found_on_a_body_with_an_off_centre_part(key, variant, part):
-    """A body with a part off the middle (a tail swept to one side, a snake's coil), turned only
-    0.5 and 1 degree about the vertical. Under the unturned plane the turn's error reads as
-    noise and widens that plane's own noise floor, so each plane must be judged at the same
-    tolerance: the turn is found (within 0.05 degree), the islands still cover at least 80% of
-    the part's mirror-off vertices (measured on the body set straight, same vertices), and the
-    significant islands have the same classes as on the body set straight."""
+@pytest.mark.parametrize("key, variant, part, degrees", [("quadruped_shells", "+ai", "tail", (0.2, 0.5, 1.0)),
+                                                          ("naga", "+ain", "snake", (0.5, 1.0)),
+                                                          ("dragon", "+ai", None, (0.1, 0.2))])
+def test_zoo_small_turn_is_found_on_a_body_with_an_off_centre_part(key, variant, part, degrees):
+    """A body with a part off the middle (a tail swept to one side, a snake's coil), or a long
+    body (the dragon, 2.5 m), turned only a few tenths of a degree to 1 degree about the
+    vertical: a long body's ends then move by millimetres, many noise floors. Under the unturned
+    plane the turn's error reads as noise and widens that plane's own noise floor, so each plane
+    is judged at the stricter of their two noise levels (not at the keep tolerance, half a quad
+    edge, which hardly sees a few millimetres): the turn is found (within 0.05 degree), the
+    islands still cover at least 80% of the part's mirror-off vertices (measured on the body set
+    straight, same vertices), the significant islands have the same classes as on the body set
+    straight, and on the dragon none appear. (The +ain coil's turn under 0.5 degree moves the
+    ends less than its noise level, 20 mm: it is not found, and no island comes of it.)"""
     ob, info = zoo_body(key, variant)
     S = SY.Surface.from_mesh(ob.data)
-    off = zoo_mirror_off(S, info, part)
+    off = zoo_mirror_off(S, info, part) if part else None
     ref = sorted(i["cls"] for i in SY.islands(S, SY.field(S, 40000)) if i["significant"])
-    for deg in (0.5, 1.0):
+    for deg in degrees:
         T = _turned(S, deg)
         fld = SY.field(T, 40000)
         assert abs(math.degrees(fld["plane"]["yaw"]) - deg) < 0.05, (deg, math.degrees(fld["plane"]["yaw"]))
@@ -693,7 +834,8 @@ def test_zoo_small_turn_is_found_on_a_body_with_an_off_centre_part(key, variant,
         prot = np.zeros(T.n, bool)
         for i in isl:
             prot[i["verts"]] = True
-        assert prot[off].mean() >= 0.8, (deg, prot[off].mean())
+        if part:
+            assert prot[off].mean() >= 0.8, (deg, prot[off].mean())
         assert sorted(i["cls"] for i in isl if i["significant"]) == ref, deg
 
 

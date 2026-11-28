@@ -34,11 +34,14 @@ Per body:
   - per run, label-free: the unplanned change (surface lost or added between the original and
     the result, beyond the harness's tolerance - the body's noise floor, never under a quarter of
     the coarser mesh's edge - in islands, outside what the product allowed; the noise floor is
-    read across the product's own plane, or with --tau-plane zero across x = 0, the same for
-    every product version), plan drift (the
+    read across the product's own plane, or with --tau-plane zero across x = 0, or with true
+    across the plane the body was built about, the same for every product version), plan drift (the
     executor's fingerprints at plan time against the run's: in fast mode a second run that
     decides the mirror as retopo._qr_one does, in real mode the real run) and the mirror residual
     on the matched core.
+Bodies are measured where the zoo builds them (their plane at x = 0), or with --place bbox centred
+on their box along x, as the product's assemble step places a body (then nothing that assumes the
+plane is at x = 0 can score by it).
 Scores (higher = worse) and plain-language problems per body; baseline.json and summary.txt in
 --out. Three totals, kept apart:
   - old total: the first zoo (BODIES) plain and +ai, scored by score(). Its lines never change,
@@ -87,10 +90,18 @@ VARIANTS = {"off": [("", {})], "on": [("+ai", AI)], "ain": [("+ain", AIN)], "bot
             "all": [("", {}), ("+ai", AI), ("+ain", AIN)]}
 MIRROR_MODES = ("exact", "keep-around")                            # the product's modes that mirror the body
 # where the noise floor (and so the change tolerance tau) is measured: across the product's own
-# mirror plane (U1's reading), or across x = 0, the plane every zoo body is built about ('zero':
-# then tau does not move with the product under test; a plane that minimises the median mirror
-# gap would otherwise also minimise the tolerance it is scored at). --tau-plane sets it
+# mirror plane (U1's reading), across x = 0 ('zero'), or across the plane the zoo built the body
+# about, wherever --place put it ('true'). 'zero' and 'true' do not move with the product under
+# test (a plane that minimises the median mirror gap would otherwise also minimise the tolerance
+# it is scored at). --tau-plane sets it
 TAU_PLANE = "product"
+# where each body is put before anything reads it: 'origin', as the zoo builds it (its mirror plane
+# at x = 0), or 'bbox', centred on its box along x as the product's assemble step places a body
+# (forge_send/geometry.py) - a one-sided part or an AI mesh's skew then puts the body's own plane a
+# few millimetres (a held sword: decimetres) off x = 0, so no measure can score by assuming the
+# plane is at x = 0. --place sets it
+PLACE = "origin"
+TRUE_PLANE = [0.0]                                                 # the built plane's x after --place
 AIN_SKEW = AIN["skew"]                                             # the skew's median displacement (m)
 SEES_SKEW = 0.25                                                   # a noise floor this share of the skew sees it
 FALSE_SHARE = 0.02                                                 # false protection: significant islands under 2%
@@ -125,6 +136,52 @@ def generator(name: str):
     """The zoo generator of that name (the first zoo or zoo v2)."""
     import bodies_zoo as Z
     return {**Z.ZOO, **Z.ZOO_V2}[name]
+
+
+_POINT_KEYS = ("root", "tip", "root_design", "tip_design", "root_line", "root_line_design", "path")
+
+
+def place(ob, info, how: str) -> float:
+    """Put a freshly built body where --place says: 'origin' leaves it as the zoo built it,
+    'bbox' moves it along x so that its box is centred on x = 0, as the product's assemble step
+    places a body (geometry.py). The zoo's own positions (joint hints, bones, part roots, tips
+    and paths) move with it. Returns the x of the plane the body was built about, after the
+    move (0 for 'origin')."""
+    import numpy as np
+    if how != "bbox":
+        return 0.0
+    from mathutils import Matrix
+    me = ob.data
+    co = np.empty(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    dx = -0.5 * float(co[:, 0].min() + co[:, 0].max()) if len(co) else 0.0
+    me.transform(Matrix.Translation((dx, 0.0, 0.0)))
+    me.update()
+
+    def moved(p):
+        return (float(p[0]) + dx, float(p[1]), float(p[2]))
+
+    def moved_all(v):
+        a = np.asarray(v, float)
+        if a.ndim == 1 and len(a) == 3:
+            return moved(a)
+        if a.ndim == 2 and a.shape[1] == 3:
+            return [moved(q) for q in a]
+        return v
+    info["joints_hint"] = {j: moved(p) for j, p in info.get("joints_hint", {}).items()}
+    info["bones"] = {b: tuple(moved(p) for p in ht) for b, ht in (info.get("bones") or {}).items()}
+    for group in ("appendages", "limbs"):
+        for e in (info.get(group) or {}).values():
+            for k in _POINT_KEYS:
+                if e.get(k) is not None:
+                    e[k] = moved_all(e[k])
+            for b in e.get("branches") or []:
+                for k in ("root", "tip", "tip_design"):
+                    if b.get(k) is not None:
+                        b[k] = moved(b[k])
+    info["placed_dx"] = dx
+    return dx
 
 
 def comp(mask, lab, labels) -> dict:
@@ -383,7 +440,7 @@ class Original:
         # the noise floor (the plan's principle 7): 3 x the body's own median mirror gap. Below
         # it a difference cannot be told from the surface's own asymmetry. Across TAU_PLANE: the
         # product's plane, or x = 0 (fixed between product versions)
-        self.tau_plane = self.plane if TAU_PLANE == "product" else 0.0
+        self.tau_plane = {"product": self.plane, "zero": 0.0}.get(TAU_PLANE, TRUE_PLANE[0])
         g = self.gaps if self.tau_plane == self.plane else mirror_gaps(self.co, self.tree, self.tau_plane)
         self.noise = 3.0 * float(np.median(g[np.isfinite(g)]))
         self.tau = self.change_tau(self.edge)
@@ -1036,6 +1093,8 @@ def run_body(key, gen, kw, args) -> dict:
            "zoo": "v2" if gen in Z.ZOO_V2 or key.endswith("+ain") else "v1"}
     t0 = time.time()
     ob, info = generator(gen)(**kw)
+    TRUE_PLANE[0] = place(ob, info, PLACE)
+    rec["placed_dx_mm"] = round(1000 * TRUE_PLANE[0], 3)
     rec["timing"]["build"] = round(time.time() - t0, 2)
     me = ob.data
     lab, labels, voxel = info["truth"], info["labels"], info["voxel"]
@@ -1572,10 +1631,15 @@ def write_summary(doc: dict, path: Path) -> str:
                  f"area) on {a['field_quiet']} (acceptance 'asymmetry > 0' {'met' if met else 'NOT met'} for the "
                  f"product's field); the harness's mirror gap > 0 on {a['mirror_gap_above_0']} "
                  f"(median {a['mirror_gap_median_mm']} mm)")
-    across = "the product's own plane" if (doc.get("args") or {}).get("tau_plane", "product") == "product" \
-        else "x = 0, fixed between product versions"
+    args = doc.get("args") or {}
+    across = {"product": "the product's own plane", "zero": "x = 0, fixed between product versions",
+              "true": "the plane the body was built about, fixed between product versions"}[
+        args.get("tau_plane", "product")]
+    placed = ("bodies centred on their box along x, as the product's assemble step places them"
+              if args.get("place") == "bbox" else "bodies as the zoo builds them (their plane at x = 0)")
     L += ["",
           "HOW TO READ",
+          f"  placement: {placed}.",
           "  unplanned change: label-free, original against result; tau = the body's noise floor (3 x its median "
           f"mirror gap, across {across}), "
           "never under a quarter of the coarser mesh's edge (logged per run). A change smaller than "
@@ -1623,17 +1687,20 @@ def main(argv=None):
     ap.add_argument("--voxel", type=float, default=0.008)
     ap.add_argument("--budget", type=int, default=40000, help="triangles for the real run")
     ap.add_argument("--render", action="store_true")
-    ap.add_argument("--tau-plane", default="product", choices=("product", "zero"),
+    ap.add_argument("--tau-plane", default="product", choices=("product", "zero", "true"),
                     help="where the noise floor (the change tolerance) is measured: across the product's own "
-                         "mirror plane, or across x = 0 (the plane the zoo bodies are built about: the same "
-                         "for every product version)")
+                         "mirror plane, across x = 0, or across the plane the zoo built the body about wherever "
+                         "--place put it ('zero' and 'true' are the same for every product version)")
+    ap.add_argument("--place", default="origin", choices=("origin", "bbox"),
+                    help="where each body is put first: as built (its plane at x = 0), or centred on its box "
+                         "along x, as the product's assemble step places a body")
     ap.add_argument("--rescore", action="store_true", help="only recompute the scores of the baseline.json in --out")
     ap.add_argument("--summary", action="store_true", help="only rewrite summary.txt from the baseline.json in --out")
     ap.add_argument("bodies", nargs="*")
     args = ap.parse_args(argv)
     args.sides = [s for s in args.side.split(",") if s in ("left", "right")]
-    global TAU_PLANE
-    TAU_PLANE = args.tau_plane
+    global TAU_PLANE, PLACE
+    TAU_PLANE, PLACE = args.tau_plane, args.place
     _setup(Path(args.repo).resolve())
     out = Path(args.out)
     if args.rescore or args.summary:

@@ -720,8 +720,8 @@ def mirror_plane(me, max_shift: float = 0.03, samples: int = 4000, with_yaw: boo
     fine search on the median distance from the mirror image of the surface to the surface
     (one-sided parts are a minority and do not move a median), finished by a robust least
     squares that also lands on the middle of an AI mesh's slight skew (a median sits on one
-    side of it). The plane may also be turned a little about the vertical (yaw). A move off
-    x = 0 that the body's own noise cannot tell from none is not made (x0 is then 0).
+    side of it), where the skew's two ways balance. The plane may also be turned a little about
+    the vertical (yaw). Wherever the body is placed, the plane moves with it.
 
     samples: how many points the plane is fitted on (about; spread over the surface by
     position). Before the fit moved to symmetry.py it was a cap on the vertices searched.
@@ -729,6 +729,8 @@ def mirror_plane(me, max_shift: float = 0.03, samples: int = 4000, with_yaw: boo
     Returns x0, the plane's offset along x at the body's middle (front to back): the run moves
     the body by -x0 and mirrors across x = 0. with_yaw: the whole fit instead (x0, yaw in
     radians, pivot_y, the world-to-mirror-frame matrix, the noise floor, matched_share, mode).
+    The float alone cannot say that a body has no mirror plane (mode 'none': its x0 is the best
+    plane found, or 0 without a surface); a caller that must know reads with_yaw.
 
     asymmetry() and straddles_middle() keep their own measures, unchanged: today's decisions
     (Quad Remesher's symmetry flag, whether a part is mirrored at all) read them, and the

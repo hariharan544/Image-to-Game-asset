@@ -21,14 +21,18 @@ This module measures that, with no part detector and no names:
     to matter at the chosen triangle budget ('faint' islands, seen only with the skew taken
     out, are kept as modelled but never significant).
 
-What it cannot see (measured on the zoo humanoid, 2 m^2, a one-sided bump 6 cm across): on a
-clean surface a bump is an island from 8-12 mm (it must reach 1.5 tau_keep, and tau_keep is
-at least half the finest quad edge, 5.5 mm here). On an AI-like surface whose sides are also
-shifted 2-4 mm against each other (zoo '+ain'), facing front or back the same; facing
-sideways, where the skew shows, a bump is significant from 12-16 mm (beyond 20 mm where the
-skew shifts the sides the other way by about 8 mm), and kept as modelled (a faint island)
-from 4-16 mm, depending on the skew around it. A 3 mm relief is below tau_keep and is no
-island at all: the plan's tolerance, not a gap in the measure.
+What it cannot see (measured on the zoo humanoid, 2 m^2, a one-sided bump 6 cm across, its
+mesh's edges 0.6 finest quad edges long): on a clean surface a bump is an island from 8-12 mm
+(it must reach 1.5 tau_keep, and tau_keep is at least half the finest quad edge, 5.5 mm
+here). On an AI-like surface whose sides are also shifted 2-4 mm against each other (zoo
+'+ain'), facing front or back a bump is significant from 8 mm; facing sideways, where the
+skew shows, from 8 mm where the skew shifts it further out (a hip), from 16 mm on the flanks
+(kept as modelled, a faint island, from 4 mm on one of them), and not up to 20 mm where the
+skew shifts the sides the other way by about 8 mm (a thigh: kept faint from 12 mm). A 3 mm relief is below
+tau_keep and is no island at all: the plan's tolerance, not a gap in the measure. Islands
+are closed and opened by about one finest quad edge, so the same holds on meshes finer or
+coarser than the zoo's - down to edges about as long as the finest quad edge (measured at
+0.6 and 1.2); a mesh coarser than the finest export target cannot hold a bump 6 cm across.
 
 Principles:
   - Every threshold is a ratio of a measured size: the body's area, its own noise floor, the
@@ -62,7 +66,9 @@ PLANE_FINE = 0.25         # the coarse search stops at a quarter of the finest q
 PLANE_EXACT = 1e-6        # a mirror image within this share of the size of the surface matches it exactly
 PLANE_STILL = 1e-3        # the refinement stops once a step moves the image less than this share of a quad edge
 PLANE_TURN_GAIN = 0.01    # a turn is made only where it makes 1% more of the surface match
-PLANE_REACH = 2.0         # the refinement's weights reach 0 at a difference of 2 finest quad edges
+PLANE_REACH = 2.0         # the refinement's weights reach 0 at a difference of 2 finest quad edges,
+NARROW = 2.0              # ... then at twice the plane's largest noise level, where that is less
+PLANE_NARROW_STOP = 0.9   # ... until a narrowing step changes the reach by under a tenth
 NO_PLANE = 0.5            # below this share of matched surface the body has no mirror plane
 FIELD_SAMPLES = 200_000   # the field is measured on about this many points spread over the surface
 NORMAL_AGREE = 0.3        # a mirror image facing another way than the surface it lands on is no match
@@ -79,7 +85,8 @@ KEEP_EDGE = 0.5           # a difference half the finest quad edge deep is worth
 KEEP_THICK = 0.25         # ... on a thin part, a quarter of its thickness
 SEED_F = 1.5              # an island starts where the difference is 1.5 tolerances...
 GROW_F = 0.75             # ... and grows while it is more than 0.75 of one
-CLOSE_RINGS = 2           # islands are closed, then opened, by this many rings of edges
+CLOSE_EDGES = 1.0         # islands are closed, then opened, by about one finest quad edge (in whole rings
+                          # of the mesh's edges, at least one: 1-2 rings on the zoo's meshes)
 MIN_EDGES = 2.0           # an island is at least (2 e_ref)^2 in area
 SIG_EDGE = 0.5            # significant at a budget: deeper than half its quad edge...
 SIG_AREA = 4.0            # ... and at least 4 of its quads in area
@@ -201,8 +208,9 @@ def voxel_sample(V: np.ndarray, area: float, count: int, mask=None) -> tuple:
     if not len(idx):
         return np.zeros(0, np.int64), owner
     P = V[idx]
-    cell = math.sqrt(max(area, 1e-300) / max(count, 1))
     lo = P.min(axis=0)
+    # (a piece with no area: cubes no smaller than a billionth of its spread, not a division by 0)
+    cell = max(math.sqrt(max(area, 0.0) / max(count, 1)), 1e-9 * float((P.max(axis=0) - lo).max()), 1e-300)
     q = np.floor((P - lo) / cell).astype(np.int64)
     dims = q.max(axis=0) + 1
     if float(dims[0]) * float(dims[1]) * float(dims[2]) < 2.0 ** 62:
@@ -423,15 +431,17 @@ class _GridEngine:
             best[far], bt[far] = np.inf, -1
         return bp, bt, best
 
-    def ray_first(self, O, D, limit: float):
-        """Distance to the first triangle along each ray within `limit` (inf: none). The rays
-        march in steps of one cube: each step looks only at the triangles in the 27 cubes
-        around the step's middle (a triangle the step crosses lies within half a cube of it)."""
+    def ray_first(self, O, D, limit: float, tris: bool = False):
+        """Distance to the first triangle along each ray within `limit` (inf: none); with tris,
+        also that triangle (-1: none; ties: the lowest). The rays march in steps of one cube:
+        each step looks only at the triangles in the 27 cubes around the step's middle (a
+        triangle the step crosses lies within half a cube of it)."""
         O = np.asarray(O, np.float64).reshape(-1, 3)
         D = np.asarray(D, np.float64).reshape(-1, 3)
         out = np.full(len(O), np.inf)
+        hit = np.full(len(O), -1, np.int64)
         if not len(O) or not len(self.T):
-            return out
+            return (out, hit) if tris else out
         h = cell = self.cell0
         active = np.arange(len(O))
         t0 = 0.0
@@ -444,10 +454,17 @@ class _GridEngine:
                 g = active[sel][it]
                 t = _ray_tris(O[g], D[g], self.A[tr], self.B[tr], self.C[tr], 0.0)
                 t = np.where((t >= t0) & (t <= t1), t, np.inf)
-                np.minimum.at(out, g, t)
+                o = np.lexsort((tr, t, g))                   # per ray: nearest, then lowest triangle
+                g, t, tr = g[o], t[o], tr[o]
+                first = np.ones(len(g), bool)
+                first[1:] = g[1:] != g[:-1]
+                g, t, tr = g[first], t[first], tr[first]
+                better = t < out[g]
+                out[g[better]] = t[better]
+                hit[g[better]] = tr[better]
             active = active[~np.isfinite(out[active])]
             t0 = t1
-        return out
+        return (out, hit) if tris else out
 
     def ray_crossings(self, O, D):
         """How many times each ray (O, D) crosses the surface (hits at the same distance once)."""
@@ -500,18 +517,20 @@ class _BVHEngine:
             todo = miss
         return bp, bt, best
 
-    def ray_first(self, O, D, limit: float):
+    def ray_first(self, O, D, limit: float, tris: bool = False):
         O = np.asarray(O, np.float64).reshape(-1, 3)
         D = np.asarray(D, np.float64).reshape(-1, 3)
         out = np.full(len(O), np.inf)
+        hit = np.full(len(O), -1, np.int64)
         if self.tree is None:
-            return out
+            return (out, hit) if tris else out
         rc = self.tree.ray_cast
         for i, (o, d) in enumerate(zip(O.tolist(), D.tolist())):
             h = rc(o, d, limit)
             if h[0] is not None:
                 out[i] = h[3]
-        return out
+                hit[i] = h[2]
+        return (out, hit) if tris else out
 
     def ray_crossings(self, O, D):
         from mathutils import Vector
@@ -643,23 +662,31 @@ def fit_plane(me, samples: int = PLANE_SAMPLES, max_shift: float = PLANE_SHIFT,
     surface (one-sided parts are a minority and do not move a median): x0 within max_shift of
     the size around x = 0, then the turn, then both halved in turn. A median sits on the
     densest group of distances, which an AI mesh's slight skew splits into two (one side a few
-    millimetres forward, the other back): so the fit ends with a robust least-squares refinement
-    (point-to-surface distances, weights that drop to 0 for points that do not match at all),
-    which lands between them, on the plane the body as a whole is symmetric about. The turn is
-    kept only where the surface calls for it - where it makes at least 1% more of the surface
-    match (see matched_share) than no turn does, both read at the same tolerance; otherwise it
-    is 0 and the offset is fitted again (a round body matches at every turn, and its facets
-    would pick one at random). An offset the body's own noise cannot tell from none (twice it,
-    the mirror image's move, within 3 noise floors) is not made either: the plane then goes
-    through the origin (x0 = 0 without a turn).
+    millimetres forward, the other back): so the fit goes on with a robust least-squares
+    refinement (point-to-surface distances, weights that drop to 0 for points that do not match
+    at all: first at 2 finest quad edges, then at twice the plane's own largest noise level
+    where that is less, so a part whose mirror image lands near the surface pulls the plane no
+    more than the noise of the matching surface allows), which lands between the skew's two
+    groups, on their mean. The turn is kept only where the surface
+    calls for it - where it makes at least 1% more of the surface match than no turn does, both
+    read at the stricter of their two noise levels; otherwise it is 0 and the offset is fitted
+    again (a round body matches at every turn, and its facets would pick one at random). Last,
+    the offset moves to where the skew's two ways balance: the median shift of the surface
+    shifted one way equals that of the surface shifted the other (the mean sits nearer the way
+    more of the surface is shifted; the balance keeps every shift, and the field's level for
+    them, as small as it can be). Nothing pulls the plane toward x = 0 or any other place: the
+    same body moved anywhere gets the same plane, moved with it.
 
     matched_share: the share of the sample whose mirror image lands on the surface (facing the
     same way) within the protection tolerance, max(the noise floor's level, half the finest
     export quad edge) - what field() will not mark as different before it takes out the skew -
     with the noise term never above 2 finest quad edges (else a body whose sides mostly differ
     would have a noise floor as large as its differences and call itself matched). Below 0.5
-    the body has no mirror plane: mode 'none'. (Read at 3 x the plain median, the share could
-    never fall below 0.5: half of any sample lies within one median.)"""
+    the body has no mirror plane: mode 'none', and 'why' says so (and, when a plane beyond the
+    search matches, that the body is placed far off its own middle: the search keeps to 3% of
+    the size around x = 0).
+    (Read at 3 x the plain median, the share could never fall below 0.5: half of any sample
+    lies within one median.)"""
     S = surface(me)
     if S.n == 0 or not len(S.T) or S.area <= 0:
         return _no_plane("no surface to mirror (no faces with any area)")
@@ -740,46 +767,107 @@ def fit_plane(me, samples: int = PLANE_SAMPLES, max_shift: float = PLANE_SHIFT,
         return x0, yaw
 
     def measure(x0, yaw):
-        """The mirror's match across a plane: distances, noise floor, matched share."""
+        """The mirror's match across a plane: distances, noise floor (and its level per
+        sample), matched share."""
         M, n = mirrored(x0, yaw)
         H, tri, d = eng.nearest(M, reach)
         hn = _hit_normals(S, H, tri)
         nm = N - 2.0 * (N @ n)[:, None] * n
         agree = (nm * hn).sum(1) > NORMAL_AGREE
-        nf = np.stack([N @ n, N @ np.array([-math.sin(yaw), math.cos(yaw), 0.0]), N[:, 2]], axis=1)
-        noise, axes, levels, floor = _noise_floor(d, agree, nf)
-        tol = np.maximum(_noise_term(floor, e_ref), KEEP_EDGE * e_ref)
-        return {"d": d, "agree": agree, "noise": noise, "axes": axes, "levels": levels, "tol": tol,
-                "share": _share(d, agree, tol)}
+        nt = np.array([-math.sin(yaw), math.cos(yaw), 0.0])
+        nf = np.stack([N @ n, N @ nt, N[:, 2]], axis=1)
+        r = np.where(tri >= 0, ((M - H) * hn).sum(1), 0.0)
+        hx = hn @ n
+        way = _ways(r, np.stack([hx, hn @ nt, hn[:, 2]], axis=1))
+        noise, axes, levels, floor = _noise_floor(d, agree, nf, way)
+        floor = _noise_term(floor, e_ref)
+        tol = np.maximum(floor, KEEP_EDGE * e_ref)
+        # the shift across the plane where the surface faces across it (w = -r / n_x: a move of
+        # the plane by dk along its normal changes every one by -2 dk)
+        side = agree & (tri >= 0) & (np.abs(nf[:, 0]) >= AXIS_FACING) & (np.abs(hx) >= AXIS_FACING)
+        w = np.where(side, -r / np.where(side, hx, 1.0), 0.0)
+        return {"d": d, "agree": agree, "noise": noise, "axes": axes, "levels": levels, "floor": floor,
+                "tol": tol, "share": _share(d, agree, tol), "w": w,
+                "skew": side & (np.abs(w) <= min(levels[0], NOISE_CAP * e_ref))}
+
+    def balance(m) -> float:
+        """How far to move the plane along its normal so that the skew's two ways are equally
+        large: the median shift of the samples shifted one way against that of those shifted
+        the other way (each way's samples within the shift's own level: deeper ones are parts).
+        0 where either way has fewer than 50 samples."""
+        pos = m["w"][m["skew"] & (m["w"] > 0)]
+        neg = m["w"][m["skew"] & (m["w"] < 0)]
+        if len(pos) < AXIS_MIN or len(neg) < AXIS_MIN:
+            return 0.0
+        return 0.25 * (float(np.median(pos)) + float(np.median(neg)))
 
     x0, yaw = refine(x0, yaw, True)
     m = measure(x0, yaw)
+    # the weights then narrow to the plane's own noise: they reach 0 at twice its largest noise
+    # level (never past 2 finest quad edges), refined again until they stop narrowing - a part
+    # whose mirror image lands within 2 quad edges of the surface pulls the plane less once it
+    # is read against the noise of the surface that matches. An AI mesh's skew lies within its
+    # own level and keeps its weight
+    for _ in range(4):
+        r2 = min(reach, NARROW * max(m["levels"]))
+        if r2 >= PLANE_NARROW_STOP * reach or r2 <= 0.0:
+            break
+        reach = r2
+        x0, yaw = refine(x0, yaw, True, reach)
+        m = measure(x0, yaw)
     if yaw != 0.0:
         # a turn is made only where the surface calls for it: it must make a measurable share
         # more of the surface match than no turn does (a round body matches at every turn, and
         # its facets pick one at random); else the offset is fitted again with none. Both are
-        # read at one tolerance, the stricter of their two at each point: a wrong plane's error
-        # shows as noise and widens its own floor, so at its own floor it would match more of
-        # the surface than the right one does
-        x00 = refine(x0, 0.0, False)[0]
+        # read at one tolerance, the stricter of their two noise levels at each point: a wrong
+        # plane's error shows as noise and widens its own floor, so at its own floor it would
+        # match more of the surface than the right one does. (At the field's keep tolerance,
+        # half the finest quad edge, a turn of a few tenths of a degree that moves a long
+        # body's ends by millimetres - many noise floors - would hardly change the share)
+        x00 = refine(x0, 0.0, False, reach)[0]
         m0 = measure(x00, 0.0)
-        tol = np.minimum(m["tol"], m0["tol"])
+        tol = np.minimum(m["floor"], m0["floor"])
         if _share(m["d"], m["agree"], tol) - _share(m0["d"], m0["agree"], tol) < PLANE_TURN_GAIN:
             x0, yaw, m = x00, 0.0, m0
-    k = x0 * math.cos(yaw) + pivot_y * math.sin(yaw)          # how far the plane passes from the origin
-    if k != 0.0 and 2.0 * abs(k) <= max(NOISE_TIMES * m["noise"], PLANE_EXACT * size):
-        # a move off the frame's middle (x = 0, or the turned plane through the origin) that
-        # the body's own noise cannot tell from none is not made (it moves the mirror image
-        # by twice the offset): the plane goes through the origin and the body stays put
-        x0 = -pivot_y * math.tan(yaw)
+    # an AI mesh's skew shifts some of the body one way across the plane and some the other;
+    # least squares lands on the mean, nearer the way more surface is shifted. The plane is then
+    # moved to where the two ways balance (the middle between them): every shift is as small as
+    # it can be, and so is the field's level for them (see _noise_floor). It moves only among
+    # the planes the body's noise cannot tell from the least-squares one (the mirror image's
+    # move, twice the plane's, within 3 noise floors): a part on one side that leans one way's
+    # median never moves it further
+    lim = 0.5 * NOISE_TIMES * m["noise"]
+    moved = 0.0
+    for _ in range(4):
+        dk = min(max(balance(m), -lim - moved), lim - moved)
+        if abs(dk) <= PLANE_STILL * e_ref:
+            break
+        moved += dk
+        x0 += dk / math.cos(yaw)
         m = measure(x0, yaw)
     share = m["share"]
+    why = ""
+    if share < NO_PLANE:
+        why = f"left and right differ too much to mirror ({round(100 * share)}% match)"
+        # (is there a plane beyond the search? planes across the whole width of the body, on
+        # the coarse sample: a body placed far off its own middle - a sword held out to one
+        # side moves the box's centre by decimetres - is told apart from one with none)
+        lo, hi = float(P[:, 0].min()), float(P[:, 0].max())
+        wide = [x for x in np.linspace(lo, hi, 25).tolist() if abs(x) > span]
+        if wide:
+            def far_cost(x):
+                M, _n = mirrored(x, 0.0, coarse)
+                return float(np.median(eng.nearest(M)[2]))
+            xw = refine(min(wide, key=lambda x: (far_cost(x), abs(x))), 0.0, False)[0]
+            mw = measure(xw, 0.0)
+            if mw["share"] >= NO_PLANE:
+                why += (f"; a plane {round(100 * abs(xw))} cm off x = 0, beyond the search ({round(100 * max_shift)}% "
+                        f"of the body's size), matches {round(100 * mw['share'])}%: the body is placed far off its "
+                        f"own middle")
     out = {"x0": float(x0), "yaw": float(yaw), "pivot_y": pivot_y,
            "matrix": _plane_matrix(x0, yaw, pivot_y).tolist(), "cost": float(np.median(m["d"])),
            "noise": m["noise"], "noise_axes": m["axes"], "noise_levels": m["levels"], "matched_share": share,
-           "mode": "mirror" if share >= NO_PLANE else "none",
-           "why": "" if share >= NO_PLANE else
-           f"left and right differ too much to mirror ({round(100 * share)}% match)"}
+           "mode": "mirror" if share >= NO_PLANE else "none", "why": why}
     return out
 
 
@@ -809,7 +897,14 @@ def _noise_term(floor: np.ndarray, e_ref: float) -> np.ndarray:
     return np.minimum(floor, NOISE_CAP * e_ref)
 
 
-def _noise_floor(d: np.ndarray, agree: np.ndarray, nf: np.ndarray) -> tuple:
+def _level(low: np.ndarray) -> float:
+    """The level below which shifts like these are noise: their median plus 3 times their
+    median distance from it."""
+    med = float(np.median(low))
+    return med + NOISE_TIMES * float(np.median(np.abs(low - med)))
+
+
+def _noise_floor(d: np.ndarray, agree: np.ndarray, nf: np.ndarray, way: np.ndarray | None = None) -> tuple:
     """(noise, noise per axis, level per axis, level per sample). `noise` is the plan's noise
     floor over all samples; below 3 of it a difference is noise (its level).
 
@@ -821,9 +916,23 @@ def _noise_floor(d: np.ndarray, agree: np.ndarray, nf: np.ndarray) -> tuple:
     axis (u = d / |n_k|, the closer 80% of them): its median is the axis's noise, and its level
     is that median plus 3 times their median distance from it. A shift bunches its distances
     around its own size rather than around 0, so 3 medians would set the level at about twice
-    the largest shift; for noise around 0 the two are about the same. A sample's level is the
-    one its facing shows, sqrt(sum (level_k n_k)^2), never under 3 overall noise floors. An
-    axis with too few samples facing it takes the overall level."""
+    the largest shift; for noise around 0 the two are about the same.
+
+    A skew shifts some of the body one way and some the other (one leg forward of its mirror
+    image, the other leg back), and a plane a little off the middle - closer than the noise can
+    tell - adds the same shift to both: one group's shifts grow, the other's shrink. Read
+    together, the larger group can pull the level under the other group's shifts. So with
+    `way` (per sample and axis, the sign of the mirror image's shift along that axis) each way
+    is also read on its own (the closer 80% of it, when it holds at least 50 samples), and the
+    axis takes the highest of the levels: a plane error within the noise then moves the level
+    with the shifts it makes, and never turns one of the skew's groups into islands. A way read
+    on its own raises the level by no more than such a plane error can (it moves each way by up
+    to 3 noise floors, one up and one down: 6 in all): on a body that matches but for a part on
+    one side, a plane off by a hair puts all the matching surface in one way and leaves the
+    other to the part, whose depth is no noise level.
+
+    A sample's level is the one its facing shows, sqrt(sum (level_k n_k)^2), never under 3
+    overall noise floors. An axis with too few samples facing it takes the overall level."""
     dd = np.where(agree, d, np.inf)
     noise = _noise(dd)
     base = NOISE_TIMES * noise
@@ -831,16 +940,32 @@ def _noise_floor(d: np.ndarray, agree: np.ndarray, nf: np.ndarray) -> tuple:
     for k in range(3):
         a = np.abs(nf[:, k])
         m = a >= AXIS_FACING
-        low = _closer(dd[m] / a[m]) if m.sum() >= max(AXIS_MIN, AXIS_SHARE * len(d)) else np.zeros(0)
+        u = dd[m] / a[m] if m.sum() >= max(AXIS_MIN, AXIS_SHARE * len(d)) else np.zeros(0)
+        low = _closer(u)
         if len(low):
-            med = float(np.median(low))
-            axes.append(max(med, noise))
-            levels.append(max(med + NOISE_TIMES * float(np.median(np.abs(low - med))), base))
+            axes.append(max(float(np.median(low)), noise))
+            lev = _level(low)
+            if way is not None:
+                sg = way[m, k]
+                top = lev + 2.0 * NOISE_TIMES * noise
+                for one in (sg >= 0, sg <= 0):       # (an exact match, 0, counts in both)
+                    lw = _closer(u[one]) if one.sum() >= AXIS_MIN else np.zeros(0)
+                    if len(lw):
+                        lev = max(lev, min(_level(lw), top))
+            levels.append(max(lev, base))
         else:
             axes.append(noise)
             levels.append(base)
     floor = np.sqrt(((np.asarray(levels)[None, :] * nf) ** 2).sum(1))
     return noise, [float(x) for x in axes], [float(x) for x in levels], np.maximum(floor, base)
+
+
+def _ways(r: np.ndarray, hn: np.ndarray) -> np.ndarray:
+    """Per sample and axis of the mirror frame, which way its mirror image is shifted along the
+    axis (the sign of -r / n_k, r the signed distance where the image lands, along the normal
+    there n): a plane off the middle by a little shifts every image the same way, whichever way
+    the surface faces."""
+    return np.sign(-r[:, None] * hn)
 
 
 # ----------------------------------------------------------------------------- shells
@@ -934,6 +1059,28 @@ def _empty_field(S: Surface, pl: dict, sh: list, budget, samples: int) -> dict:
             "vd": v0, "vs": vs0, "vf": v0, "vd_left": v0, "vs_left": vs0, "vf_left": v0, "hidden": np.zeros(S.n, bool)}
 
 
+def _sheet_match(F: _Frame, Q: np.ndarray, nm: np.ndarray, limit: np.ndarray, cand: np.ndarray) -> np.ndarray:
+    """For the mirror images Q (frame) of the samples `cand`, with their mirrored normals nm: the
+    distance along nm, either way, to a surface facing the same way (> 0.3) within `limit`
+    (per sample), else inf. An image that landed just inside a thin sheet - nearest the sheet's
+    far face, which faces the other way - finds the face it belongs to this way."""
+    out = np.full(len(Q), np.inf)
+    idx = np.nonzero(cand)[0]
+    if not len(idx):
+        return out
+    O = (Q[idx] - F.t) @ F.R                         # (the surface's own tree answers in the world)
+    D = nm[idx] @ F.R
+    lim = float(limit[idx].max())
+    for sgn in (1.0, -1.0):
+        dist, tri = F.S.engine.ray_first(O, sgn * D, lim, tris=True)
+        ok = tri >= 0
+        H = O + sgn * D * np.where(ok, dist, 0.0)[:, None]
+        hn = _hit_normals(F.S, H, tri) @ F.R.T
+        good = ok & ((nm[idx] * hn).sum(1) > NORMAL_AGREE) & (dist <= limit[idx])
+        out[idx] = np.where(good, np.minimum(out[idx], dist), out[idx])
+    return out
+
+
 def _local_shift(P: np.ndarray, w: np.ndarray, use: np.ndarray, side: float, kmin: float) -> tuple:
     """A smooth estimate of the shift w at every point P (mirror frame), from the points `use`:
     the median of w over cubes of the given side in the folded frame (|x|, y, z: a point and
@@ -999,7 +1146,9 @@ def field(me, budget: int | None = None, plane: dict | None = None, sh: list | N
                only where d > floor): a difference smaller than that is noise or below what
                any export can hold;
       f        d / tau_keep. A sample that faces the wrong way and lies beyond the growing
-               threshold of an island counts as different whatever its distance.
+               threshold of an island counts as different whatever its distance, unless a
+               surface facing its way lies within tau_keep along its facing (its image sits
+               just inside a thin sheet the skew shifted: _sheet_match).
     The same once the skew is taken out (d_left, s_left, tau_left, f_left, noise_left,
     noise_levels_left; per vertex vd_left, vs_left, vf_left). The skew - an AI mesh's two sides
     shifted against each other across the plane by a few millimetres, smoothly, more here and
@@ -1032,8 +1181,8 @@ def field(me, budget: int | None = None, plane: dict | None = None, sh: list | N
     Np = F.N[idx]
     M, H, tri, d0, hn = F.mirror_hits(F.V[idx], MIN_EDGES * e_ref)
     agree = (Np * [-1.0, 1.0, 1.0] * hn).sum(1) > NORMAL_AGREE
-    noise, axes, levels, floor0 = _noise_floor(d0, agree, Np)
     r = np.where(tri >= 0, ((M - H) * hn).sum(1), 0.0)
+    noise, axes, levels, floor0 = _noise_floor(d0, agree, Np, _ways(r, hn))
     s = np.where(r >= 0, 1, -1).astype(np.int8)
     # the skew: the shift across the plane, w = -r / n_x on samples facing sideways (r the
     # signed distance along the normal where the image lands), from those within the shift's
@@ -1048,7 +1197,7 @@ def field(me, budget: int | None = None, plane: dict | None = None, sh: list | N
     r1 = r + W * nx
     d1 = np.where(fix, np.sqrt(np.maximum(d0 * d0 - r * r, 0.0) + r1 * r1), d0)
     s1 = np.where(np.where(fix, r1, r) >= 0, 1, -1).astype(np.int8)
-    noise_left, _axes_left, levels_left, floor1 = _noise_floor(d1, agree, Np)
+    noise_left, _axes_left, levels_left, floor1 = _noise_floor(d1, agree, Np, _ways(np.where(fix, r1, r), hn))
     floor = _noise_term(floor0, e_ref)
     floor1 = _noise_term(np.where(known, floor1, floor0), e_ref)
     t = np.full(len(idx), np.inf)
@@ -1059,8 +1208,14 @@ def field(me, budget: int | None = None, plane: dict | None = None, sh: list | N
     tau = np.maximum(np.maximum(floor, keep), 1e-12 * S.size)
     tau1 = np.maximum(np.maximum(floor1, keep), 1e-12 * S.size)
     f, f1 = d0 / tau, d1 / tau1
-    f[~agree & (f > GROW_F)] = np.inf
-    f1[~agree & (f1 > GROW_F)] = np.inf
+    # a mirror image whose nearest surface faces another way counts as different whatever its
+    # distance - unless a surface facing its way lies within the tolerance along its facing:
+    # the image sits just inside a thin sheet (a fin, a skirt, an ear) that the skew shifted by
+    # about half its thickness, nearest the sheet's other face
+    odd, odd1 = ~agree & (f > GROW_F), ~agree & (f1 > GROW_F)
+    ds = _sheet_match(F, M, Np * [-1.0, 1.0, 1.0], np.maximum(tau, tau1), odd | odd1)
+    f = np.where(odd, np.where(ds <= tau, np.maximum(d0, ds) / tau, np.inf), f)
+    f1 = np.where(odd1, np.where(ds <= tau1, np.maximum(d1, ds) / tau1, np.inf), f1)
     return {"plane": pl, "shells": sh, "surface": S, "Vf": F.V, "Nf": F.N, "samples": idx, "owner": owner,
             "d": d0, "s": s, "f": f, "t": t, "tau_keep": tau, "matched": agree, "hit": H, "floor": floor,
             "noise": noise, "noise_axes": axes, "noise_levels": levels,
@@ -1077,8 +1232,8 @@ def islands(me, fld: dict | None = None, budget: int | None = None, joints: dict
     """The connected areas where the two sides differ, largest first.
 
     Hysteresis on the field (an island starts where f > 1.5 and grows along the edges while
-    f > 0.75), then closed and opened by 2 rings of edges (small gaps filled, specks and
-    slivers dropped). Islands smaller than (2 e_ref)^2 and islands on buried pieces are
+    f > 0.75), then closed and opened by about one finest quad edge, in rings of edges
+    (close_rings: small gaps filled, specks and slivers dropped). Islands smaller than (2 e_ref)^2 and islands on buried pieces are
     dropped. Then the same on the field with the body's skew taken out (f_left), away from
     those islands: 'faint' islands, a difference the skew hid (a bump on a flank where the
     two sides are also shifted the other way). The skew taken out is an estimate - over a
@@ -1101,19 +1256,22 @@ def islands(me, fld: dict | None = None, budget: int | None = None, joints: dict
                    and area >= 4 e^2 (e of fld's budget, or of `budget` if given); never for
                    a faint island;
       faint        found only once the skew was taken out (its depth and s_share are read
-                   there too)."""
+                   there too).
+    A body with no mirror plane (mode 'none') has no islands: there is nothing to measure
+    across, and nothing will be mirrored."""
     fld = fld if fld is not None else field(me, budget)
-    if not len(fld["samples"]):
-        return []                                   # (no surface to measure)
+    if not len(fld["samples"]) or fld["plane"].get("mode") == "none":
+        return []                                   # (no surface to measure, or no mirror plane to measure across)
     if budget is not None and budget != fld.get("budget"):
         fld = dict(fld, budget=budget, e=math.sqrt(fld["area"] / (budget / 2.0)))
     S = fld["surface"]
-    mask = _hysteresis(S, fld["vf"])
+    rings = close_rings(S, fld["e_ref"])
+    mask = _hysteresis(S, fld["vf"], rings)
     faint = np.zeros(S.n, bool)
     if "vf_left" in fld:
         # what only the field with the skew taken out sees, apart from the islands above
-        faint = _hysteresis(S, fld["vf_left"]) & ~dilate(mask, S.ev, CLOSE_RINGS)
-        faint = dilate(erode(faint, S.ev, CLOSE_RINGS), S.ev, CLOSE_RINGS)
+        faint = _hysteresis(S, fld["vf_left"], rings) & ~dilate(mask, S.ev, rings)
+        faint = dilate(erode(faint, S.ev, rings), S.ev, rings)
     min_area = (MIN_EDGES * fld["e_ref"]) ** 2
     shell_of = np.full(S.n, -1, np.int64)
     for k, rec in enumerate(fld["shells"]):
@@ -1153,15 +1311,23 @@ def islands(me, fld: dict | None = None, budget: int | None = None, joints: dict
     return out
 
 
-def _hysteresis(S: Surface, vf: np.ndarray) -> np.ndarray:
+def close_rings(S: Surface, e_ref: float) -> int:
+    """How many rings of edges islands are closed and opened by: the whole number nearest to one
+    finest quad edge (e_ref) over the mesh's median edge, at least one. A length, not a count:
+    the same body meshed finer or coarser loses the same specks and keeps the same bumps (the
+    plan's 2 rings are 0.9-1.4 finest quad edges on the zoo's meshes)."""
+    return max(1, int(math.floor(CLOSE_EDGES * e_ref / max(S.edge, 1e-300) + 0.5)))
+
+
+def _hysteresis(S: Surface, vf: np.ndarray, rings: int) -> np.ndarray:
     """Vertices in islands of the field vf: seeds where f > 1.5, grown along the edges while
-    f > 0.75, then closed and opened by 2 rings of edges."""
+    f > 0.75, then closed and opened by `rings` rings of edges (close_rings)."""
     seed, grow = vf > SEED_F, vf > GROW_F
     lab = components(S.n, S.ev, grow)
     seeded = np.unique(lab[seed & grow])
     mask = np.isin(lab, seeded) & grow
-    mask = erode(dilate(mask, S.ev, CLOSE_RINGS), S.ev, CLOSE_RINGS)     # close
-    return dilate(erode(mask, S.ev, CLOSE_RINGS), S.ev, CLOSE_RINGS)     # open
+    mask = erode(dilate(mask, S.ev, rings), S.ev, rings)     # close
+    return dilate(erode(mask, S.ev, rings), S.ev, rings)     # open
 
 
 def significant(isl: dict, fld: dict, budget: int | None = None) -> bool:

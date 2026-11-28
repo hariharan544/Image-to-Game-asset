@@ -467,6 +467,39 @@ def test_tau_plane_zero_reads_the_noise_floor_across_x_0(monkeypatch):
     assert b.gap_summary()["tau_plane"] == "zero"
 
 
+def test_place_bbox_centres_the_body_and_moves_its_truth_with_it(monkeypatch):
+    """--place bbox puts a body where the product's assemble step would (centred on its box along
+    x): a body holding a sword out to its right moves by decimetres, its joint hints, bones and
+    part paths move with it, the record says by how much, and --tau-plane true then reads the noise floor
+    across the plane the body was built about, wherever that now is (the same as across x = 0
+    before the move). 'origin' leaves the body as built."""
+    import numpy as np
+
+    import bodies_zoo as Z
+    import zoo_baseline as zb
+    zb._setup(REPO)
+    ob, info = Z.weapon_in_hand(voxel=VOXEL)
+    co0 = Z.coords(ob.data).copy()
+    hint0 = dict(info["joints_hint"])
+    path0 = [tuple(p) for p in info["appendages"]["sword_r"]["path"]]
+    assert zb.place(ob, info, "origin") == 0.0 and np.array_equal(Z.coords(ob.data), co0)
+    args0 = (ob.data, info["truth"], info["labels"], info["face_truth"], info["appendages"])
+    monkeypatch.setattr(zb, "TAU_PLANE", "zero")
+    before = zb.Original(*args0).noise
+    dx = zb.place(ob, info, "bbox")
+    co = Z.coords(ob.data)
+    assert dx > 0.1 and abs(co[:, 0].min() + co[:, 0].max()) < 1e-5, dx
+    assert np.allclose(co, co0 + [dx, 0.0, 0.0], atol=1e-5)
+    assert info["placed_dx"] == dx
+    for j, p in hint0.items():
+        assert np.allclose(info["joints_hint"][j], np.asarray(p) + [dx, 0.0, 0.0]), j
+    assert np.allclose(info["appendages"]["sword_r"]["path"], np.asarray(path0) + [dx, 0.0, 0.0])
+    monkeypatch.setattr(zb, "TAU_PLANE", "true")
+    monkeypatch.setattr(zb, "TRUE_PLANE", [dx])
+    o = zb.Original(ob.data, info["truth"], info["labels"], info["face_truth"], info["appendages"])
+    assert o.tau_plane == dx and abs(o.noise - before) <= 0.05 * max(before, 1e-4), (o.noise, before)
+
+
 def test_unplanned_change_sees_a_relief_mirrored_away():
     """The label-free change (zoo_baseline.compare) measures at the body's noise floor (3 x its
     median mirror gap), never under a quarter of the coarser mesh's edge: an identical copy shows
