@@ -314,6 +314,22 @@ def _replan_horns(p, me, budget: int, plan: dict) -> bool:
     return True
 
 
+IGNORED = "ignored: "      # a plan entry the limb guard refused: it looked like a part, it is not one
+
+
+def _mirror_keeps(arr, m, thick: float) -> bool:
+    """The mirror leaves this region as it is: for most of it the mirror image lies on the
+    surface, the region itself included (a pair of legs found as one region, a centred piece)."""
+    import numpy as np
+    parts_mod = _mod("parts")
+    idx = np.nonzero(m)[0]
+    idx = idx[:: max(1, -(-len(idx) // 4000))]
+    if not len(idx):
+        return True
+    cell = max(float(thick), 2.0 * arr.edge_len)
+    return float(parts_mod.mirror_found(arr.co, arr.co[idx], cell).mean()) > 0.5
+
+
 def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budget: int = 0) -> dict:
     """The parts plan, made ONCE and used by the run (what the director sees is what runs):
     - thin parts without a twin (tail, antenna, trunk) are cut at their neck and remeshed on
@@ -321,7 +337,16 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
     - when a side is chosen for mirroring, parts that mirroring would copy or delete (a tail
       curling to one side) are cut the same way; pairs in another pose are not parts;
     - thick rigid parts (horns) get fewer quads, as far as their curve allows (the root keeps
-      the body's density); ears stay with the body.
+      the body's density); ears stay with the body;
+    - the limb guard has the last word on every one of them: a region it refuses for what the
+      plan would do with it (a cut, a lighter paint or a part's name, for a region that reaches
+      the ground, lies across a leg, runs across the body, is too big or is the body) is not a
+      part. It is not cut, painted or kept apart, and is listed as ignored with the reason; if
+      the mirror would copy or delete it, the body is not mirrored (less change, never more).
+      The guard changes nothing but what it refuses: every region the finder reported, refused
+      or not, still takes the face's strict tolerance off itself (forge_strict back to 1 over
+      the region and 3 rings round it, as before the guard), so no refusal adds crease carving
+      or a stricter shape check where the joint guess put the face on a leg or the body.
     Stored on the body mesh (forge_split + forge_plan); the panel lists it in Step 4."""
     import numpy as np
     dens = _mod("density")
@@ -348,11 +373,31 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
         k = 0
         regions = []
         blocked: list = []
+        guard = _mod("limb_guard").Guard(arr=arr)    # measured once, asked for every region
+        found = np.zeros(len(me.vertices), bool)     # every region the finder reported
         for a in apps:
             m = np.zeros(len(me.vertices), bool)
             m[a["vert_idx"]] = True
+            found |= m
+            thick = a.get("thickness", a["width"])
+            twin = parts_mod.has_twin(arr, m, thick)
+            one_sided = bool(a.get("thin") and not twin and a["kind"] not in ("ear", "horn"))
+            # what the plan would do with it: cut it off, paint it lighter (a horn), or name it a
+            # part (left with the body, or kept as it is when it has no clean cut). A leg found
+            # as a part is not one; the plan keeps it with the body all the same, and stops the
+            # mirror below only if the mirror would change it
+            what = "cut" if one_sided and a.get("cut_ok", True) else \
+                "paint" if a["kind"] == "horn" else "part"
+            ok, why = guard.check(m, what)
+            if not ok:
+                # not a part: nothing is done to it. Kept with the body as it is, so a region
+                # the mirror would change stops the mirror (as a part with no clean cut does)
+                out[a["name"]] = IGNORED + why
+                if one_sided and not _mirror_keeps(arr, m, thick):
+                    blocked.append((a["name"], m))
+                    out[a["name"]] += ": body NOT mirrored"
+                continue
             regions.append((a, m))
-            twin = parts_mod.has_twin(arr, m, a.get("thickness", a["width"]))
             # split only thin parts WITHOUT a twin; paired ears/horns stay with the mirrored
             # body, where they come out symmetric without extra seams near the face
             if a.get("thin") and not twin and a["kind"] not in ("ear", "horn") and not a.get("cut_ok", True):
@@ -375,6 +420,14 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
             for kk in [int(x) for x in np.unique(extra) if x > 0]:
                 m = extra == kk
                 name = next((a["name"] for a, am in regions if (am & m).sum() > 0.3 * m.sum()), f"part_{kk}")
+                ok, why = guard.check(m, "cut")
+                if not ok:
+                    # one-sided, so the mirror would copy or delete it: not mirrored
+                    where = "left" if float(arr.co[m, 0].mean()) > 0 else "right"
+                    label = name if not name.startswith("part_") else f"one-sided part on the {where}"
+                    blocked.append((label, None))
+                    out[label] = f"{IGNORED}{why}: body NOT mirrored"
+                    continue
                 out[name] = "separate: one-sided, kept as it is when mirroring"
                 ids[m & (ids == 0)] = kk
                 names[str(kk)] = name
@@ -397,6 +450,8 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
             if m is not None and (ids[m] > 0).mean() > 0.6:
                 if str(out.get(name, "")).startswith("with the body"):
                     out[name] = "separate: one-sided, kept as it is when mirroring"
+                elif str(out.get(name, "")).startswith(IGNORED):
+                    out[name] = str(out[name]).replace(": body NOT mirrored", "")
                 continue
             still.append(name)
         blocked = still
@@ -408,9 +463,7 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
         me["forge_split_names"] = names
         # rigid horns: half the quads (they never deform, only their shape matters)
         horn = np.zeros(len(me.vertices), bool)
-        app_all = np.zeros(len(me.vertices), bool)
         for a, m in regions:
-            app_all |= m
             if a["kind"] == "horn":
                 horn |= m
         if horn.any() and dens.QR_ATTR in me.color_attributes and (paint or first_plan):
@@ -419,12 +472,14 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
             # for another side must not wipe the director's paint
             r, hid, names = _horn_radius(arr.co, regions)
             _paint_horns(p, me, dens.vertex_factors(me), r, hid, names, budget, out)
-        # face creases are carved on the FACE only: ear, horn and tail roots are not creases
+        # face creases are carved on the FACE only: ear, horn and tail roots are not creases.
+        # Over every region found, the guard's refusals included: a refused region keeps what
+        # the plan did before the guard (the guard changes nothing but what it refuses)
         sa = me.attributes.get(dens.STRICT_ATTR)
-        if sa is not None and app_all.any() and (paint or first_plan):
+        if sa is not None and found.any() and (paint or first_plan):
             sv = np.empty(len(me.vertices), np.float32)
             sa.data.foreach_get("value", sv)
-            sv[dens._dilate(app_all, me, 3)] = 1.0
+            sv[dens._dilate(found, me, 3)] = 1.0
             sa.data.foreach_set("value", sv)
         p["forge_plan"] = out
     return out
@@ -517,8 +572,15 @@ def part_words(name) -> str:
     return _mod("appendages").plain_name(name)
 
 
+# what the limb guard refused: a leg, the body, a band across it, or too big for one part. The
+# plan does nothing to it in Step 4 (it stays with the body); Step 8 may still rig a limb the
+# body stands on (a tentacle) as a chain
+IGNORED_HEAD = "Looked like a part but is not one (stays with the body):"
+
+
 def plan_rows() -> list:
-    """The parts plan as short panel lines, parts in plain words (read-only: safe in draw)."""
+    """The parts plan as short panel lines, parts in plain words (read-only: safe in draw).
+    What the limb guard refused comes last, under its own heading, each with its reason."""
     body = None
     for p in parts():
         if G.kind(p) == "body":
@@ -527,7 +589,11 @@ def plan_rows() -> list:
     groups: dict = {}
     for name, what in plan.items():
         groups.setdefault(str(what), []).append(str(name))
-    return [f"{', '.join(part_words(n) for n in sorted(v))}: {k}" for k, v in sorted(groups.items())]
+    rows = [f"{', '.join(part_words(n) for n in sorted(v))}: {k}" for k, v in sorted(groups.items())
+            if not k.startswith(IGNORED)]
+    gone = [f"{', '.join(part_words(n) for n in sorted(v))}: {k[len(IGNORED):]}" for k, v in sorted(groups.items())
+            if k.startswith(IGNORED)]
+    return rows + ([IGNORED_HEAD] + gone if gone else [])
 
 
 MIN_TRIS_PER_PART = 300
@@ -1120,6 +1186,29 @@ def save_painted() -> int:
 
 # ----------------------------------------------------------------------------- step 8: rig
 
+def _guarded_parts(body, apps) -> tuple:
+    """The parts found on the new body mesh that the limb guard lets Step 8 rig (a chain) or
+    keep rigid (a horn), and {name: why} for those it refuses. A chain is refused only when it
+    is the body itself or lies across a leg (no tail chain over the hips and both thighs); a
+    tentacle or a coil the body stands on is still rigged. A rigid part is refused also when
+    it reaches the ground (no stiff leg, no rigid head)."""
+    import numpy as np
+    if not apps:
+        return apps, {}
+    parts_mod = _mod("parts")
+    arr = parts_mod.MeshArrays(body.data)
+    arr.to_world(np.array(body.matrix_world))
+    guard = _mod("limb_guard").Guard(arr=arr)
+    keep, ignored = [], {}
+    for a in apps:
+        ok, why = guard.check(np.asarray(a["vert_idx"], np.int64), "rigid" if a["kind"] == "horn" else "chain")
+        if ok:
+            keep.append(a)
+        else:
+            ignored[a["name"]] = f"not a part (ignored): {why}"
+    return keep, ignored
+
+
 def place_joints() -> dict:
     """Guess the joints from the body's T-pose and put Auto-Rig Pro's reference bones there."""
     if not has_addon_op("arp.append_arp"):
@@ -1136,7 +1225,9 @@ def place_joints() -> dict:
     except Exception as exc:                          # noqa: BLE001
         apps = []
         report["extras_error"] = str(exc)
+    apps, ignored = _guarded_parts(body, apps)
     report["extras"] = _mod("arp_rig").add_extras(rig, apps, {})
+    report["extras"].setdefault("skipped", {}).update(ignored)
     # each rigged appendage's surface, for the bind: its bones must not move the body around it
     try:
         report["extras"]["regions"] = _mod("arp_rig").store_regions(body, apps, report["extras"].get("chains", []))
