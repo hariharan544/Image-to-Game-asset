@@ -1342,7 +1342,8 @@ def _draw_retopo(col, st):
         c = col.column(align=True)
         c.label(text="Extra parts found:", icon="OUTLINER_OB_ARMATURE")
         for line in plan:
-            c.label(text="   " + line)
+            for _icon, row in _wrapped("NONE", line, first="" if line == S.IGNORED_HEAD else "   ", rest="     "):
+                c.label(text=row)
         if S.plan_needed(st.symmetry):
             c.label(text="   (made for another symmetry choice: Show or Run updates it)", icon="INFO")
     _btn(col, "retopo_run", "Run retopology", "MOD_REMESH", 1.3)

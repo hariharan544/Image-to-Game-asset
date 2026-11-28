@@ -694,7 +694,22 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
             import numpy as np
             extra = _dens.one_sided_parts(backup, ids)
             if extra.any():
+                # the limb guard has the last word, as in the plan: a region it refuses is
+                # not cut, and as the mirror would copy or delete it, the body is not mirrored
+                from .limb_guard import Guard
+                guard = Guard(backup)
+                kept = []
+                for k in [int(x) for x in np.unique(extra) if x > 0]:
+                    ok, why = guard.check(extra == k, "cut")
+                    if not ok:
+                        extra[extra == k] = 0
+                        kept.append(why)
+                if kept:
+                    backup["forge_mirror_blocked"] = "one-sided part"
+                    split_report.append((0, f"a one-sided part was not cut: {kept[0]}"))
                 ids = np.where(extra > 0, extra, ids if ids is not None else 0).astype(np.int32)
+                if not ids.any():
+                    ids = None
         if ids is not None or mirror:
             full_backup = backup
             backup = keep_tmp(full_backup.copy())
