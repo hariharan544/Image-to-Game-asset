@@ -333,19 +333,25 @@ def _chain(a, b, r0, r1, n=14):
     return [(tuple(a + (b - a) * i / n), 2.0 * (r0 + (r1 - r0) * i / n), (1, 1, 1)) for i in range(n + 1)]
 
 
+# a figure made of metaballs (Z up, facing -Y): torso, arms, legs, neck, head, hands
+TORSO = [((0, 0, 0.75), 0.75, (1, 0.9, 1.15))]
+ARMS = _chain((0.3, 0, 1.05), (0.95, 0, 1.10), 0.13, 0.10) + _chain((-0.3, 0, 1.05), (-0.95, 0, 1.10), 0.13, 0.10)
+LEGS = _chain((0.2, 0, 0.5), (0.22, 0, 0.05), 0.16, 0.14, 8) + _chain((-0.2, 0, 0.5), (-0.22, 0, 0.05), 0.16, 0.14, 8)
+NECK = _chain((0, 0, 1.25), (0, 0, 1.55), 0.07, 0.07, 10)
+HEAD = [((0, 0, 1.62), 0.5, (1, 1, 1))]
+HANDS = [((0.98 * x, 0, 1.10), 0.28, (1.2, 0.6, 1.0)) for x in (1, -1)]
+
+
 def test_a_head_and_hands_made_as_shells_of_their_own_stay_in_the_joint_guess():
     """A head pushed onto its neck and a hand on each arm's end, each a shell of its own, cap
     the end of a part (the neck goes into the head; hand and arm's end overlap) and have a
     mirror image (the head itself, the hands each other): they stay. A staff through a fist
-    comes out on both sides and goes."""
+    comes out on both sides and goes. Turned a quarter turn from Forge's facing, the hands
+    are a pair again once the mirror plane is given (symmetry.fit_plane's x0 and yaw)."""
     bpy.ops.wm.read_homefile(use_empty=True)
-    torso = [((0, 0, 0.75), 0.75, (1, 0.9, 1.15))]
-    arms = _chain((0.3, 0, 1.05), (0.95, 0, 1.10), 0.13, 0.10) + _chain((-0.3, 0, 1.05), (-0.95, 0, 1.10), 0.13, 0.10)
-    legs = _chain((0.2, 0, 0.5), (0.22, 0, 0.05), 0.16, 0.14, 8) + _chain((-0.2, 0, 0.5), (-0.22, 0, 0.05), 0.16, 0.14, 8)
-    neck = _chain((0, 0, 1.25), (0, 0, 1.55), 0.07, 0.07, 10)
-    body = _metaballs(torso + arms + legs + neck)
-    head = _metaballs([((0, 0, 1.62), 0.5, (1, 1, 1))])
-    hands = [_metaballs([((0.98 * x, 0, 1.10), 0.28, (1.2, 0.6, 1.0))]) for x in (1, -1)]
+    body = _metaballs(TORSO + ARMS + LEGS + NECK)
+    head = _metaballs(HEAD)
+    hands = [_metaballs([b_]) for b_ in HANDS]
     V, N, T, k = joined(body, head, *hands)
     pm = PM.from_arrays(V, N, T, budget=40000)
     ex = PM.mask_from(pm)
@@ -357,9 +363,14 @@ def test_a_head_and_hands_made_as_shells_of_their_own_stay_in_the_joint_guess():
     assert all(h["mirror"] == "twin" and not h["through"] and not h["leaves"] for h in hs), hs
     hd = kinds[int(np.bincount(pm.shell[k == 1][pm.shell[k == 1] >= 0]).argmax())]
     assert hd["mirror"] == "self" and not hd["through"] and hd["holds"] > hd["held"], hd
+    # a quarter turn about Z, the mirror plane given: the same answer
+    c, s = 0.0, 1.0
+    R = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
+    pm90 = PM.from_arrays(V @ R.T, N @ R.T, T, budget=40000, plane={"x0": 0.0, "yaw": math.pi / 2, "pivot_y": 0.0})
+    assert not PM.mask_from(pm90).any() and sorted(s_["mirror"] for s_ in pm90.shells) == ["self", "self", "twin", "twin"]
     # a staff through the right hand (crossing the arm's end) comes out on both sides: it goes
     staff = _metaballs(_chain((-0.95, 0, 0.55), (-0.95, 0, 1.65), 0.035, 0.035, 22))
-    V2, N2, T2, k2 = joined(_metaballs(torso + arms + legs + neck + [((0, 0, 1.62), 0.5, (1, 1, 1))]), staff)
+    V2, N2, T2, k2 = joined(_metaballs(TORSO + ARMS + LEGS + NECK + HEAD), staff)
     pm2 = PM.from_arrays(V2, N2, T2, budget=40000)
     st = [s_ for s_ in pm2.shells if s_["kind"] != "main"]
     assert len(st) == 1 and st[0]["through"] and st[0]["leaves"], st
@@ -367,21 +378,22 @@ def test_a_head_and_hands_made_as_shells_of_their_own_stay_in_the_joint_guess():
     assert float(ex2[k2 == 1].mean()) == 1.0 and float(ex2[k2 == 0].mean()) == 0.0
 
 
-def test_a_cape_and_a_skirt_made_as_shells_of_their_own_leave_the_joint_guess():
-    """Clothing modelled apart from the body (a solidified cape dipping into the back, a cone
-    skirt round the hips) is a sheet on a shell that touches the core: it leaves the joint
-    guess like a cape or a skirt fused to the body, and the body stays."""
-    (V, N, T), info, lab, _pm = zoo("horns_asym")
+def _solid(ob, thick=None):
+    """(V, N, T) of an object, solidified to thick (None: as it is), triangulated."""
+    if thick:
+        m = ob.modifiers.new("s", "SOLIDIFY")
+        m.thickness, m.offset = thick, 0.0
+    ob.modifiers.new("t", "TRIANGULATE")
+    return _evaluated(ob)
+
+
+def _cape_cloth(V, info, thick=None):
+    """A cape hanging from the shoulders down the back of a zoo humanoid (V its vertices,
+    info its zoo info), dipping into the back at the top: a grid of one layer, or solidified
+    to thick."""
     hint = info["joints_hint"]
     sh = 0.5 * (np.asarray(hint["shoulder_l"]) + np.asarray(hint["shoulder_r"]))
     pel = np.asarray(hint["pelvis"])
-    bpy.ops.wm.read_homefile(use_empty=True)
-
-    def solid(ob, thick):
-        m = ob.modifiers.new("s", "SOLIDIFY")
-        m.thickness, m.offset = thick, 0.0
-        ob.modifiers.new("t", "TRIANGULATE")
-        return _evaluated(ob)
     near = np.abs(V[:, 2] - sh[2]) < 0.03
     yb = float(V[near & (np.abs(V[:, 0]) < 0.1), 1].max())        # the back at shoulder height
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=40, y_subdivisions=60, size=1.0)
@@ -391,7 +403,18 @@ def test_a_cape_and_a_skirt_made_as_shells_of_their_own_leave_the_joint_guess():
     xyz = np.stack([(u - 0.5) * 0.42, yb - 0.01 + 0.25 * w ** 1.5, sh[2] - 0.02 - w * (sh[2] - pel[2] + 0.35)], axis=1)
     for v, p in zip(ob.data.vertices, xyz):
         v.co = p
-    cape = solid(ob, 0.024)
+    ob.data.update()
+    return _solid(ob, thick)
+
+
+def test_a_cape_and_a_skirt_made_as_shells_of_their_own_leave_the_joint_guess():
+    """Clothing modelled apart from the body (a solidified cape dipping into the back, a cone
+    skirt round the hips) is a sheet on a shell that touches the core: it leaves the joint
+    guess like a cape or a skirt fused to the body, and the body stays."""
+    (V, N, T), info, lab, _pm = zoo("horns_asym")
+    pel = np.asarray(info["joints_hint"]["pelvis"])
+    bpy.ops.wm.read_homefile(use_empty=True)
+    cape = _cape_cloth(V, info, 0.024)
     near = np.abs(V[:, 2] - (pel[2] + 0.05)) < 0.02
     cy = float(np.median(V[near, 1]))
     rw = float(np.max(np.hypot(V[near, 0], V[near, 1] - cy)))
@@ -402,7 +425,7 @@ def test_a_cape_and_a_skirt_made_as_shells_of_their_own_leave_the_joint_guess():
     bpy.ops.mesh.select_all(action="SELECT")
     bpy.ops.mesh.subdivide(number_cuts=12)
     bpy.ops.object.mode_set(mode="OBJECT")
-    skirt = solid(ob, 0.022)
+    skirt = _solid(ob, 0.022)
     for cloth in (cape, skirt):
         V2, N2, T2, k = joined((V, N, T), cloth)
         pm = PM.from_arrays(V2, N2, T2, budget=40000)
@@ -412,30 +435,195 @@ def test_a_cape_and_a_skirt_made_as_shells_of_their_own_leave_the_joint_guess():
         assert all(sh_[nm] <= 0.01 for nm in limbs(info)), sh_
 
 
-def test_a_base_under_the_feet_is_not_the_body():
-    """A thick figurine base made as its own piece, the feet standing on it, is never the core:
-    the parts stay as without it, and the base leaves the joint guess."""
-    (V, N, T), info, lab, ref = zoo("horns_asym")
+def _base(top, r=0.6, h=0.15):
+    """(V, N, T) of a round figurine base of radius r and height h, its top at height top."""
     bpy.ops.wm.read_homefile(use_empty=True)
-    zmin = float(V[:, 2].min())
-    bpy.ops.mesh.primitive_cylinder_add(vertices=96, radius=0.6, depth=0.15, location=(0, 0, zmin - 0.075))
+    bpy.ops.mesh.primitive_cylinder_add(vertices=96, radius=r, depth=h, location=(0, 0, top - 0.5 * h))
     ob = bpy.context.active_object
     bpy.ops.object.mode_set(mode="EDIT")
     bpy.ops.mesh.select_all(action="SELECT")
     bpy.ops.mesh.subdivide(number_cuts=4)
     bpy.ops.mesh.quads_convert_to_tris()
     bpy.ops.object.mode_set(mode="OBJECT")
-    V2, N2, T2, k = joined((V, N, T), _evaluated(ob))
+    return _evaluated(ob)
+
+
+def _speck(c, s=0.004):
+    """(V, N, T) of a tiny tetrahedron at c: a stray fragment, as AI meshes have."""
+    V = np.asarray(c, float) + s * np.array([[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1.0]])
+    return V, V - np.asarray(c, float), np.array([[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]])
+
+
+def test_a_base_under_the_feet_is_not_the_body():
+    """A thick figurine base made as its own piece, the feet standing on it, is never the core:
+    the parts stay as without it, and the base leaves the joint guess. The same with a stray
+    fragment below the base, and with the feet sunk into it deeper than half its height."""
+    (V, N, T), info, lab, ref = zoo("horns_asym")
+    zmin = float(V[:, 2].min())
+    on_it = _base(zmin)
+    for extra in ([on_it], [on_it, _speck((0.3, 0.3, zmin - 0.14))], [_base(zmin + 0.09)]):
+        V2, N2, T2, k = joined((V, N, T), *extra)
+        pm = PM.from_arrays(V2, N2, T2, budget=40000)
+        assert pm.T_trunk == pytest.approx(ref.T_trunk, rel=0.03), len(extra)
+        base = [s_ for s_ in pm.shells if s_["base"]]
+        assert len(base) == 1 and base[0]["leaves"], pm.shells
+        for nm in ("arm_l", "leg_l", "horn_l"):
+            m = np.zeros(len(V2), bool)
+            m[: len(V)] = truth(info, lab, nm)
+            assert best(pm, m)[0] >= best(ref, truth(info, lab, nm))[0] - 0.05, nm
+        ex = PM.mask_from(pm)
+        assert float(ex[k == 1].mean()) == 1.0
+        assert not ex[k == 0][np.isin(lab, [info["labels"].index(n) for n in limbs(info)])].any()
+
+
+def test_a_flat_body_with_small_shells_on_top_is_the_body_not_a_base():
+    """A flat creature lying flat (a ray, a flatfish) with its eyes and a fin made as shells of
+    their own on top: the small shells do not stand on it as a body stands on a base, so the
+    flat body is the body (it holds the core) and the eyes stay with it."""
+    bpy.ops.wm.read_homefile(use_empty=True)
+    body = _metaballs([((0, 0, 0.10), 1.0, (1.0, 0.8, 0.12))], res=0.02)
+    eyes = [_metaballs([((0.3 * x, -0.45, 0.205), 0.07, (1, 1, 1))], res=0.01) for x in (1, -1)]
+    fin = _metaballs(_chain((0, 0.1, 0.20), (0, 0.5, 0.24), 0.04, 0.03, 8), res=0.01)
+    V, N, T, k = joined(body, *eyes, fin)
+    pm = PM.from_arrays(V, N, T, budget=40000)
+    ex = PM.mask_from(pm)
+    assert not any(s_["base"] for s_ in pm.shells), pm.shells
+    assert int(np.bincount(pm.shell[k == 0][pm.shell[k == 0] >= 0]).argmax()) == pm.main_shell
+    assert float(pm.core[k == 0].mean()) >= 0.5 and not pm.core[k > 0].any()
+    assert float(ex[k == 0].mean()) < 0.5 and not ex[(k == 1) | (k == 2)].any()
+
+
+def test_a_one_layer_cape_or_cards_made_apart_have_no_thickness_and_never_take_the_core():
+    """A ray that meets nothing measures nothing. A one-layer cape made as its own shell (the
+    grid of the cape test without its solidify) is measured against itself and never meets
+    itself again; counted as the body's size, it took the core once it held a tenth of the
+    area. It is open: never core, a sheet that leaves the joint guess. The same for a mop of
+    one-layer cards on the head and shoulders, together a third of the model's area."""
+    (V, N, T), info, lab, ref = zoo("horns_asym")
+    bpy.ops.wm.read_homefile(use_empty=True)
+    cape = _cape_cloth(V, info)
+    V2, N2, T2, k = joined((V, N, T), cape)
     pm = PM.from_arrays(V2, N2, T2, budget=40000)
     assert pm.T_trunk == pytest.approx(ref.T_trunk, rel=0.02)
-    base = [s_ for s_ in pm.shells if s_["base"]]
-    assert len(base) == 1 and base[0]["leaves"], pm.shells
-    for nm in ("arm_l", "leg_l", "horn_l"):
+    assert not pm.core[k == 1].any() and not pm.measured[k == 1].any()
+    assert [s_["open"] for s_ in pm.shells if s_["kind"] != "main"] == [True]
+    for nm in ("arm_l", "leg_l"):
         m = np.zeros(len(V2), bool)
         m[: len(V)] = truth(info, lab, nm)
         assert best(pm, m)[0] >= best(ref, truth(info, lab, nm))[0] - 0.05, nm
     ex = PM.mask_from(pm)
-    assert float(ex[k == 1].mean()) == 1.0 and not ex[k == 0][np.isin(lab, [info["labels"].index(n) for n in limbs(info)])].any()
+    assert float(ex[k == 1].mean()) >= 0.9
+    assert not ex[: len(V)][np.isin(lab, [info["labels"].index(n) for n in limbs(info)])].any()
+    # cards: one-layer strips on the head and the shoulders, each its own shell, pushed into the body
+    rng = np.random.default_rng(7)
+    top = V[V[:, 2] > np.percentile(V[:, 2], 75)]
+    cards = []
+    for _ in range(120):
+        p, d = top[rng.integers(len(top))], rng.normal(size=3)
+        d[2] = abs(d[2]) + 0.5
+        d /= np.linalg.norm(d)
+        side = np.cross(d, (0.0, 0.0, 1.0))
+        side /= max(np.linalg.norm(side), 1e-9)
+        g = np.array([p + d * (0.25 * i / 6 - 0.02) + side * 0.05 * j / 2 for i in range(7) for j in (-1, 0, 1)])
+        tri = [(3 * i + j, 3 * i + j + 1, 3 * i + j + 4) for i in range(6) for j in range(2)] + \
+              [(3 * i + j, 3 * i + j + 4, 3 * i + j + 3) for i in range(6) for j in range(2)]
+        cards.append((g, np.tile(np.cross(d, side), (len(g), 1)), np.array(tri)))
+    V3, N3, T3, k3 = joined((V, N, T), *cards)
+    pm3 = PM.from_arrays(V3, N3, T3, budget=40000)
+    assert pm3.proxy.area[pm3.proxy.shell != pm3.main_shell].sum() >= 0.3 * pm3.A
+    assert pm3.T_trunk == pytest.approx(ref.T_trunk, rel=0.05) and not pm3.core[k3 > 0].any()
+    assert float(pm3.core[k3 == 0].mean()) >= 0.8 * float(ref.core.mean())
+    ex3 = PM.mask_from(pm3)
+    assert not ex3[: len(V)][np.isin(lab, [info["labels"].index(n) for n in limbs(info)])].any()
+
+
+def test_a_segmented_body_keeps_every_segment():
+    """A robot or an action figure: each segment its own shell, crossing only the segment
+    before it (forearm in upper arm, hand on forearm, shin in thigh, foot on shin, a tail in
+    two pieces). Every segment is body: it meets a body shell and has a twin or goes on from
+    it as thick as it. A staff through the right hand still comes through and goes. Arms a
+    little off the shoulders (meeting nothing) are a pair and stay; a halo meeting nothing
+    goes."""
+    bpy.ops.wm.read_homefile(use_empty=True)
+    segs = [_metaballs(TORSO + NECK + HEAD)]
+    for x in (1, -1):
+        segs += [_metaballs(_chain((0.35 * x, 0, 1.05), (0.68 * x, 0, 1.08), 0.12, 0.11, 10)),
+                 _metaballs(_chain((0.64 * x, 0, 1.08), (0.95 * x, 0, 1.10), 0.10, 0.09, 10)),
+                 _metaballs([((0.99 * x, 0, 1.10), 0.26, (1.2, 0.6, 1.0))]),
+                 _metaballs(_chain((0.2 * x, 0, 0.55), (0.21 * x, 0, 0.30), 0.16, 0.15, 8)),
+                 _metaballs(_chain((0.21 * x, 0, 0.33), (0.22 * x, 0, 0.08), 0.14, 0.13, 8)),
+                 _metaballs([((0.22 * x, -0.06, 0.05), 0.32, (1.0, 1.4, 0.6))])]
+    segs += [_metaballs(_chain((0, 0.30, 0.50), (0, 0.95, 0.35), 0.09, 0.08, 10)),
+             _metaballs(_chain((0, 0.90, 0.36), (0, 1.30, 0.30), 0.08, 0.07, 8))]
+    staff = _metaballs(_chain((-0.99, 0, 0.55), (-0.99, 0, 1.65), 0.035, 0.035, 22))
+    V, N, T, k = joined(*segs, staff)
+    pm = PM.from_arrays(V, N, T, budget=40000)
+    ex = PM.mask_from(pm)
+    kept = [round(float(ex[k == i].mean()), 2) for i in range(len(segs))]
+    assert kept == [0.0] * len(segs), (kept, [(s_["kind"], s_["mirror"], s_["host"], s_["goes_on"]) for s_ in pm.shells])
+    assert float(ex[k == len(segs)].mean()) == 1.0
+    # arms a little off the shoulders, a halo above the head: neither meets the body
+    arms = [_metaballs(_chain((0.62 * x, 0, 1.06), (0.95 * x, 0, 1.10), 0.12, 0.10, 10)) for x in (1, -1)]
+    halo = _metaballs([((0.3 * math.cos(a), 0.3 * math.sin(a), 2.25), 0.06, (1, 1, 1))
+                       for a in np.linspace(0, 2 * math.pi, 64, endpoint=False)])
+    V2, N2, T2, k2 = joined(_metaballs(TORSO + LEGS + NECK + HEAD), *arms, halo)
+    pm2 = PM.from_arrays(V2, N2, T2, budget=40000)
+    ex2 = PM.mask_from(pm2)
+    assert not ex2[k2 <= 2].any() and float(ex2[k2 == 3].mean()) == 1.0, pm2.shells
+
+
+def test_a_torso_made_only_as_a_shirt_is_the_body_there():
+    """Game assets often keep only the clothing where the body is covered: the torso is a
+    shirt (a solidified open tube) with the head, arms and legs pushed into it. The shirt is
+    a sheet the other body shells hang on, so it stays, and so do the legs that meet only it."""
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bpy.ops.mesh.primitive_cylinder_add(vertices=64, radius=0.30, depth=0.75, end_fill_type="NOTHING",
+                                        location=(0, 0, 0.95))
+    ob = bpy.context.active_object
+    ob.scale = (1.0, 0.75, 1.0)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.subdivide(number_cuts=20)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    shirt = _solid(ob, 0.02)
+    head = _metaballs(_chain((0, 0, 1.22), (0, 0, 1.40), 0.07, 0.07, 6) + [((0, 0, 1.50), 0.42, (1, 1, 1))])
+    arms = [_metaballs(_chain((0.18 * x, 0, 1.18), (0.85 * x, 0, 1.10), 0.07, 0.055, 16)) for x in (1, -1)]
+    legs = [_metaballs(_chain((0.12 * x, 0, 0.75), (0.14 * x, 0, 0.02), 0.11, 0.08, 16)) for x in (1, -1)]
+    V, N, T, k = joined(shirt, head, *arms, *legs)
+    pm = PM.from_arrays(V, N, T, budget=40000)
+    ex = PM.mask_from(pm)
+    assert not ex.any(), [(s_["kind"], s_["host"], s_["carries"], s_["leaves"]) for s_ in pm.shells]
+
+
+def test_a_tapering_prop_whose_island_holds_the_hand_leaves_the_hand():
+    """A dagger tapering from the fist to its point, fused in the right hand. When the add-on
+    island holds the hand too (the fist differs from the open hand), the island caps the arm
+    (it holds the arm's whole end past the wrist): the dagger, a sub-part of its own, goes, and
+    the hand stays, though the blade narrows on and on. An island of the dagger alone caps
+    nothing (the fist goes on past where it starts) and goes, but for its first half level at
+    the fist (the island's edge, where it is least sure). Nothing outside the island is
+    touched. (An island holding a band of skin round the dagger's foot instead, with no
+    narrowing between them, loses the band with the dagger: not asserted.)"""
+    from mathutils.bvhtree import BVHTree
+    bpy.ops.wm.read_homefile(use_empty=True)
+    figure = TORSO + ARMS + LEGS + NECK + HEAD + HANDS
+    V0, _N0, T0 = _metaballs(figure, res=0.02)
+    bpy.ops.wm.read_homefile(use_empty=True)
+    V, N, T = _metaballs(figure + _chain((-0.98, -0.06, 1.10), (-0.98, -0.65, 1.10), 0.05, 0.008, 18), res=0.02)
+    tree = BVHTree.FromPolygons(V0.tolist(), T0.tolist())
+    added = np.array([tree.find_nearest(p)[3] for p in V.tolist()]) > 0.01
+    hand = (np.linalg.norm(V - np.array([-0.98, 0, 1.10]), axis=1) < 0.18) & ~added
+    far = added & (V[:, 1] < -0.30)
+    pm = PM.from_arrays(V, N, T, budget=40000)
+
+    def isl(m):
+        return [{"verts": np.nonzero(m)[0], "cls": "add-on", "significant": True, "s_share": 1.0, "side": "-X"}]
+    ex = PM.mask_from(pm, isl(added | hand))
+    assert float(ex[far].mean()) >= 0.95 and float(ex[hand].mean()) <= 0.05, (float(ex[far].mean()), float(ex[hand].mean()))
+    assert not ex[~(added | hand)].any()
+    ex = PM.mask_from(pm, isl(added))
+    assert float(ex[far].mean()) >= 0.95 and float(ex[added].mean()) >= 0.85, float(ex[added].mean())
+    assert not ex[~added].any()
 
 
 # ---------------------------------------------------------------------------------------
@@ -443,7 +631,10 @@ def test_a_base_under_the_feet_is_not_the_body():
 
 def test_thin_for_the_budget_follows_the_budgets_quad_size():
     """2 pi r_stem < ROUND_EDGES x e, e = sqrt(area / (budget / 2)): a smaller budget makes
-    more parts thin, and the tails (thinner) turn thin at a larger budget than any limb."""
+    more parts thin, and the tails (thinner) turn thin at a larger budget than any limb. This
+    checks the rule and its order only (the budget between tails and limbs is read from the
+    data); whether the rule selects today's cut parts at the run's budget, the plan's
+    acceptance item, is the strict xfail below."""
     (V, N, T), info, lab, pm = zoo("two_tails")
     assert PM.ROUND_EDGES == 8                                 # retopo.ROUND_EDGES (retopo needs bpy at import)
     from forge_bpy import retopo

@@ -2,7 +2,9 @@
 
 How thick the surface is at a point (its shape diameter: how far a small cone of inward rays
 travels before it leaves the surface again) tells the body's main mass from what grows out of
-it, with no skeleton and no guess about what kind of body it is:
+it, with no skeleton and no guess about what kind of body it is. A ray that meets nothing
+measures nothing: a one-layer surface made as its own piece (a cloth plane, a card) has no
+thickness, is never core and is read as a sheet.
 
   - The core is the body's main mass: the connected region at least half as thick as the
     trunk, the trunk's thickness being the 90th percentile on the largest thick region. A
@@ -39,11 +41,14 @@ whether it is thin for the triangle budget (fewer than ROUND_EDGES quads of the 
 fit round its stem, so the remesher could not keep it round).
 
 exclusion_mask() gives the joint guess the vertices to leave out, per VERTEX: sheets hanging
-off the core (wings, capes, skirts, fins, also when made as shells of their own), add-ons that
-stick out on one side, beyond their nearest narrowing (a held sword, a shield, a cannon; the
-hand that holds it and the bare place on the other side stay), and shells that are not body:
-a base, a halo, a staff through a fist, a shield strapped on. A leg under a skirt stays: only
-the skirt's sheet goes; a head, hands or boots made as shells of their own stay.
+off the body (wings, capes, skirts, fins, also when made as shells of their own, one-layer or
+solid), add-ons that stick out on one side, past their first narrowing (a held sword's blade;
+a shield or a shoulder cannon whole; the hand that holds it and the bare place on the other
+side stay), and shells that are not body: a base, a halo, a staff through a fist, a shield
+strapped on. A leg under a skirt stays: only the skirt's sheet goes. A head, hands or
+boots made as shells of their own stay, so do the segments of a segmented body (each on the
+one above it), arms a little off the shoulders, and a torso made only as a shirt that the
+limbs are pushed into.
 
 Principles:
   - Every threshold is a ratio of a measured size: thickness, girth, a part's own length, the
@@ -55,17 +60,22 @@ Principles:
     proxy point ("carried by cell"). The walks and loops cost what the proxy costs; the rays
     and the vertex grouping still grow with the mesh (about 3 s at 80k vertices, 7 s at 340k).
   - Deterministic: proxy points are the lowest vertex of their piece, ties go to the lowest
-    index, parts are numbered by area then by their lowest vertex. No set or dict order
-    decides a result.
+    index, parts are numbered by area then by their lowest vertex, shells are walked by area
+    then id. No set or dict order decides a result (sets and dicts are only looked up, or
+    filled and read in a fixed order).
   - Measure, don't name: shapes and descriptors only, never kinds.
   - Fail toward less: where a measure is unsure (no loop to measure, too few points) the
     answer is the plainer one: no sub-part, not thin for the budget, not left out.
-  - The body is never looked for on a flat slab the rest stands on (a figurine's base made as
-    its own piece); a base modelled in one piece with the body is flagged in notes.
+  - The body is never looked for on a flat slab that carries the rest (a figurine's base made
+    as its own piece, a pedestal in tiers); a flat body with small things on top (a ray with
+    its eyes made apart) is the body. A base modelled in one piece with the body is flagged
+    in notes.
   - Detection only: nothing here changes the mesh.
 
 Coordinates are the mesh's own unless a matrix is given. Where a direction matters, Forge's
-convention holds: Z is up, the character faces -Y, and its left is +X.
+convention holds: Z is up, the character faces -Y, and its left is +X. The left-right mirror
+plane is x = the core's middle unless one is given (build's plane: symmetry.fit_plane's x0
+and yaw); a body turned far from that facing needs its plane given.
 """
 
 from __future__ import annotations
@@ -112,6 +122,20 @@ SLAB = 0.25              # a flat slab: at most this share as tall as it is wide
 MIRROR_SAMPLES = 256     # points of a shell whose mirror image is looked up
 LOOP_CELLS = 2.0         # a loop narrower than this many proxy spacings in radius is too coarse to
                          # tell a widening from noise
+HITS = 3                 # a point's thickness is measured when at least this many of its five rays meet
+                         # the surface (a ray that meets nothing measures nothing)
+OPEN = 0.5               # a shell with more than this share of its area unmeasured is open: a one-layer
+                         # surface (a cloth plane, a card): never core, a sheet
+FIRM = 0.5               # a point counts for the core when this share of it and its ring was measured
+BASE_REST = 0.2          # a base carries a body: the rest holds at least this share of the slab's area...
+BASE_TALL = 0.5          # ...and stands at least this share of the slab's narrower width above it
+BASE_LOW = 2.0           # the rest's low point: this area-weighted percentile of its height (a stray
+                         # fragment below the base does not count)
+DROP = 0.5               # an add-on's narrowing: its girth falls to at most this share of the girth of
+                         # the two levels before it and of the island's border (a fist to its blade)...
+GOES_ON = 2.0            # ...and the island goes on past it for at least this many of its radii (a
+                         # pointed end closing up is not a narrowing)
+CAPPED = 0.5             # an island that caps a part holds less than this share of the part's root
 
 
 # ---------------------------------------------------------------------------------------
@@ -122,6 +146,9 @@ class PartMap:
 
     Per vertex (arrays as long as the mesh's vertex list):
       t          thickness: shape diameter, carried from the proxy, after a two-ring median
+                 (where no ray met the surface, as on a one-layer cloth plane, it is taken from
+                 the ring; where the ring has none either, it is the proxy's spacing)
+      measured   at least HITS of the point's five rays met the surface (its thickness is known)
       clearance  distance along the outward normal to the next surface (inf: open air)
       close      lies close to another surface: clearance under CLOSE x its own thickness
       core       on the core
@@ -133,14 +160,16 @@ class PartMap:
       root_dist  distance over the surface from its part's root (0 on the core, inf hidden)
     Per part and sub-part: parts[k - 1], subparts[k - 1], dicts (see _describe). shells: one
     dict per shell (see _shell_census: kind main / buried / crossing / touching / loose,
-    touches_core, held, holds, through, mirror, base, leaves, part). notes: plain-words
-    warnings (a core that looks like a base modelled with the body).
+    touches_core, against, host, carries, held, holds, through, goes_on, mirror, base, open, leaves,
+    part). notes: plain-words warnings (a core that looks like a base modelled with the body).
     Sizes: area (A), size (H: sections.body_size), T_trunk, e_ref (the finest export target's
-    quad size), e (the budget's quad size), budget."""
+    quad size), e (the budget's quad size), budget. plane: the mirror plane the shell census
+    and the root words read (x0, yaw, pivot_y; see build)."""
 
     def __init__(self, n: int):
         self.n = n
         self.t = np.zeros(n)
+        self.measured = np.zeros(n, bool)
         self.clearance = np.full(n, np.inf)
         self.close = np.zeros(n, bool)
         self.core = np.zeros(n, bool)
@@ -156,12 +185,14 @@ class PartMap:
         self.budget = None
         self.main_shell = -1
         self.x0 = 0.0
+        self.plane = {"x0": 0.0, "yaw": 0.0, "pivot_y": 0.0}
         self.notes: list = []        # plain-words warnings about this map (a base fused to the body)
         self.proxy = None            # the proxy (for exclusion_mask and the tests)
         self.node = None             # proxy point of each vertex (-1: on no face)
         # the same per proxy point (what exclusion_mask reads)
         self._t_node = self._clr_node = self._shape_node = None
         self._part_node = self._sub_node = self._core_node = self._root_node = None
+        self._sub_root_node = None
 
     def part_mask(self, k: int) -> np.ndarray:
         """Vertices of part k."""
@@ -188,21 +219,29 @@ class PartMap:
 # ---------------------------------------------------------------------------------------
 # entry points
 
-def build(me, budget=None, matrix=None, samples: int = SAMPLES) -> PartMap:
+def build(me, budget=None, matrix=None, samples: int = SAMPLES, plane=None) -> PartMap:
     """The part map of a Blender mesh. budget: the triangle budget the body will be remeshed
     to (thin_for_budget); None means the finest export target (FINEST). matrix: measure in
-    that space (4x4, e.g. the object's world matrix) instead of the mesh's own."""
+    that space (4x4, e.g. the object's world matrix) instead of the mesh's own.
+
+    plane: the body's mirror plane, as symmetry.fit_plane gives it (x0, yaw in radians about
+    Z, pivot_y; in the same space as the measuring). The shell census looks for a shell's
+    mirror image across it, and the root words read left / right and front / back from it.
+    None: the plane x = the core's median x, unturned, which holds for Forge's facing
+    convention (the character faces -Y); a body turned far from it (a quarter turn) reads its
+    hands as lying on its middle, not as a pair."""
     from . import parts as P
     arr = P.MeshArrays(me)
     if matrix is not None:
         arr.to_world(np.asarray(matrix, float))
     T = sections.tris(arr)
-    return from_arrays(arr.co, arr.nrm, T, budget, samples)
+    return from_arrays(arr.co, arr.nrm, T, budget, samples, plane)
 
 
-def from_arrays(V, N, T, budget=None, samples: int = SAMPLES) -> PartMap:
+def from_arrays(V, N, T, budget=None, samples: int = SAMPLES, plane=None) -> PartMap:
     """The part map of vertices V (n, 3), outward vertex normals N (n, 3) and triangles T
-    (m, 3). Thickness and clearance need Blender's BVH (mathutils); the rest is numpy."""
+    (m, 3); budget and plane as for build(). Thickness and clearance need Blender's BVH
+    (mathutils); the rest is numpy."""
     V = np.asarray(V, float)
     N = np.asarray(N, float)
     T = np.asarray(T, np.int64).reshape(-1, 3)
@@ -218,9 +257,13 @@ def from_arrays(V, N, T, budget=None, samples: int = SAMPLES) -> PartMap:
     pm.H = sections.body_size(V, px.T_orig)
     pm.e_ref = math.sqrt(pm.A / (FINEST / 2.0))
     pm.e = math.sqrt(pm.A / (float(budget) / 2.0)) if budget else pm.e_ref
-    t, clr = _rays(px, pm.H)
-    t = _ring_median(t, px, passes=2)
-    _structure(pm, px, t, clr)
+    t, hits, clr = _rays(px, pm.H)
+    measured = hits >= HITS
+    t = _ring_median(np.where(measured, t, np.nan), px, passes=2)
+    # where neither the point nor its ring was measured (inside a one-layer surface), the
+    # thinnest the proxy can tell: its own spacing
+    t = np.where(np.isfinite(t), t, px.cell)
+    _structure(pm, px, t, clr, measured, plane)
     return pm
 
 
@@ -334,18 +377,23 @@ def _csr(m, E, w):
 # thickness and clearance (Blender's BVH)
 
 def _rays(px: _Proxy, H: float):
-    """Thickness (shape diameter, parts.thickness: the median of a cone of five inward rays)
-    and clearance (one ray along the outward normal) at every proxy point. A shell is
-    measured against itself only, so a shell buried in the trunk does not make the trunk
-    thin; clearance sees every shell. A speck (fewer than SPECK points) gets its own
-    smallest extent as its thickness."""
-    from types import SimpleNamespace
+    """Thickness (shape diameter, as parts.thickness: the median of a cone of five inward
+    rays), how many of the five rays met the surface, and clearance (one ray along the outward
+    normal) at every proxy point. A shell is measured against itself only, so a shell buried
+    in the trunk does not make the trunk thin; clearance sees every shell. A speck (fewer than
+    SPECK points) gets its own smallest extent as its thickness.
 
-    from . import parts as P
+    A ray that meets nothing within H measures nothing (parts.thickness counts it as H, the
+    body's size): a point with fewer than HITS hits has no thickness (NaN). A one-layer
+    surface made as a shell of its own (a cloth plane, a ground plane) measured against itself
+    never meets itself again, and would otherwise read as thick as the whole body and take the
+    core. A shell whose rays mostly escape is tried once more with its normals turned round:
+    a closed shell whose normals point inwards reads right then; an open one escapes either
+    way."""
     m = px.m
-    t = np.full(m, float(H))
+    t = np.full(m, np.nan)
+    hits = np.zeros(m, np.int64)
     clr = np.full(m, np.inf)
-    a = SimpleNamespace(co=px.P, nrm=px.Nrm, size=float(H))      # what parts.thickness reads
     shells, counts = np.unique(px.shell, return_counts=True)
     whole = None                                   # the tree of every triangle, built once
     for s, c in zip(shells.tolist(), counts.tolist()):
@@ -353,6 +401,7 @@ def _rays(px: _Proxy, H: float):
         if c < SPECK:
             ext = px.P[idx].max(axis=0) - px.P[idx].min(axis=0)
             t[idx] = float(ext.min()) if len(idx) > 1 else 0.0
+            hits[idx] = 5
             continue
         on = px.tri_shell == s
         if on.all():
@@ -362,12 +411,52 @@ def _rays(px: _Proxy, H: float):
             tree = _local_tree(px, px.T_orig[on])
         if tree is None:
             continue
-        t[idx] = P.thickness(a, tree, idx, float(H))
+        ts, hs = _cone(px, tree, idx, float(H), 1.0)
+        w = px.area[idx]
+        share = float(w[hs >= HITS].sum()) / max(float(w.sum()), 1e-300)
+        if share < 1.0 - OPEN:
+            ts2, hs2 = _cone(px, tree, idx, float(H), -1.0)
+            if float(w[hs2 >= HITS].sum()) / max(float(w.sum()), 1e-300) > share:
+                ts, hs = ts2, hs2
+        t[idx] = np.where(hs >= HITS, ts, np.nan)
+        hits[idx] = hs
     if len(px.T_orig):
         whole = whole or _local_tree(px, px.T_orig)
         if whole is not None:
             clr = _clearance(px, whole, float(H))
-    return t, clr
+    return t, hits, clr
+
+
+def _cone(px: _Proxy, tree, idx: np.ndarray, limit: float, side: float):
+    """The cone of five rays of parts.thickness from proxy points idx, into the surface
+    (side 1: against the outward normal; -1: along it): the median distance (a ray that meets
+    nothing counts as limit, as there) and how many of the five met the surface."""
+    n = -side * px.Nrm[idx]
+    ln = np.linalg.norm(n, axis=1)
+    ok = ln > 1e-9
+    n[ok] /= ln[ok, None]
+    ref = np.where(np.abs(n[:, 2:3]) < 0.9, [[0.0, 0.0, 1.0]], [[1.0, 0.0, 0.0]])
+    a = np.cross(n, ref)
+    a /= np.maximum(np.linalg.norm(a, axis=1, keepdims=True), 1e-12)
+    b = np.cross(n, a)
+    dirs = np.stack([n, n + 0.45 * a, n - 0.45 * a, n + 0.45 * b, n - 0.45 * b], axis=1)
+    dirs /= np.maximum(np.linalg.norm(dirs, axis=2, keepdims=True), 1e-12)
+    orig = px.P[idx] + n * (1e-5 * limit)
+    d = np.full((len(idx), 5), float(limit))
+    hit = np.zeros((len(idx), 5), bool)
+    ray = tree.ray_cast
+    O = orig.tolist()
+    D = dirs.tolist()
+    for j in np.nonzero(ok)[0].tolist():
+        o = O[j]
+        for r in range(5):
+            h = ray(o, D[j][r], limit)
+            if h[0] is not None:
+                d[j, r] = h[3]
+                hit[j, r] = True
+    out = np.full(len(idx), float(limit))
+    out[ok] = np.median(d[ok], axis=1)
+    return out, hit.sum(axis=1)
 
 
 def _local_tree(px: _Proxy, tri):
@@ -399,23 +488,47 @@ def _clearance(px: _Proxy, tree, limit: float) -> np.ndarray:
     return out
 
 
-def _ring_median(x, px: _Proxy, passes: int = 2) -> np.ndarray:
-    """Each point's median with its neighbours (at most NEIGHBOURS, the lowest ids), twice:
-    a two-ring median that takes the odd ray that escaped through a gap (AI noise) out."""
-    x = np.asarray(x, float).copy()
+def _ring(px: _Proxy):
+    """Each point's ring as (rows, cols, src, deg): at most NEIGHBOURS neighbours, the lowest
+    ids; row i, column c holds neighbour src."""
     m = px.m
     deg = np.minimum(np.diff(px.indptr), NEIGHBOURS)
-    if not m or not deg.max():
-        return x
     rows = np.repeat(np.arange(m), deg)
     cols = np.arange(len(rows)) - np.repeat(np.cumsum(deg) - deg, deg)
     src = px.nbr[np.repeat(px.indptr[:-1], deg) + cols]
+    return rows, cols, src, deg
+
+
+def _ring_median(x, px: _Proxy, passes: int = 2) -> np.ndarray:
+    """Each point's median with its neighbours (at most NEIGHBOURS, the lowest ids), twice:
+    a two-ring median that takes the odd ray that escaped through a gap (AI noise) out. NaN
+    (no measure) is skipped; a point whose ring holds no measure stays NaN."""
+    import warnings
+    x = np.asarray(x, float).copy()
+    m = px.m
+    if not m:
+        return x
+    rows, cols, src, deg = _ring(px)
+    if not deg.max():
+        return x
     for _ in range(passes):
         M = np.full((m, int(deg.max()) + 1), np.nan)
         M[:, 0] = x
         M[rows, cols + 1] = x[src]
-        x = np.nanmedian(M, axis=1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)      # (a ring with no measure: NaN)
+            x = np.nanmedian(M, axis=1)
     return x
+
+
+def _ring_share(mask: np.ndarray, px: _Proxy) -> np.ndarray:
+    """Per point, the share of it and its ring (as _ring_median reads it) in mask."""
+    m = px.m
+    if not m:
+        return np.zeros(0)
+    rows, _cols, src, deg = _ring(px)
+    cnt = mask.astype(float) + np.bincount(rows, weights=mask[src].astype(float), minlength=m)
+    return cnt / (deg + 1.0)
 
 
 # ---------------------------------------------------------------------------------------
@@ -521,8 +634,12 @@ def _dijkstra(px: _Proxy, sources, allowed: np.ndarray) -> np.ndarray:
     if not len(src):
         return d
     ip, nb, ww = px.lists
-    ok = allowed.tolist()
-    dist = [math.inf] * px.m
+    inf = math.inf
+    # (a few allowed points: a set and a dict, not lists as long as the proxy; the same walk)
+    sparse = int(allowed.sum()) * 8 < px.m
+    ok = set(np.nonzero(allowed)[0].tolist()) if sparse else allowed.tolist()
+    dist = {} if sparse else [inf] * px.m
+    get = dist.get if sparse else None
     heap = []
     for s in np.unique(src).tolist():
         dist[s] = 0.0
@@ -531,17 +648,29 @@ def _dijkstra(px: _Proxy, sources, allowed: np.ndarray) -> np.ndarray:
     pop, push = heapq.heappop, heapq.heappush
     while heap:
         du, u = pop(heap)
-        if du > dist[u]:
+        if du > (get(u, inf) if sparse else dist[u]):
             continue
         for j in range(ip[u], ip[u + 1]):
             v = nb[j]
-            if not ok[v]:
-                continue
-            nd = du + ww[j]
-            if nd < dist[v]:
-                dist[v] = nd
-                push(heap, (nd, v))
-    d[:] = dist
+            if sparse:
+                if v not in ok:
+                    continue
+                nd = du + ww[j]
+                if nd < get(v, inf):
+                    dist[v] = nd
+                    push(heap, (nd, v))
+            else:
+                if not ok[v]:
+                    continue
+                nd = du + ww[j]
+                if nd < dist[v]:
+                    dist[v] = nd
+                    push(heap, (nd, v))
+    if sparse:
+        if dist:
+            d[np.fromiter(dist.keys(), np.int64, len(dist))] = np.fromiter(dist.values(), float, len(dist))
+    else:
+        d[:] = dist
     return d
 
 
@@ -573,16 +702,28 @@ def _touching(px: _Proxy, a: np.ndarray, b: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------------------
 # core, parts, sub-parts
 
-def _structure(pm: PartMap, px: _Proxy, t: np.ndarray, clr: np.ndarray) -> None:
+def _structure(pm: PartMap, px: _Proxy, t: np.ndarray, clr: np.ndarray, measured: np.ndarray,
+               plane=None) -> None:
     m = px.m
     area = px.area
     # a separate flat slab the rest stands on (a figurine's base) is never the body's core
     slab = _support_slabs(px)
     body = ~slab if (~slab).any() else np.ones(m, bool)
-    # the core: iterate the trunk's thickness on the largest thick region
-    T_ = _wpercentile(t[body], area[body], TRUNK_PERCENTILE)
+    # open shells (most of their rays met nothing: a one-layer cloth plane, a card) are never
+    # core; nor is any point whose thickness, and its ring's, is mostly unknown
+    unm = np.bincount(px.shell, weights=area * ~measured, minlength=m)
+    tot = np.bincount(px.shell, weights=area, minlength=m)
+    open_shell = unm > OPEN * np.maximum(tot, 1e-300)
+    open_ = open_shell[px.shell]
+    firm = (_ring_share(measured, px) >= FIRM) & ~open_
+    pm.notes += [] if not open_.any() else [
+        "a one-layer surface made as its own piece (a cloth plane, a card) has no thickness: "
+        "it is read as a sheet"]
+    # the core: iterate the trunk's thickness on the largest thick region (measured points only)
+    body_m = body & firm if (body & firm).any() else body
+    T_ = _wpercentile(t[body_m], area[body_m], TRUNK_PERCENTILE)
     for _ in range(6):
-        thick = (t >= CORE_SHARE * T_) & body
+        thick = (t >= CORE_SHARE * T_) & body_m
         lab = _components(px, thick)
         if not thick.any():
             break
@@ -594,7 +735,7 @@ def _structure(pm: PartMap, px: _Proxy, t: np.ndarray, clr: np.ndarray) -> None:
             T_ = T2
             break
         T_ = T2
-    thick = (t >= CORE_SHARE * T_) & body
+    thick = (t >= CORE_SHARE * T_) & body_m
     lab = _components(px, thick)
     core = np.zeros(m, bool)
     main = -1
@@ -607,7 +748,8 @@ def _structure(pm: PartMap, px: _Proxy, t: np.ndarray, clr: np.ndarray) -> None:
             if px.shell[ids[i]] == main:
                 core |= lab == ids[i]
     else:
-        main = int(px.shell[int(np.argmax(np.where(body, area, -1.0)))])
+        pick = body & ~open_ if (body & ~open_).any() else body
+        main = int(px.shell[int(np.argmax(np.where(pick, area, -1.0)))])
     pm.T_trunk = float(T_)
     if core.any() and _is_slab(px.P[core], px.P[px.shell == main][:, 2].min()):
         # (a base modelled in one piece with the body: its thick rim is the core. Nothing here
@@ -633,9 +775,16 @@ def _structure(pm: PartMap, px: _Proxy, t: np.ndarray, clr: np.ndarray) -> None:
             break
     free = on_main & ~core
     comp = _split_leaning(px, free, core, t)
-    # shells other than the main one
-    pm.x0 = float(np.median(px.P[core, 0])) if core.any() else float(np.median(px.P[:, 0]))
-    shells = _shell_census(px, main, core, t, pm.x0, slab)
+    # the mirror plane (given, or x = the core's middle, unturned), then the shells other
+    # than the main one
+    if plane is not None:
+        pm.plane = {"x0": float(plane.get("x0", 0.0)), "yaw": float(plane.get("yaw", 0.0)),
+                    "pivot_y": float(plane.get("pivot_y", 0.0))}
+    else:
+        x0 = float(np.median(px.P[core, 0])) if core.any() else float(np.median(px.P[:, 0]))
+        pm.plane = {"x0": x0, "yaw": 0.0, "pivot_y": 0.0}
+    pm.x0 = pm.plane["x0"]
+    shells = _shell_census(px, main, core, t, pm.plane, slab, open_shell)
     # number the parts: by area (largest first), then by lowest point
     groups = []
     for c in np.unique(comp[free]).tolist():
@@ -651,7 +800,7 @@ def _structure(pm: PartMap, px: _Proxy, t: np.ndarray, clr: np.ndarray) -> None:
     part[core] = 0
     root_dist = np.full(m, np.inf)
     root_dist[core] = 0.0
-    frame = _core_frame(px, core, pm.x0)
+    frame = _core_frame(px, core, pm.plane)
     descs = []
     for k, i in enumerate(order, start=1):
         sel, sh = groups[i]
@@ -663,7 +812,7 @@ def _structure(pm: PartMap, px: _Proxy, t: np.ndarray, clr: np.ndarray) -> None:
             sh["part"] = k
             root = sel & sh["root"]
             if not root.any():
-                cen = frame["centre"]
+                cen = frame["centre_world"]
                 idx = np.nonzero(sel)[0]
                 root = np.zeros(m, bool)
                 root[idx[int(np.argmin(np.linalg.norm(px.P[idx] - cen, axis=1)))]] = True
@@ -672,14 +821,15 @@ def _structure(pm: PartMap, px: _Proxy, t: np.ndarray, clr: np.ndarray) -> None:
         root_dist[sel] = np.where(np.isfinite(d[sel]), d[sel], 0.0)
         desc = _describe(px, sel, root, root_dist, t, clr, pm, frame)
         desc.update(id=k, parent=0, level=1, shell=sh["kind"] if sh else "main",
-                    touches_core=bool(sh["touches_core"]) if sh else True)
+                    touches_core=bool(sh["touches_core"]) if sh else True,
+                    open=bool(sh["open"]) if sh else False, carries=int(sh["carries"]) if sh else 0)
         descs.append(desc)
     # sub-parts, one level down
     sub = np.zeros(m, np.int32)
     subs = []
     for desc in descs:
         k = desc["id"]
-        for sel_s, root_s in _subparts(px, part == k, root_dist, t, desc):
+        for sel_s, root_s in _subparts(px, part == k, root_dist, t, desc, firm):
             subs.append((k, sel_s, root_s))
     subs.sort(key=lambda s: (s[0], -float(area[s[1]].sum()), int(np.argmax(s[1]))))
     sub_descs = []
@@ -690,7 +840,8 @@ def _structure(pm: PartMap, px: _Proxy, t: np.ndarray, clr: np.ndarray) -> None:
         sub_dist[sel_s] = np.where(np.isfinite(d[sel_s]), d[sel_s], 0.0)
         desc = _describe(px, sel_s, root_s, sub_dist, t, clr, pm, frame)
         desc.update(id=j, parent=k, level=2, shell=descs[k - 1]["shell"],
-                    touches_core=descs[k - 1]["touches_core"])
+                    touches_core=descs[k - 1]["touches_core"], open=descs[k - 1]["open"],
+                    carries=0)
         sub_descs.append(desc)
         descs[k - 1]["subparts"].append(j)
     # shape per point, read within its own part or sub-part; each takes its majority
@@ -705,6 +856,7 @@ def _structure(pm: PartMap, px: _Proxy, t: np.ndarray, clr: np.ndarray) -> None:
     has = v >= 0
     vi = np.where(has, v, 0)
     pm.t = np.where(has, t[vi], 0.0)
+    pm.measured = has & measured[vi]
     pm.clearance = np.where(has, clr[vi], np.inf)
     pm.close = pm.clearance < CLOSE * pm.t
     pm.core = has & core[vi]
@@ -721,6 +873,7 @@ def _structure(pm: PartMap, px: _Proxy, t: np.ndarray, clr: np.ndarray) -> None:
     pm.shells = shells
     pm._t_node, pm._clr_node, pm._shape_node = t, clr, shape
     pm._part_node, pm._sub_node, pm._core_node, pm._root_node = part, sub, core, root_dist
+    pm._sub_root_node = sub_dist
 
 
 def _border(px: _Proxy, a: np.ndarray, b: np.ndarray) -> float:
@@ -819,38 +972,88 @@ def _main_root(px: _Proxy, band: np.ndarray) -> np.ndarray:
     return band & (lab == best)
 
 
-def _core_frame(px: _Proxy, core: np.ndarray, x0: float) -> dict:
-    P = px.P[core] if core.any() else px.P
+def _to_frame(P, plane: dict) -> np.ndarray:
+    """Points in the mirror plane's frame: x across the plane (left is +x), y along it
+    (front is -y), z up. Unturned, x = X - x0 and y = Y."""
+    P = np.asarray(P, float)
+    c, s_ = math.cos(plane["yaw"]), math.sin(plane["yaw"])
+    dx, dy = P[..., 0] - plane["x0"], P[..., 1] - plane["pivot_y"]
+    return np.stack([c * dx + s_ * dy, -s_ * dx + c * dy + plane["pivot_y"], P[..., 2]], axis=-1)
+
+
+def _mirror_pts(P, plane: dict) -> np.ndarray:
+    """The mirror images of points P across the plane."""
+    P = np.asarray(P, float)
+    n = np.array([math.cos(plane["yaw"]), math.sin(plane["yaw"]), 0.0])
+    k = float(n @ np.array([plane["x0"], plane["pivot_y"], 0.0]))
+    h = P @ n - k
+    return P - 2.0 * h[..., None] * n
+
+
+def _core_frame(px: _Proxy, core: np.ndarray, plane: dict) -> dict:
+    """The core's box and centre in the mirror plane's frame (what _root_words reads)."""
+    P = _to_frame(px.P[core] if core.any() else px.P, plane)
     w = px.area[core] if core.any() else px.area
     lo, hi = P.min(axis=0), P.max(axis=0)
     cen = (w[:, None] * P).sum(axis=0) / max(float(w.sum()), 1e-300)
-    return {"lo": lo, "hi": hi, "centre": cen, "x0": x0}
+    return {"lo": lo, "hi": hi, "centre": cen, "plane": plane,
+            "centre_world": (w[:, None] * (px.P[core] if core.any() else px.P)).sum(axis=0)
+            / max(float(w.sum()), 1e-300)}
 
 
 def _support_slabs(px: _Proxy) -> np.ndarray:
-    """The proxy points of shells that are a flat slab the rest of the model stands on (a
-    figurine's base, a stand): lying flat, at most SLAB as tall as it is wide (Z is up), with
-    every other shell above its middle and the rest's centre over it. Never the body's core."""
+    """The proxy points of shells that are a flat slab carrying the rest of the model (a
+    figurine's base, a stand, a pedestal in tiers). A slab lies flat, at most SLAB as tall as
+    its narrower width (Z is up), and a body stands on it:
+      - the rest (every other shell, but specks: fewer than SPECK points or under PIECE of the
+        model's area, and slabs already found) holds at least BASE_REST of the slab's area, so
+        a flat creature with eyes or a fin on top is not a base under them;
+      - the rest stands on it: its low point (the BASE_LOW area-weighted percentile of its
+        height, leaving out what is sunk inside the slab, as feet pushed into a base) is no
+        lower than the slab's middle, so one stray fragment below does not count;
+      - it stands tall: its top at least BASE_TALL of the slab's narrower width above the slab;
+      - and its centre is over the slab.
+    Never the body's core."""
     out = np.zeros(px.m, bool)
-    shells = np.unique(px.shell)
+    shells, sid, counts = np.unique(px.shell, return_inverse=True, return_counts=True)
     if len(shells) < 2:
         return out
-    for s in shells.tolist():
-        sel = px.shell == s
-        rest = ~sel
-        if sel.sum() < SPECK or not rest.any():
-            continue
-        P = px.P[sel]
-        lo, hi = P.min(axis=0), P.max(axis=0)
-        if not _is_slab(P, float(lo[2])):
-            continue
-        Pr = px.P[rest]
-        wr = px.area[rest]
-        if float(Pr[:, 2].min()) < 0.5 * float(lo[2] + hi[2]) or float(wr.sum()) <= 0:
-            continue
-        c = (wr[:, None] * Pr).sum(axis=0) / float(wr.sum())
-        if lo[0] <= c[0] <= hi[0] and lo[1] <= c[1] <= hi[1]:
-            out |= sel
+    area = px.area
+    sid = sid.reshape(-1)
+    sarea = np.bincount(sid, weights=area, minlength=len(shells))
+    speck = ((counts < SPECK) | (sarea < PIECE * float(area.sum())))[sid]
+    tol = 2.0 * px.edge_len
+    found = True
+    while found:
+        found = False
+        for i, s in enumerate(shells.tolist()):
+            sel = sid == i
+            if out[sel].any() or counts[i] < SPECK:
+                continue
+            P = px.P[sel]
+            lo, hi = P.min(axis=0), P.max(axis=0)
+            if not _is_slab(P, float(lo[2])):
+                continue
+            rest = ~sel & ~out & ~speck
+            if float(area[rest].sum()) < BASE_REST * float(sarea[i]):
+                continue
+            # what of the rest is sunk inside the slab does not count (feet pushed into it)
+            box = rest & (px.P >= lo - tol).all(axis=1) & (px.P <= hi + tol).all(axis=1)
+            tree = _local_tree(px, px.T_orig[px.tri_shell == s]) if box.any() else None
+            if tree is not None:
+                cand = np.nonzero(box)[0]
+                rest[cand[_inside_of(tree, px.P[cand])[0]]] = False
+            Pr, wr = px.P[rest], area[rest]
+            if not len(Pr) or float(wr.sum()) <= 0:
+                continue
+            if _wpercentile(Pr[:, 2], wr, BASE_LOW) < 0.5 * float(lo[2] + hi[2]):
+                continue
+            if float(Pr[:, 2].max() - hi[2]) < BASE_TALL * float(min(hi[0] - lo[0], hi[1] - lo[1])):
+                continue
+            c = (wr[:, None] * Pr).sum(axis=0) / float(wr.sum())
+            if lo[0] <= c[0] <= hi[0] and lo[1] <= c[1] <= hi[1]:
+                out |= sel
+                found = True
     return out
 
 
@@ -883,108 +1086,271 @@ def _inside_of(tree, P) -> tuple:
     return ins, dist, face
 
 
-def _shell_census(px: _Proxy, main: int, core: np.ndarray, t: np.ndarray, x0: float, slab: np.ndarray) -> list:
-    """Each shell other than the main one, against the main shell:
-      kind          buried (all inside it), crossing (partly inside: a staff through a fist, a
-                    head pushed onto its neck), touching (outside, within two edges of it) or
-                    loose (a halo);
+def _shell_census(px: _Proxy, main: int, core: np.ndarray, t: np.ndarray, plane: dict, slab: np.ndarray,
+                  open_shell: np.ndarray) -> list:
+    """Each shell other than the main one, and which of them are body:
+      kind          against the main shell: buried (all inside it), crossing (partly inside: a
+                    staff through a fist, a head pushed onto its neck), touching (outside,
+                    within two edges of it) or loose (it does not meet the main shell);
       touches_core  inside or within two edges of the core;
-      held          share of its area inside the main shell (a staff's grip inside the fist);
-      holds         the main shell's area inside it, as a share of its own area (the top of a
+      against       the shell the next three are measured against: the shell that keeps it
+                    as body (host), else the first body shell it meets, else the main shell;
+      held          share of its area inside that shell (a staff's grip inside the fist);
+      holds         that shell's area inside it, as a share of its own area (the top of a
                     neck inside a head, an arm's end inside a hand, a leg's inside a boot);
-      through       outside the main shell it is two or more pieces (a staff or a sword
-                    through a fist: both ends come out), not one (a head on its neck);
-      mirror        'self' (its mirror image across the body's middle x0 lands on itself: a
-                    head, a belt), 'twin' (on another shell or on the body: a pair of hands or
-                    boots; or another shell of the same area and spreads, posed elsewhere) or
-                    'one-sided';
+      through       outside that shell it is two or more pieces (a staff or a sword through
+                    a fist: both ends come out), not one (a head on its neck);
+      goes_on       where they meet it is about as thick as that shell (at least STEP of it):
+                    it goes on from it like the next segment of a limb or a tail;
+      mirror        'self', 'twin' or 'one-sided' (_mirror_of);
+      host          the body shell that keeps it as body (-1: none; a twin kept on its own);
+      carries       how many shells it is the host of (a shirt the legs are pushed into);
       base          a flat slab the rest stands on (slab: _support_slabs);
-      leaves        it leaves the joint guess (exclusion_mask): a base; a loose shell; or one
-                    that is not on the core and either comes through the body (a held staff)
-                    or neither holds the end of a part (more of the body inside it than of it
-                    inside the body) nor has a twin: a halo grazing the head, a shield strapped
-                    to a forearm, a torch held at its end. A head on its neck, a helmet, a
-                    pair of hands or boots stay."""
-    from mathutils.bvhtree import BVHTree
+      open          most of its rays met nothing: a one-layer surface (a cloth plane, a card);
+      leaves        it leaves the joint guess (exclusion_mask): it is not body.
+
+    Body is found from the main shell outwards, over shells that meet (one partly inside the
+    other, or within two edges of it). A shell that meets a body shell is body too when it is
+    buried in it, meets the main shell's core, or does not come through it and holds the end
+    of a part (more of that shell inside it than of it inside that shell), has a twin, or
+    goes on from it as thick as it: a head on its neck, a pair of hands or boots, the forearm,
+    hand and foot shells of a segmented body and the segments of a segmented tail (each on the
+    one before it), a head on a neck made apart. A staff through a fist, a halo grazing the
+    head, a shield strapped to a forearm, a torch held at its end (much thinner than the fist)
+    are not. A shell that meets no body shell is body only with a twin (arms a little
+    off the shoulders: fail toward less); a lone one leaves (a halo, a floating staff). A base
+    always leaves."""
     from mathutils.kdtree import KDTree
-    out = []
     shells = np.unique(px.shell)
     area = px.area
     sarea = {s: float(area[px.shell == s].sum()) for s in shells.tolist()}
     order = sorted(shells.tolist(), key=lambda s: (-sarea[s], s))
-    tri_main = px.T_orig[px.tri_shell == main]
-    tree = None
-    core_tri = None
-    if len(tri_main) and len(shells) > 1:
-        vid, inv = np.unique(tri_main, return_inverse=True)
-        tree = BVHTree.FromPolygons(px.V_orig[vid].tolist(), inv.reshape(-1, 3).tolist())
-        vcore = core[px.node[tri_main]]
-        core_tri = vcore.sum(axis=1) >= 2
-    tol = 2.0 * px.edge_len
-    kd = None
-    stats = None
-    if len(shells) > 1:
-        kd = KDTree(px.m)
-        for i, p in enumerate(px.P.tolist()):
-            kd.insert(p, i)
-        kd.balance()
-        stats = _shell_spreads(px, shells)
-    on_main = px.shell == main
+    main_row = {"id": main, "kind": "main", "touches_core": True, "against": -1, "held": 0.0, "holds": 0.0,
+                "through": False, "goes_on": False, "mirror": "self", "host": -1, "carries": 0, "base": False,
+                "open": bool(open_shell[main]) if main >= 0 else False, "leaves": False, "part": 0,
+                "root": np.zeros(px.m, bool)}
+    if len(shells) < 2:
+        return [main_row]
+    idx_of = {s: np.nonzero(px.shell == s)[0] for s in order}
+    # each shell's own edges, in its own point numbering (an edge never joins two shells)
+    loc = np.zeros(px.m, np.int64)
     for s in order:
-        sel = px.shell == s
-        if s == main:
-            out.append({"id": s, "kind": "main", "touches_core": True, "held": 0.0, "holds": 0.0,
-                        "through": False, "mirror": "self", "base": False, "leaves": False, "part": 0,
-                        "root": np.zeros(px.m, bool)})
+        loc[idx_of[s]] = np.arange(len(idx_of[s]))
+    es = px.shell[px.E[:, 0]]
+    eo = np.argsort(es, kind="stable")
+    es_sorted = es[eo]
+    edges_of = {}
+    for s in order:
+        lo_, hi_ = np.searchsorted(es_sorted, s, "left"), np.searchsorted(es_sorted, s, "right")
+        edges_of[s] = loc[px.E[eo[lo_:hi_]]]
+    trees: dict = {}
+    tris: dict = {}
+
+    def tri_of(s):
+        if s not in tris:
+            tris[s] = px.T_orig[px.tri_shell == s]
+        return tris[s]
+
+    def tree_of(s):
+        if s not in trees:
+            trees[s] = _local_tree(px, tri_of(s))
+        return trees[s]
+    tri_main = px.T_orig[px.tri_shell == main]
+    core_tri = core[px.node[tri_main]].sum(axis=1) >= 2       # (face order of tree_of(main))
+    tol = 2.0 * px.edge_len
+    kd = KDTree(px.m)
+    for i, p in enumerate(px.P.tolist()):
+        kd.insert(p, i)
+    kd.balance()
+    stats = _shell_spreads(px, shells)
+    mirror = {s: _mirror_of(px, kd, s, idx_of[s], t, plane, sarea, order, main, stats) for s in order if s != main}
+    near = _shell_contacts(px, tol + math.sqrt(3.0) * px.cell + px.edge_len)
+    judged: dict = {}
+
+    def judge(s, o):
+        if (s, o) not in judged:
+            judged[(s, o)] = _against(px, s, o, idx_of, edges_of, tree_of, tri_of(o), t, tol, sarea,
+                                      mirror[s], core_tri if o == main else None)
+        return judged[(s, o)]
+    base = {s: bool(slab[idx_of[s]].all()) for s in order}
+    kept, rank, host, against = [main], {main: 0}, {}, {}
+    is_kept = rank                                 # (looked up only)
+    while True:
+        changed = False
+        for s in order:
+            if s in is_kept or base[s]:
+                continue
+            # the body shells it may meet, the main shell first, then in the order they were kept
+            cands = [main] + [o for _r, o in sorted((rank[o], o) for o in near.get(s, ()) if o in rank and o != main)]
+            for o in cands:
+                j = judge(s, o)
+                if j["kind"] == "loose":
+                    continue
+                against.setdefault(s, o)
+                if not j["leaves"]:
+                    rank[s] = len(kept)
+                    kept.append(s)
+                    host[s] = against[s] = o
+                    changed = True
+                    break
+        if changed:
             continue
-        idx = np.nonzero(sel)[0]
-        inside = np.zeros(px.m, bool)
-        near = np.zeros(px.m, bool)
-        on_core = np.zeros(px.m, bool)
-        holds = 0.0
-        if tree is not None:
-            ins, dist, fi = _inside_of(tree, px.P[idx])
-            inside[idx] = ins
-            near[idx] = ~ins & (dist <= tol)
-            on_core[idx] = (ins | (dist <= tol)) & (fi >= 0) & core_tri[np.maximum(fi, 0)]
-            # the main shell inside this one (only points within its box can be)
-            lo, hi = px.P[idx].min(axis=0) - tol, px.P[idx].max(axis=0) + tol
-            cand = np.nonzero(on_main & (px.P >= lo).all(axis=1) & (px.P <= hi).all(axis=1))[0]
-            stree = _local_tree(px, px.T_orig[px.tri_shell == s])
-            if len(cand) and stree is not None:
-                ins_m = _inside_of(stree, px.P[cand])[0]
-                holds = float(area[cand[ins_m]].sum())
-        n_in = int(inside[idx].sum())
-        if n_in == len(idx):
-            kind = "buried"
-        elif n_in:
-            kind = "crossing"
-        elif near[idx].any():
-            kind = "touching"
-        else:
-            kind = "loose"
-        a_s = max(sarea[s], 1e-300)
-        held = float(area[inside].sum()) / a_s
-        # outside the main shell: one piece (it caps something) or two or more (it comes through)
-        through = False
-        if n_in:
-            outside = sel & ~inside
-            lab = _components(px, outside)
-            big = 0
-            for c in np.unique(lab[outside]).tolist():
-                q = lab == c
-                if q.sum() >= SPECK and float(area[q].sum()) >= PIECE * a_s:
-                    big += 1
-            through = big >= 2
-        mirror = _mirror_of(px, kd, s, idx, t, x0, sarea, order, main, stats)
-        base = bool(slab[idx].all())
-        touches = bool(on_core[idx].any())
-        holds_end = holds / a_s > held
-        leaves = base or kind == "loose" or (
-            kind != "buried" and not touches and (through or not (holds_end or mirror == "twin")))
-        out.append({"id": s, "kind": kind, "touches_core": touches, "held": held, "holds": holds / a_s,
-                    "through": through, "mirror": mirror, "base": base, "leaves": bool(leaves),
-                    "part": -1, "root": inside | near})
+        # a twin that meets no body shell is body on its own (arms a little off the shoulders,
+        # floating hands); one that meets a body shell and was not kept comes through it
+        for s in order:
+            if s in is_kept or base[s] or mirror[s] != "twin" or s in against:
+                continue
+            rank[s] = len(kept)
+            kept.append(s)
+            host[s] = -1
+            changed = True
+        if not changed:
+            break
+    carries = {s: 0 for s in order}
+    for s in kept[1:]:
+        if host[s] >= 0:
+            carries[host[s]] += 1
+    main_row["carries"] = carries[main]
+    out = []
+    for s in order:
+        if s == main:
+            out.append(main_row)
+            continue
+        jm = judge(s, main)
+        a = against.get(s, main)
+        ja = judge(s, a)
+        root = np.zeros(px.m, bool)
+        root[ja["idx"][ja["ins"] | ja["near"]]] = True
+        out.append({"id": s, "kind": jm["kind"], "touches_core": jm["touches"], "against": a,
+                    "held": ja["held"], "holds": ja["holds"], "through": ja["through"],
+                    "goes_on": ja["goes_on"], "mirror": mirror[s],
+                    "host": host.get(s, -1), "carries": carries[s], "base": base[s],
+                    "open": bool(open_shell[s]), "leaves": bool(base[s] or s not in is_kept), "part": -1,
+                    "root": root})
+    return out
+
+
+def _against(px: _Proxy, s: int, o: int, idx_of: dict, edges_of: dict, tree_of, tri_o: np.ndarray,
+             t: np.ndarray, tol: float, sarea: dict, mirror: str, core_tri) -> dict:
+    """Shell s against shell o: kind (buried, crossing, touching or loose, as _shell_census
+    says), which of s's points (idx: idx_of[s]) are inside o (ins) or near it (near), held,
+    holds, through, touches (o's core: only for the main shell, core_tri its faces on the
+    core), goes_on (where they meet, s is at least STEP as thick as o: it goes on from o like
+    the next segment of a limb, where a stick, a strap or a halo is much thinner than what it
+    meets) and whether s stays out of the body on o's account (leaves)."""
+    area = px.area
+    idx = idx_of[s]
+    a_loc = area[idx]
+    ins = np.zeros(len(idx), bool)
+    nr = np.zeros(len(idx), bool)
+    touches = goes_on = False
+    holds = 0.0
+    tree = tree_of(o)
+    if tree is not None:
+        ins, dist, fi = _inside_of(tree, px.P[idx])
+        nr = ~ins & (dist <= tol)
+        meet = (ins | nr) & (fi >= 0)
+        if meet.any():
+            t_o = float(np.median(t[px.node[tri_o[fi[meet]]].ravel()]))
+            goes_on = float(np.median(t[idx[meet]])) >= STEP * t_o
+        if core_tri is not None and len(core_tri):
+            touches = bool(((ins | (dist <= tol)) & (fi >= 0) & core_tri[np.maximum(fi, 0)]).any())
+        # o inside s (only o's points within s's box can be)
+        lo, hi = px.P[idx].min(axis=0) - tol, px.P[idx].max(axis=0) + tol
+        io = idx_of[o]
+        Po = px.P[io] if len(io) < 4096 else _sorted_x(px, o, io)
+        if isinstance(Po, tuple):                  # (a large shell: its points in x order)
+            xs, io_x, P_x = Po
+            a0, a1 = np.searchsorted(xs, lo[0], "left"), np.searchsorted(xs, hi[0], "right")
+            io, Po = io_x[a0:a1], P_x[a0:a1]
+        cand = np.sort(io[(Po >= lo).all(axis=1) & (Po <= hi).all(axis=1)])
+        stree = tree_of(s) if len(cand) else None
+        if stree is not None:
+            holds = float(area[cand[_inside_of(stree, px.P[cand])[0]]].sum())
+    n_in = int(ins.sum())
+    if n_in == len(idx):
+        kind = "buried"
+    elif n_in:
+        kind = "crossing"
+    elif nr.any():
+        kind = "touching"
+    else:
+        kind = "loose"
+    a_s = max(sarea[s], 1e-300)
+    held = float(a_loc[ins].sum()) / a_s
+    # outside o: one piece (it caps something) or two or more (it comes through)
+    through = False
+    if n_in:
+        out_ = ~ins
+        e = edges_of.get(s, np.zeros((0, 2), np.int64))
+        e = e[out_[e[:, 0]] & out_[e[:, 1]]]
+        lab = sections._components(len(idx), e[:, 0], e[:, 1])[out_]
+        _u, inv = np.unique(lab, return_inverse=True)
+        inv = inv.reshape(-1)
+        cnt = np.bincount(inv)
+        pa = np.bincount(inv, weights=a_loc[out_])
+        through = int(((cnt >= SPECK) & (pa >= PIECE * a_s)).sum()) >= 2
+    holds_end = holds / a_s > held
+    leaves = kind == "loose" or (kind != "buried" and not touches and
+                                 (through or not (holds_end or mirror == "twin" or goes_on)))
+    return {"kind": kind, "idx": idx, "ins": ins, "near": nr, "held": held, "holds": holds / a_s,
+            "through": through, "touches": touches, "goes_on": bool(goes_on), "leaves": bool(leaves)}
+
+
+def _sorted_x(px: _Proxy, s: int, idx: np.ndarray) -> tuple:
+    """A large shell's points in x order (xs, their ids, their positions), kept on the proxy
+    for the box lookups of _against."""
+    cache = px.__dict__.setdefault("_x_order", {})
+    if s not in cache:
+        o = np.argsort(px.P[idx, 0], kind="stable")
+        cache[s] = (px.P[idx[o], 0], idx[o], px.P[idx[o]])
+    return cache[s]
+
+
+def _shell_contacts(px: _Proxy, r: float) -> dict:
+    """Per shell id, the sorted ids of the other shells it may meet: they have proxy points
+    within r of each other (in the same or neighbouring cells of a grid of side r), or its box
+    lies inside theirs (a shell buried in another, away from its surface). _against says
+    whether they do."""
+    shells, sid = np.unique(px.shell, return_inverse=True)
+    sid = sid.reshape(-1).astype(np.int64)
+    k = len(shells)
+    P = px.P
+    r = max(float(r), 1e-12 * max(float(np.ptp(P, axis=0).max()), 1e-300))
+    q = np.floor((P - P.min(axis=0)) / r).astype(np.int64) + 1
+    dims = q.max(axis=0) + 2
+    key = (q[:, 0] * dims[1] + q[:, 1]) * dims[2] + q[:, 2]
+    ks = np.unique(key * k + sid)
+    keys, ss = ks // k, ks % k
+    pairs = []
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                k2 = keys + (dx * dims[1] + dy) * dims[2] + dz
+                a0 = np.searchsorted(keys, k2, "left")
+                cnt = np.searchsorted(keys, k2, "right") - a0
+                if not cnt.sum():
+                    continue
+                at = np.repeat(a0, cnt) + (np.arange(int(cnt.sum())) - np.repeat(np.cumsum(cnt) - cnt, cnt))
+                pairs.append(np.unique(np.repeat(ss, cnt) * k + ss[at]))
+    # a box inside another's
+    lo = np.full((k, 3), np.inf)
+    hi = np.full((k, 3), -np.inf)
+    np.minimum.at(lo, sid, P)
+    np.maximum.at(hi, sid, P)
+    for c0 in range(0, k, 512):                       # (in blocks: k x k can be large)
+        ins = (lo[c0:c0 + 512, None, :] >= lo[None, :, :]).all(axis=2) & \
+            (hi[c0:c0 + 512, None, :] <= hi[None, :, :]).all(axis=2)
+        a_, b_ = np.nonzero(ins)
+        pairs.append((a_ + c0) * k + b_)
+    code = np.unique(np.concatenate(pairs))
+    a_, b_ = code // k, code % k
+    code = np.unique(np.concatenate([a_ * k + b_, b_ * k + a_]))
+    a_, b_ = code // k, code % k
+    out: dict = {}
+    for x, y in zip(a_.tolist(), b_.tolist()):
+        if x != y:
+            out.setdefault(int(shells[x]), []).append(int(shells[y]))
     return out
 
 
@@ -1006,19 +1372,20 @@ def _shell_spreads(px: _Proxy, shells: np.ndarray) -> dict:
     return {int(sid): (mu[i], sp[i]) for i, sid in enumerate(shells.tolist())}
 
 
-def _mirror_of(px: _Proxy, kd, s: int, idx: np.ndarray, t: np.ndarray, x0: float, sarea: dict,
+def _mirror_of(px: _Proxy, kd, s: int, idx: np.ndarray, t: np.ndarray, plane: dict, sarea: dict,
                order: list, main: int, stats: dict | None) -> str:
-    """Where a shell's mirror image across the body's middle (x = x0; left is +X) lands: on
-    itself ('self'), on another shell or the body ('twin'), or nowhere ('one-sided'). A shell
-    of the same area and spreads on the other side is a twin in another pose (a raised hand)."""
+    """Where a shell's mirror image across the body's mirror plane (PartMap.plane; left is +X)
+    lands: on itself ('self'), on another shell or the body ('twin'), or nowhere ('one-sided').
+    A shell of the same area and spreads on the other side is a twin in another pose (a raised
+    hand)."""
     if kd is None or not len(idx):
         return "one-sided"
     step = max(1, len(idx) // MIRROR_SAMPLES)
     smp = idx[::step]
     tol = max(2.0 * px.cell, 0.5 * float(np.median(t[idx])))
     hits = []
-    for p in px.P[smp].tolist():
-        _co, j, d = kd.find((2.0 * x0 - p[0], p[1], p[2]))
+    for p in _mirror_pts(px.P[smp], plane).tolist():
+        _co, j, d = kd.find(p)
         hits.append(int(px.shell[j]) if j is not None and d <= tol else -1)
     hits = np.asarray(hits)
     if float((hits == s).mean()) >= MIRROR_SHARE:
@@ -1029,11 +1396,12 @@ def _mirror_of(px: _Proxy, kd, s: int, idx: np.ndarray, t: np.ndarray, x0: float
     if stats is None or len(idx) < SPECK:
         return "one-sided"
     c, sp = stats[s]
+    side = float(_to_frame(c, plane)[0])
     for o in order:
         if o in (s, main) or abs(sarea[o] / max(sarea[s], 1e-300) - 1.0) > TWIN:
             continue
         cq, sq = stats[o]
-        if (cq[0] - x0) * (c[0] - x0) < 0 and np.all(np.abs(sq - sp) <= TWIN * np.maximum(sp, 1e-300)):
+        if float(_to_frame(cq, plane)[0]) * side < 0 and np.all(np.abs(sq - sp) <= TWIN * np.maximum(sp, 1e-300)):
             return "twin"
     return "one-sided"
 
@@ -1238,8 +1606,10 @@ def _describe(px: _Proxy, sel, root, dist, t, clr, pm: PartMap, frame) -> dict:
 
 def _root_words(rc, r_root: float, frame: dict) -> tuple:
     """Where a root sits on the core: height third (low / middle / high), front / middle /
-    back (the character faces -Y), and centre line or side (left is +X)."""
-    lo, hi, cen, x0 = frame["lo"], frame["hi"], frame["centre"], frame["x0"]
+    back (the character faces -Y), and centre line or side (left is +X), read in the mirror
+    plane's frame."""
+    lo, hi, cen, x0 = frame["lo"], frame["hi"], frame["centre"], 0.0
+    rc = _to_frame(np.asarray(rc, float), frame["plane"])
     hz = max(float(hi[2] - lo[2]), 1e-300)
     f = (float(rc[2]) - float(lo[2])) / hz
     height = "low" if f < 1 / 3 else ("middle" if f < 2 / 3 else "high")
@@ -1252,7 +1622,8 @@ def _root_words(rc, r_root: float, frame: dict) -> tuple:
     return (height, depth, side)
 
 
-def _subparts(px: _Proxy, sel: np.ndarray, dist: np.ndarray, t: np.ndarray, desc: dict) -> list:
+def _subparts(px: _Proxy, sel: np.ndarray, dist: np.ndarray, t: np.ndarray, desc: dict,
+              firm: np.ndarray | None = None) -> list:
     """The sub-parts of one part, found the way the parts are found on the body, one level
     down. The part's own trunk is the TRUNK_PERCENTILE of its thickness past its stem (a
     head past its neck, a tail past the rump's fillet); its own core is the stretch from its
@@ -1261,18 +1632,20 @@ def _subparts(px: _Proxy, sel: np.ndarray, dist: np.ndarray, t: np.ndarray, desc
     between the rump and its tuft). What grows out of the part's own core is a sub-part
     (horns, a trunk and ears on a head, spikes on a tail, a shield on a forearm), unless it is
     a bump (it reaches out less than its own thickness) or the part's own end that only tapers
-    (_own_end, and it never widens again: _widens)."""
+    (_own_end, and it never widens again: _widens). Like the body's core, the part's own trunk
+    and core are read on measured points only (firm: see _structure)."""
     if not sel.any():
         return []
+    firm = np.ones(px.m, bool) if firm is None else firm
     stem_d = desc["_stem_d"] + desc["_dl"]
-    past = sel & (dist >= desc["_stem_d"])
+    past = sel & (dist >= desc["_stem_d"]) & firm
     if not past.any():
         return []
     T_own = _wpercentile(t[past], px.area[past], TRUNK_PERCENTILE)
     if not np.isfinite(T_own) or T_own <= 0:
         return []
     stretch = sel & (dist <= stem_d)
-    own = sel & (t >= SUB_CORE * T_own) & ~stretch
+    own = sel & (t >= SUB_CORE * T_own) & ~stretch & firm
     lab = _components(px, own)
     keep = np.zeros(px.m, bool)
     if own.any():
@@ -1385,17 +1758,23 @@ def exclusion_mask(me, pm: PartMap | None = None, islands=None, budget=None, mat
         capes, skirts, fins), where it is thinner than twice that median, so its own thin
         bones go with it and anything much thicker in it stays (a leg a skirt rests on). The
         same for a sheet modelled as a shell of its own that touches the core (a cape or a
-        skirt made apart from the body). A hand is a sheet on a tube and stays, and so does
-        an ear on the head. (Flatness is the sheet test here, not the shape label: a fin's
-        shape can read 'blob' where its flatness still says sheet);
+        skirt made apart from the body), and for a one-layer surface made as its own shell
+        (open: no thickness to measure). A hand is a sheet on a tube and stays, and so does
+        an ear on the head. A sheet shell that other body shells hang on (a torso made only
+        as a shirt, the legs and the head pushed into it) is the body there and stays.
+        (Flatness is the sheet test here, not the shape label: a fin's shape can read 'blob'
+        where its flatness still says sheet);
       - significant add-on islands that stick out (symmetry.islands: dicts with verts, cls,
-        significant, s_share or sticks_out), beyond their nearest narrowing: a sword leaving
-        the fist, a shield, a cannon. The hand that holds it stays, and so does the bare place
-        on the other side where the add-on's mirror image lands (it does not stick out);
-      - shells that leave (_shell_census): a base the body stands on, a loose shell (a halo),
-        and a shell off the core that comes through the body (a held staff), or that neither
-        holds the end of a part nor has a twin (a halo grazing the head, a shield strapped on).
-        A head, hands or boots modelled as shells stay.
+        significant, s_share or sticks_out), past their first narrowing from where they meet
+        the body (_island_beyond_narrowing): a sword's blade past the fist, a blade past the
+        hand (its mount along the forearm stays); a shield, a pad or a cannon on the shoulder
+        whole. The hand that holds it stays, and so does the bare place on the other side
+        where the add-on's mirror image lands (it does not stick out);
+      - shells that are not body (_shell_census): a base the body stands on, a lone shell
+        that meets no body shell (a halo), and a shell that comes through a body shell (a
+        held staff) or neither holds the end of a part nor has a twin (a halo grazing the
+        head, a shield strapped on). A head, hands, boots, the segments of a segmented body,
+        arms a little off the shoulders stay.
     pm: a part map of this mesh (build(me) when None)."""
     pm = pm if pm is not None else build(me, budget=budget, matrix=matrix)
     return mask_from(pm, islands)
@@ -1409,13 +1788,7 @@ def mask_from(pm: PartMap, islands=None) -> np.ndarray:
         return out
     node_ex = np.zeros(px.m, bool)
     part, t = pm._part_node, pm._t_node
-    for desc in pm.parts:
-        # a sheet that leaves the core itself: flat, and its stem no thicker than twice the
-        # sheet (a shield on a forearm makes the arm's part flat, but its stem is the arm).
-        # On the body's own shell, or a shell of its own on the core (a cape made apart)
-        if not (desc["shell"] == "main" or desc["touches_core"]) or not desc["flatness"] < FLAT \
-                or not desc["t_stem"] < desc["t_median"] / SUB_CORE:
-            continue
+    for desc in _sheets(pm):
         sel = part == desc["id"]
         # the sheet and its own thin bones go; anything much thicker in it (a leg a skirt
         # rests on, the root's fillet on the core) stays
@@ -1431,6 +1804,43 @@ def mask_from(pm: PartMap, islands=None) -> np.ndarray:
     return out
 
 
+def _sheets(pm: PartMap) -> list:
+    """The parts that leave the joint guess as sheets hanging off the body: flat (flatness
+    under FLAT; a one-layer shell, open, whatever its loops read) with a stem no thicker than
+    twice the sheet (a shield on a forearm makes the arm's part flat, but its stem is the
+    arm), on the body's own shell, on a shell of its own that meets the core (a cape made
+    apart), or on a shell hung on such a sheet (a second layer of a cape, a hair card on a
+    card). A sheet shell that a body shell other than a sheet hangs on is the body there and
+    stays (a torso made only as a shirt, the legs and the head pushed into it)."""
+    def flat(d):
+        return (d["flatness"] < FLAT or d.get("open")) and d["t_stem"] < d["t_median"] / SUB_CORE
+    by_shell = {sh["id"]: sh for sh in pm.shells}
+    desc_of = {sh["id"]: pm.parts[sh["part"] - 1] for sh in pm.shells
+               if sh.get("part", -1) >= 1 and sh["part"] <= len(pm.parts)}
+    # a shell carries the body when a kept shell hangs on it whose part is not a sheet
+    body_on = {}
+    for sh in pm.shells:
+        h_ = sh.get("host", -1)
+        if h_ >= 0 and not sh["leaves"] and sh["id"] in desc_of and not flat(desc_of[sh["id"]]):
+            body_on[h_] = True
+    out, gone = [], set()
+    for desc in pm.parts:
+        if desc["shell"] == "main" and flat(desc):
+            out.append(desc)
+    changed = True
+    while changed:
+        changed = False
+        for sid_, d in desc_of.items():
+            sh = by_shell[sid_]
+            if sid_ in gone or sh["leaves"] or body_on.get(sid_) or not flat(d):
+                continue
+            if sh["touches_core"] or sh.get("host", -1) in gone:
+                out.append(d)
+                gone.add(sid_)
+                changed = True
+    return sorted(out, key=lambda d: d["id"])
+
+
 def _sticks_out(isl: dict) -> bool:
     """Does the island stick out past the other side (symmetry.islands' sticks_out, or its
     s_share at least STICKS_OUT)? Unknown is no: fail toward less."""
@@ -1444,19 +1854,29 @@ def _sticks_out(isl: dict) -> bool:
 
 
 def _island_beyond_narrowing(pm: PartMap, isl) -> np.ndarray:
-    """The vertices of a significant add-on island that sticks out, beyond its nearest
-    narrowing.
+    """The vertices of a significant add-on island that sticks out, past its first narrowing.
 
     An add-on island that does not stick out (s_share under STICKS_OUT) is the bare place
     where the other side's add-on would land - skin of a forearm, a shoulder - and stays.
     Distance over the island from where it meets the rest of the surface; level loops of it
-    give the girth. The narrowing is the narrowest loop in the island's first half (the
-    first one within PINCH of it, so the nearest), where the girth then holds (the rest is
-    not much narrower): a sword leaving the fist narrows right there, and everything past it
-    goes. A pad or a shield only widens from where it sits, and a blade lying along a forearm
-    only tapers: there is no neck, so all of it goes. Vertices the island does not hold
-    (the hand round a sword's grip, when the island stops at the fist) are never touched.
-    Where the girth cannot be measured (no proxy point, no border, no loops) nothing goes."""
+    give the girth. The narrowing is the first sharp drop of the girth from the island's
+    border to below half its foot (_narrowing: a fist to its blade, a mount along the forearm
+    to the blade past the hand), whatever the add-on does past it (a blade tapers on): what is
+    past it goes, what is before it stays (the hand round the grip, the skin the island holds
+    round the add-on's foot, a mount).
+
+    With no narrowing the island is either all add-on or an add-on with body the girth cannot
+    part it from. When the island caps a part of the body (_capped: it holds the part's far end
+    but not its root, as a fist round a prop caps the arm), fail toward less: only what lies on
+    a part or sub-part of its own that is mostly inside the island and caps nothing goes (a
+    held blade or dagger is a sub-part of the arm; the hand is the arm's and stays). Otherwise
+    (a pad or a shield lying on the body, a spike or a cannon on a shoulder, a sword whose
+    island is the sword alone) all of it goes. (An island holding a band of skin round the
+    foot of such an add-on, with no narrowing between them, loses the band too.)
+    Either way the island's first half level from its border stays, where its edge is least
+    sure (the stray skin of a forearm or a shoulder an island takes in round a shield's or a
+    cannon's foot). Vertices the island does not hold are never touched. Where the girth
+    cannot be measured (no proxy point, no border, no loops) nothing goes."""
     out = np.zeros(pm.n, bool)
     if not isinstance(isl, dict) or not isl.get("significant"):
         return out
@@ -1499,18 +1919,79 @@ def _island_beyond_narrowing(pm: PartMap, isl) -> np.ndarray:
         pool = closed or lps
         rs.append(max(_perimeter(lp) for lp in pool) if pool else float("nan"))
     rs = np.array(rs)
-    half = rs[: LEVELS // 2]
-    ok = np.isfinite(half)
-    if not ok.any():
+    if not np.isfinite(rs).any():
         return out
-    rmin = float(half[ok].min())
-    k = next(i for i in range(len(half)) if ok[i] and half[i] <= rmin / PINCH)
-    past = rs[k + 1:]
-    past = past[np.isfinite(past)]
-    cut = 0.0
-    if len(past) and float(np.median(past)) >= PINCH * float(rs[k]):
-        cut = reach * (k + 0.5) / LEVELS                    # a neck: what is past it goes
-    beyond = q & (d >= cut)
+    k = _narrowing(rs, reach)
+    if k is not None:
+        beyond = q & (d >= reach * (k + 0.5) / LEVELS)          # past the narrowing: the add-on
+    else:
+        # (the island's first half level stays: at its edge the island is least sure, and may
+        # hold a little of the body's skin round the add-on's foot)
+        own = _own_pieces(pm, q)
+        beyond = (q if own is None else q & own) & (d >= 0.5 * reach / LEVELS)
     vo = np.zeros(pm.n, bool)
     vo[has] = beyond[px.node[has]]
     return vo & vin
+
+
+def _narrowing(rs: np.ndarray, reach: float):
+    """The level of an island's first narrowing from its border: the first level whose girth
+    (rs: loop perimeters per level, NaN where none) is at most DROP of the larger of the two
+    measured levels before it and of the first one (the island's foot: something narrower than
+    where the island meets the body comes out of it, as a blade from a fist; a sword's blade
+    past its guard, or a barrel as wide as its housing's foot, is not narrower than that),
+    stays that low on the next level (one odd small loop is not a narrowing), and past which
+    the island goes on for at least GOES_ON of its radii (a pointed end closes up fast; it is
+    not a narrowing). A gradual taper never drops that fast. None: no narrowing."""
+    ks = np.nonzero(np.isfinite(rs) & (rs > 0))[0]
+    v = rs[ks]
+    for i in range(1, len(ks)):
+        before = min(float(np.max(v[max(0, i - 2):i])), float(v[0]))
+        if v[i] > DROP * before or (i + 1 < len(ks) and v[i + 1] > DROP * before):
+            continue
+        if reach * (1.0 - (ks[i] + 0.5) / LEVELS) < GOES_ON * float(v[i]) / (2.0 * math.pi):
+            continue
+        return int(ks[i])
+    return None
+
+
+def _own_pieces(pm: PartMap, q: np.ndarray):
+    """For an island (proxy points q) with no narrowing: None when it caps no part of the body
+    (all of it is the add-on); else the points whose own piece - their sub-part, or their part
+    where they are on no sub-part - lies mostly inside the island and caps nothing (a blade's
+    own sub-part, not the arm whose hand holds it).
+
+    The island caps a part or sub-part when it holds the part's whole end: at least OWN_END of
+    the part beyond the farthest point of the ring where the island starts on it (measured
+    from the part's root), and less than CAPPED of the part's root (its first level). A fist
+    round a prop caps the arm. A shield on the side of a forearm does not (the hand goes on
+    past it outside the island), nor does an island of the prop alone (the fist round it goes
+    on past where it starts), nor a pad on the shoulder (on the core: no end)."""
+    px = pm.proxy
+    area = px.area
+    part, sub = pm._part_node, pm._sub_node
+    pieces = [(part == d["id"], pm._root_node, d) for d in pm.parts] + \
+             [(sub == d["id"], pm._sub_root_node, d) for d in pm.subparts]
+    edge = _touching(px, q, ~q)
+    capped = []
+    for sel, dist, d in pieces:
+        ring = sel & edge
+        if not ring.any() or not d["length"] > 0:
+            capped.append(False)
+            continue
+        beyond = sel & (dist > float(np.max(dist[ring])))
+        base = sel & (dist <= d["length"] / LEVELS)
+        a_b, a_base = float(area[beyond].sum()), float(area[base].sum())
+        capped.append(bool(a_b > 0 and float(area[beyond & q].sum()) >= OWN_END * a_b and
+                           float(area[base & q].sum()) < CAPPED * max(a_base, 1e-300)))
+    if not any(capped):
+        return None
+    own = np.zeros(px.m, bool)
+    n1 = len(pm.parts)
+    for i, (sel, _dist, _d) in enumerate(pieces):
+        piece = sel & (sub == 0) if i < n1 else sel           # a point's own piece: its sub-part first
+        if capped[i] or not piece.any():
+            continue
+        if float(area[piece & q].sum()) >= 0.5 * float(area[piece].sum()):
+            own |= piece
+    return own
