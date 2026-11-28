@@ -442,6 +442,31 @@ def test_ain_body_reads_asymmetric_to_the_products_own_measure(name):
     assert density.asymmetry(ob.data) < 0.01                           # (its meaning is unchanged)
 
 
+def test_tau_plane_zero_reads_the_noise_floor_across_x_0(monkeypatch):
+    """--tau-plane zero: the noise floor (and so tau) is read across x = 0, the plane the zoo body
+    was built about, whatever plane the product finds, so the tolerance a product is scored at
+    does not move with the product. The product's plane still serves the mirror residual. A
+    body moved 4 mm along x: across the product's plane (which finds the move) it matches itself;
+    across x = 0 its sides are 8 mm apart on the flanks, and the noise floor is higher."""
+    from mathutils import Matrix
+
+    import bodies_zoo as Z
+    import zoo_baseline as zb
+    zb._setup(REPO)
+    ob, info = Z.relief_scar(voxel=0.008)
+    me = ob.data
+    me.transform(Matrix.Translation((0.004, 0.0, 0.0)))
+    args = (me, info["truth"], info["labels"], info["face_truth"], info["appendages"])
+    monkeypatch.setattr(zb, "TAU_PLANE", "product")
+    a = zb.Original(*args)
+    monkeypatch.setattr(zb, "TAU_PLANE", "zero")
+    b = zb.Original(*args)
+    assert abs(a.plane - 0.004) < 0.0005 and b.plane == a.plane, (a.plane, b.plane)
+    assert a.tau_plane == a.plane and b.tau_plane == 0.0
+    assert b.noise > 2 * a.noise and b.tau >= a.tau, (a.noise, b.noise)
+    assert b.gap_summary()["tau_plane"] == "zero"
+
+
 def test_unplanned_change_sees_a_relief_mirrored_away():
     """The label-free change (zoo_baseline.compare) measures at the body's noise floor (3 x its
     median mirror gap), never under a quarter of the coarser mesh's edge: an identical copy shows

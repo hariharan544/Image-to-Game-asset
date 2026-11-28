@@ -16,6 +16,7 @@ copy or delete, false protection on bodies that match, the classes, the plane on
 skewed surface, the same islands at x0.01, x100 and turned 3 degrees, and the speed."""
 
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -36,6 +37,11 @@ except ImportError:
     HAVE_BVH = False
 
 VOX = 0.012                      # the director toys' voxel (as gate_check.py)
+# the toys take about 8 minutes on the numpy engine (26 s on Blender's BVH): without Blender
+# they run only when asked (FORGE_NUMPY_TOYS=1); the engines' answers are held to each other
+# by test_numpy_engine_answers_as_blenders_bvh
+toy = pytest.mark.skipif(not HAVE_BVH and not os.environ.get("FORGE_NUMPY_TOYS"),
+                         reason="the toys take minutes on the numpy engine: set FORGE_NUMPY_TOYS=1")
 
 
 # ----------------------------------------------------------------------------- the director's toys
@@ -230,6 +236,7 @@ def _found(isls, owner, name, side=None):
 
 # ----------------------------------------------------------------------------- pure part: the toys
 
+@toy
 def test_toy_outline_horn_and_stub_are_two_paired_islands():
     """mirror_toy.py's verdict: two islands, the horn on +X (0.6 deep: as far as the horn
     reaches past the stub) and the stub on -X (0.147 deep), each the other's counterpart. The
@@ -244,6 +251,7 @@ def test_toy_outline_horn_and_stub_are_two_paired_islands():
     assert horn["s_share"] > 0.9 and stub["s_share"] < 0.1
 
 
+@toy
 def test_toy_outline_one_sided_horn_is_an_add_on_with_its_bare_counterpart():
     """mirror_toy_onesided.py's verdict: the horn on +X (0.9 deep) and the bare outline under
     its mirror image on -X (0.121 deep: the horn's root width), paired. The bare place is no
@@ -258,6 +266,7 @@ def test_toy_outline_one_sided_horn_is_an_add_on_with_its_bare_counterpart():
     assert horn["cls"] == bare["cls"] == "add-on"
 
 
+@toy
 @pytest.mark.parametrize("kind", ["plain", "fin"])
 def test_director_toy_that_matches_has_no_island(kind):
     """gate_check.py: the plain body and the centred fin (its own mirror image) have no island:
@@ -268,6 +277,7 @@ def test_director_toy_that_matches_has_no_island(kind):
     assert SY.islands(S, fld) == []
 
 
+@toy
 @pytest.mark.parametrize("kind, part, side, cls", [
     ("pauldron", "pauldron_l", "+X", "add-on"),
     ("ponytail", "ponytail", "+X", None),
@@ -290,6 +300,7 @@ def test_director_toy_differences_are_found_and_paired(kind, part, side, cls):
         assert i["cls"] == j["cls"] == cls, (i["cls"], j["cls"])
 
 
+@toy
 def test_director_toy_sash_is_off_centre():
     """gate_check.py's sash: the band is not its own mirror image on either side of the middle;
     the islands lie along it on both sides, and they are off-centre (a part across the middle)."""
@@ -300,6 +311,7 @@ def test_director_toy_sash_is_off_centre():
     assert all(i["cls"] == "off-centre" for i in on), [i["cls"] for i in on]
 
 
+@toy
 def test_islands_do_not_depend_on_scale():
     """The same body at x0.01 and x100: the same islands, sides, classes and significance."""
     S, _owner = director_toy("pauldron")
@@ -312,6 +324,7 @@ def test_islands_do_not_depend_on_scale():
         assert key(SY.islands(T, SY.field(T, 40000))) == key(ref), k
 
 
+@toy
 def test_plane_found_off_the_middle_and_turned():
     """A body 2 cm off x = 0 and turned 3 degrees about the vertical: the plane is found where
     it is (well within the finest quad edge), and the islands are the same as on the body
@@ -332,6 +345,7 @@ def test_plane_found_off_the_middle_and_turned():
         assert len(np.intersect1d(i["verts"], j["verts"])) >= 0.95 * max(len(i["verts"]), len(j["verts"]))
 
 
+@toy
 def test_no_plane_when_left_and_right_differ_too_much():
     """A body made of parts that are all off to one side, pointing different ways: most of its
     mirror image lands nowhere near it. No plane: mode 'none', with the share in the reason."""
@@ -380,6 +394,7 @@ def _joined(*meshes):
     return np.concatenate(V), F
 
 
+@toy
 def test_shell_census_kinds_and_mirror_classes():
     """The pieces of a mesh: the body (main), a ball inside it (buried), a rod through its side
     (crossing), a ball resting on it (touching), a pair of earrings beside it (loose twins),
@@ -402,6 +417,7 @@ def test_shell_census_kinds_and_mirror_classes():
     assert sh[twins[0]]["twin"] == twins[1] and sh[twins[1]]["twin"] == twins[0]
 
 
+@toy
 def test_samples_do_not_depend_on_vertex_order():
     """The field's sample points are picked by position: the same mesh with its vertices in
     another order gives the same points, the same field and the same islands (as positions)."""
@@ -422,6 +438,7 @@ def test_samples_do_not_depend_on_vertex_order():
         [sorted(map(tuple, T.V[i["verts"]].round(9))) for i in ib]
 
 
+@toy
 def test_noise_floor_follows_the_way_the_surface_faces():
     """The outline slab with no horn, its right half pushed up to 3 mm along x (a skew across
     the plane): the noise floor across the plane (x) sees the skew, the one facing the slab's
@@ -434,6 +451,22 @@ def test_noise_floor_follows_the_way_the_surface_faces():
     nx, ny, _nz = fld["noise_axes"]
     assert nx > 2 * ny and nx >= 0.25 * 0.003
     assert SY.islands(T, fld) == []
+
+
+@pytest.mark.parametrize("engine", ["numpy", "auto"])
+def test_meshes_with_no_surface_give_no_plane_no_pieces_no_islands(engine):
+    """Points without faces, and faces without area (all on one line): no plane (mode 'none'),
+    no pieces, an empty field and no islands - quickly, without building a search grid over
+    nothing."""
+    V = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.0, 0.0], [0.3, 0.0, 0.0]])
+    for T in (np.zeros((0, 3), np.int64), np.array([[0, 1, 2], [1, 2, 3]])):
+        S = SY.Surface(V, T, engine=engine)
+        pl = SY.fit_plane(S)
+        assert pl["mode"] == "none" and pl["matched_share"] == 0.0
+        assert SY.shells(S) == []
+        fld = SY.field(S, 40000)
+        assert len(fld["samples"]) == 0 and fld["noise"] == 0.0 and len(fld["vf"]) == S.n
+        assert SY.islands(S, fld) == [] and SY.islands(S) == []
 
 
 @pytest.mark.skipif(not HAVE_BVH, reason="mathutils (Blender) is not available to compare with")
@@ -533,8 +566,10 @@ def test_zoo_raised_arm_is_a_posed_pair():
 def test_zoo_bodies_that_match_have_no_false_protection(key, variant):
     """False protection: on bodies whose parts are pairs or centred, the significant islands
     cover under 2% of the surface whose mirror image matches (the zoo's own tolerance). The
-    dorsal fin, its own mirror image, gives no island at all; a loose one-sided shell is an
-    island of class 'loose' (it is not matched: it is no false protection)."""
+    dorsal fin, its own mirror image, gives no island (on +ain only faint ones, where the skew
+    taken out was a few millimetres off: never significant, and on under a tenth of the fin);
+    a loose one-sided shell is an island of class 'loose' (it is not matched: it is no false
+    protection)."""
     ob, info = zoo_body(key, variant)
     S = SY.Surface.from_mesh(ob.data)
     fld = SY.field(S, 40000)
@@ -547,11 +582,16 @@ def test_zoo_bodies_that_match_have_no_false_protection(key, variant):
             sig[i["verts"]] = True
     assert S.VA[sig & matched].sum() < 0.02 * S.area, S.VA[sig & matched].sum() / S.area
     if key.startswith("dorsal_fin"):
-        assert isl == []
+        assert [i for i in isl if not i["faint"]] == []
+        fin = info["truth"] == info["labels"].index("fin")
+        on = np.zeros(S.n, bool)
+        for i in isl:
+            on[i["verts"]] = True
+        assert S.VA[fin & on].sum() < 0.1 * S.VA[fin].sum()
     if key == "bat_wings_shells":
         kinds = [(s["kind"], s["mirror"]) for s in fld["shells"][1:]]
         assert sorted(kinds) == [("buried", "self"), ("loose", "one-sided")], kinds
-        assert [i["cls"] for i in isl] == ["loose"]
+        assert [i["cls"] for i in isl if not i["faint"]] == ["loose"]
 
 
 def test_zoo_halo_is_a_loose_shell_that_mirrors_onto_itself():
@@ -571,16 +611,21 @@ def test_plane_lands_between_the_two_sides_of_an_ai_skew(key):
     """+ain: the body built symmetric about x = 0, then skewed: a point and its mirror image move
     the same way along x (median 3 mm, at most 4). The median of the mirror distances sits on
     one of the skew's two groups (about 3 mm off, where the old plane landed); the fit lands
-    between them - well within the noise floor of the true plane - and does not turn.
-    density.mirror_plane gives the same offset, and the whole fit with_yaw."""
+    between them, so close to x = 0 that the body's own noise cannot tell the move from none:
+    the plane stays at x = 0 (twice the offset within 3 overall noise floors of the true
+    plane), and it does not turn. density.mirror_plane gives the same offset, and the whole fit
+    with_yaw."""
+    pytest.importorskip("bpy")
     import bodies_zoo as Z
     from forge_bpy import density
     ob, _info = zoo_body(key, "+ain")
     S = SY.Surface.from_mesh(ob.data)
     pl = SY.fit_plane(S)
     assert abs(pl["x0"]) <= 0.5 * Z.SKEW and abs(math.degrees(pl["yaw"])) < 0.1, (pl["x0"], math.degrees(pl["yaw"]))
-    fld = SY.field(S, 40000, pl)
-    assert 2 * abs(pl["x0"]) <= SY.NOISE_TIMES * fld["noise_axes"][0]
+    true = {"x0": 0.0, "yaw": 0.0, "pivot_y": 0.0, "matrix": np.eye(4).tolist()}
+    fld = SY.field(S, 40000, true)
+    assert 2 * abs(pl["x0"]) <= SY.NOISE_TIMES * fld["noise"], (pl["x0"], fld["noise"])
+    assert pl["x0"] == 0.0
     assert density.mirror_plane(ob.data) == pl["x0"]
     full = density.mirror_plane(ob.data, with_yaw=True)
     assert full["x0"] == pl["x0"] and full["yaw"] == pl["yaw"] and full["mode"] == "mirror"
@@ -589,6 +634,7 @@ def test_plane_lands_between_the_two_sides_of_an_ai_skew(key):
 def test_zoo_islands_do_not_change_with_scale_or_a_small_turn():
     """The same zoo body at x0.01, at x100 and turned 3 degrees about the vertical: the plane
     follows the turn, and the islands (vertices, sides, classes, significance) stay the same."""
+    pytest.importorskip("bpy")
     from mathutils import Matrix
     ob, _info = zoo_body("shoulder_pauldron", "+ai")
     me = ob.data
@@ -619,3 +665,76 @@ def test_speed_on_an_80k_vertex_body():
     S = SY.Surface.from_mesh(ob.data)
     SY.islands(S, SY.field(S, 40000))
     assert time.process_time() - t < 3.0, time.process_time() - t
+
+
+def _turned(S, degrees):
+    a = math.radians(degrees)
+    R = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1]])
+    return SY.Surface(S.V @ R.T, S.T, S.ev)
+
+
+@pytest.mark.parametrize("key, variant, part", [("quadruped_shells", "+ai", "tail"), ("naga", "+ain", "snake")])
+def test_zoo_small_turn_is_found_on_a_body_with_an_off_centre_part(key, variant, part):
+    """A body with a part off the middle (a tail swept to one side, a snake's coil), turned only
+    0.5 and 1 degree about the vertical. Under the unturned plane the turn's error reads as
+    noise and widens that plane's own noise floor, so each plane must be judged at the same
+    tolerance: the turn is found (within 0.05 degree), the islands still cover at least 80% of
+    the part's mirror-off vertices (measured on the body set straight, same vertices), and the
+    significant islands have the same classes as on the body set straight."""
+    ob, info = zoo_body(key, variant)
+    S = SY.Surface.from_mesh(ob.data)
+    off = zoo_mirror_off(S, info, part)
+    ref = sorted(i["cls"] for i in SY.islands(S, SY.field(S, 40000)) if i["significant"])
+    for deg in (0.5, 1.0):
+        T = _turned(S, deg)
+        fld = SY.field(T, 40000)
+        assert abs(math.degrees(fld["plane"]["yaw"]) - deg) < 0.05, (deg, math.degrees(fld["plane"]["yaw"]))
+        isl = SY.islands(T, fld)
+        prot = np.zeros(T.n, bool)
+        for i in isl:
+            prot[i["verts"]] = True
+        assert prot[off].mean() >= 0.8, (deg, prot[off].mean())
+        assert sorted(i["cls"] for i in isl if i["significant"]) == ref, deg
+
+
+def _bump(S, centre_mask, height, radius=0.06):
+    """The surface with a one-sided bump (a cos^2 profile `radius` wide, `height` high) pushed
+    out along the normals around the outermost (largest x) vertex of centre_mask; and the
+    bump's core (where it is over half its height)."""
+    c = S.V[centre_mask][np.argmax(S.V[centre_mask][:, 0])]
+    n0 = S.VN[np.argmin(np.linalg.norm(S.V - c, axis=1))]
+    r = np.linalg.norm(S.V - c, axis=1)
+    w = np.where((r < radius) & ((S.VN @ n0) > 0.3), np.cos(0.5 * math.pi * r / radius) ** 2, 0.0)
+    return SY.Surface(S.V + (height * w)[:, None] * S.VN, S.T, S.ev), w > 0.5
+
+
+def test_ain_one_sided_bump_on_a_side_facing_surface_is_protected():
+    """+ain humanoid: its sides shifted 2-4 mm against each other (most of it shows across the
+    plane, on surfaces facing sideways), plus a one-sided bump 6 cm across and 16 mm high.
+    On the left flank it is a significant island. On the outer left thigh, where the skew
+    shifts the sides the other way by about half the bump (the bump is about 8 mm off its
+    mirror image there, under the noise floor's level for sideways surfaces), it is still kept
+    as modelled: a faint island, found once the skew is taken out (never significant). The
+    significant islands elsewhere cover under 2% of the surface."""
+    pytest.importorskip("bpy")
+    import bodies_zoo as Z
+    import zoo_baseline as zb
+    zb._setup(HERE.parent)
+    ob, _info = Z.compose("plainhum", "humanoid", [], 0.008, **zb.AIN)
+    S = SY.Surface.from_mesh(ob.data)
+    V = S.V
+    side = (np.abs(V[:, 1]) < 0.03) & (V[:, 0] > 0)
+    for where, band in (("flank", (1.0, 1.1)), ("thigh", (0.6, 0.7))):
+        T, core = _bump(S, side & (V[:, 2] > band[0]) & (V[:, 2] < band[1]), 0.016)
+        isl = SY.islands(T, SY.field(T, 40000))
+        prot, sig = np.zeros(T.n, bool), np.zeros(T.n, bool)
+        for i in isl:
+            prot[i["verts"]] = True
+            sig[i["verts"]] |= i["significant"]
+        c = T.V[core].mean(0)                       # (the bump and the footprint of its mirror image)
+        near = np.minimum(np.linalg.norm(T.V - c, axis=1), np.linalg.norm(T.V - c * [-1.0, 1.0, 1.0], axis=1)) < 0.12
+        assert T.VA[sig & ~near].sum() < 0.02 * T.area, (where, T.VA[sig & ~near].sum() / T.area)
+        if where == "flank":
+            assert sig[core].mean() >= 0.5, sig[core].mean()
+        else:
+            assert prot[core].mean() >= 0.8, prot[core].mean()

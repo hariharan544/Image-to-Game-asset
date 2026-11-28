@@ -33,7 +33,9 @@ Per body:
     final mesh measured against the original.
   - per run, label-free: the unplanned change (surface lost or added between the original and
     the result, beyond the harness's tolerance - the body's noise floor, never under a quarter of
-    the coarser mesh's edge - in islands, outside what the product allowed), plan drift (the
+    the coarser mesh's edge - in islands, outside what the product allowed; the noise floor is
+    read across the product's own plane, or with --tau-plane zero across x = 0, the same for
+    every product version), plan drift (the
     executor's fingerprints at plan time against the run's: in fast mode a second run that
     decides the mirror as retopo._qr_one does, in real mode the real run) and the mirror residual
     on the matched core.
@@ -84,6 +86,11 @@ AIN = {**AI, "skew": 0.003}                                        # ... and not
 VARIANTS = {"off": [("", {})], "on": [("+ai", AI)], "ain": [("+ain", AIN)], "both": [("", {}), ("+ai", AI)],
             "all": [("", {}), ("+ai", AI), ("+ain", AIN)]}
 MIRROR_MODES = ("exact", "keep-around")                            # the product's modes that mirror the body
+# where the noise floor (and so the change tolerance tau) is measured: across the product's own
+# mirror plane (U1's reading), or across x = 0, the plane every zoo body is built about ('zero':
+# then tau does not move with the product under test; a plane that minimises the median mirror
+# gap would otherwise also minimise the tolerance it is scored at). --tau-plane sets it
+TAU_PLANE = "product"
 AIN_SKEW = AIN["skew"]                                             # the skew's median displacement (m)
 SEES_SKEW = 0.25                                                   # a noise floor this share of the skew sees it
 FALSE_SHARE = 0.02                                                 # false protection: significant islands under 2%
@@ -355,7 +362,7 @@ class Original:
     """The body as built, measured once for every comparison of a result with it: positions,
     edges, area per vertex, a surface tree and a vertex tree, the sizes every tolerance is a ratio
     of, and how far the mirror image of each vertex lies from the surface (across the product's
-    own mirror plane, density.mirror_plane)."""
+    own mirror plane, density.mirror_plane). The noise floor is read across TAU_PLANE."""
 
     def __init__(self, me, lab, labels, flab, apps: dict):
         import numpy as np
@@ -374,8 +381,11 @@ class Original:
         self.plane = float(density.mirror_plane(me))
         self.gaps = mirror_gaps(self.co, self.tree, self.plane)
         # the noise floor (the plan's principle 7): 3 x the body's own median mirror gap. Below
-        # it a difference cannot be told from the surface's own asymmetry
-        self.noise = 3.0 * float(np.median(self.gaps[np.isfinite(self.gaps)]))
+        # it a difference cannot be told from the surface's own asymmetry. Across TAU_PLANE: the
+        # product's plane, or x = 0 (fixed between product versions)
+        self.tau_plane = self.plane if TAU_PLANE == "product" else 0.0
+        g = self.gaps if self.tau_plane == self.plane else mirror_gaps(self.co, self.tree, self.tau_plane)
+        self.noise = 3.0 * float(np.median(g[np.isfinite(g)]))
         self.tau = self.change_tau(self.edge)
 
     def change_tau(self, res_edge: float) -> float:
@@ -391,7 +401,7 @@ class Original:
         g = self.gaps[np.isfinite(self.gaps)]
         return {"median_mm": round(1000 * float(np.median(g)), 3),
                 "p90_mm": round(1000 * float(np.percentile(g, 90)), 3),
-                "plane": round(self.plane, 5)}
+                "plane": round(self.plane, 5), "tau_plane": TAU_PLANE}
 
 
 def median_edge(me) -> float:
@@ -527,7 +537,7 @@ def field_reading(me, budget: int) -> dict | None:
             "mode": fld["plane"]["mode"], "noise_mm": round(1000 * fld["noise"], 3),
             "noise_axes_mm": [round(1000 * a, 3) for a in fld["noise_axes"]], "islands": len(isl),
             "significant": len(sig), "significant_area": round(sum(i["area"] for i in sig) / area, 5),
-            "classes": sorted(i["cls"] for i in isl)}
+            "faint": sum(1 for i in isl if i.get("faint")), "classes": sorted(i["cls"] for i in isl)}
 
 
 def stored_ledger(ob, me):
@@ -1562,10 +1572,13 @@ def write_summary(doc: dict, path: Path) -> str:
                  f"area) on {a['field_quiet']} (acceptance 'asymmetry > 0' {'met' if met else 'NOT met'} for the "
                  f"product's field); the harness's mirror gap > 0 on {a['mirror_gap_above_0']} "
                  f"(median {a['mirror_gap_median_mm']} mm)")
+    across = "the product's own plane" if (doc.get("args") or {}).get("tau_plane", "product") == "product" \
+        else "x = 0, fixed between product versions"
     L += ["",
           "HOW TO READ",
           "  unplanned change: label-free, original against result; tau = the body's noise floor (3 x its median "
-          "mirror gap), never under a quarter of the coarser mesh's edge (logged per run). A change smaller than "
+          f"mirror gap, across {across}), "
+          "never under a quarter of the coarser mesh's edge (logged per run). A change smaller than "
           "tau, or an island smaller than the smallest island, is not measured.",
           "  plan drift (fast): the plan's executor against a second run that decides the mirror as the product's "
           "run does (retopo's own helpers); an executor that does not repeat itself drifts too. Real: the plan's "
@@ -1610,11 +1623,17 @@ def main(argv=None):
     ap.add_argument("--voxel", type=float, default=0.008)
     ap.add_argument("--budget", type=int, default=40000, help="triangles for the real run")
     ap.add_argument("--render", action="store_true")
+    ap.add_argument("--tau-plane", default="product", choices=("product", "zero"),
+                    help="where the noise floor (the change tolerance) is measured: across the product's own "
+                         "mirror plane, or across x = 0 (the plane the zoo bodies are built about: the same "
+                         "for every product version)")
     ap.add_argument("--rescore", action="store_true", help="only recompute the scores of the baseline.json in --out")
     ap.add_argument("--summary", action="store_true", help="only rewrite summary.txt from the baseline.json in --out")
     ap.add_argument("bodies", nargs="*")
     args = ap.parse_args(argv)
     args.sides = [s for s in args.side.split(",") if s in ("left", "right")]
+    global TAU_PLANE
+    TAU_PLANE = args.tau_plane
     _setup(Path(args.repo).resolve())
     out = Path(args.out)
     if args.rescore or args.summary:
