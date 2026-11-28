@@ -28,6 +28,21 @@ def _body_with_tail(r1=0.04, r2=0.02):
     return o
 
 
+def _qr_keeping_shells(obj, tris: int) -> bool:
+    """Quad Remesher's stand-in where a test cuts a part off the sphere: QuadriFlow, and where it
+    fails or loses a shell - it drops the loose tail cone for some exact inputs (the same body
+    moved by 2 micrometres comes out whole) - the input reduced to the asked size instead:
+    Quad Remesher keeps every shell."""
+    from forge_bpy import retopo
+    keep = obj.data.copy()
+    shells = retopo._shell_count(obj)
+    if retopo._quadriflow(obj, tris, {}) and retopo._shell_count(obj) >= shells:
+        bpy.data.meshes.remove(keep)
+        return True
+    retopo._replace_mesh(obj, keep)
+    return retopo._decimate(obj, tris)
+
+
 def test_lost_tail_is_detected_painted_and_remeshed(monkeypatch):
     import numpy as np
 
@@ -508,7 +523,7 @@ def test_planned_flow_split_tail_symmetric_body_attached(monkeypatch):
         yield 0.0
         whole = any(v.co.x < 0.5 for v in obj.data.vertices)
         calls.append(("body" if whole else "piece", bool(obj.get("forge_symmetry_x"))))
-        return retopo._quadriflow(obj, max(int(quads * 2), 600), {})
+        return _qr_keeping_shells(obj, max(int(quads * 2), 600))
 
     monkeypatch.setattr(retopo, "_qr_part", qr)
     gen = retopo._run_qr({"target_tris": common.tri_count(o), "qr_timeout": 5,
@@ -603,7 +618,7 @@ def test_a_part_that_cannot_be_cut_is_never_mirrored(monkeypatch):
 
     def qr(obj, quads, args, timeout):
         yield 0.0
-        return retopo._quadriflow(obj, max(int(quads * 2), 600), {})
+        return _qr_keeping_shells(obj, max(int(quads * 2), 600))
 
     monkeypatch.setattr(rescue, "split_off", refuse)
     monkeypatch.setattr(retopo, "_qr_part", qr)

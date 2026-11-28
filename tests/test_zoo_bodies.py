@@ -420,21 +420,26 @@ def test_ain_warp_is_not_its_own_mirror_image():
     assert skewed > max(5 * plain, 0.25 * Z.SKEW), (plain, skewed)                     # (about half of it)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "open item for the lead (U1 acceptance 'on +ain every symmetric body shows asymmetry > 0'): the "
-    "product's density.asymmetry counts mirror gaps beyond 0.6 % of the size (11-15 mm on these bodies), "
-    "which the plan's 2-4 mm skew cannot reach; the harness's mirror gap does see it (the test above). "
-    "Decide: amend the acceptance to the mirror gap, or move the check to U2 (principle 7's noise floor)"))
-def test_ain_body_reads_asymmetric_to_the_products_own_measure():
-    """The acceptance as written: a +ain body built symmetric reads asymmetry > 0 to the
-    product's own measure. Not met today (expected to fail, strictly: once it holds, this marker
-    must go and the acceptance be closed)."""
+@pytest.mark.parametrize("name", ["four_arms", "chibi"])
+def test_ain_body_reads_asymmetric_to_the_products_own_measure(name):
+    """The acceptance 'on +ain every symmetric body shows asymmetry > 0', as the lead read it: the
+    product's own noise floor sees the skew - symmetry.field's noise is above 0 and at least a
+    quarter of the skew's median displacement (across the plane, where the skew shows, it is
+    the skew itself) - while the skew turns into no significant island (under 2% of the area:
+    no false protection). density.asymmetry keeps its meaning (mirror gaps beyond 0.6% of the
+    size, which a 2-4 mm skew never reaches). Two bodies: the smallest +ain humanoid (chibi)
+    and one with many limbs."""
     import bodies_zoo as Z
     import zoo_baseline as zb
     zb._setup(REPO)
-    from forge_bpy import density
-    ob, _info = Z.four_arms(voxel=VOXEL, noise=0.004, blend=0.03, skew=Z.SKEW)
-    assert density.asymmetry(ob.data) > 0
+    from forge_bpy import density, symmetry
+    ob, _info = Z.ZOO[name](voxel=VOXEL, noise=0.004, blend=0.03, skew=Z.SKEW)
+    fld = symmetry.field(ob.data, 40000)
+    assert fld["noise"] > 0 and fld["noise"] >= 0.25 * Z.SKEW, fld["noise"]
+    assert fld["noise_axes"][0] >= Z.SKEW, fld["noise_axes"]
+    sig = [i for i in symmetry.islands(ob.data, fld) if i["significant"]]
+    assert sum(i["area"] for i in sig) < 0.02 * fld["area"], [(i["words"], i["area"]) for i in sig]
+    assert density.asymmetry(ob.data) < 0.01                           # (its meaning is unchanged)
 
 
 def test_unplanned_change_sees_a_relief_mirrored_away():
@@ -531,19 +536,29 @@ def test_fast_plan_drift_follows_the_runs_own_mirror_decision(monkeypatch):
 
 def test_totals_report_the_ain_acceptance_both_ways(tmp_path):
     """The summary reads the +ain acceptance two ways on the bodies built symmetric: the product's
-    asymmetry() and the harness's mirror gap, and says 'NOT met' while the first stays 0."""
+    field (its noise floor sees the skew, no significant island) and the harness's mirror gap,
+    and says 'NOT met' while one body's field misses it, 'met' once every body's field reads it."""
     import zoo_baseline as zb
     pair = {"arm_l": {"symmetry": "pair"}, "arm_r": {"symmetry": "pair"}}
 
-    def rec(parts, zoo, asym, gap):
+    def rec(parts, zoo, gap, noise, sig):
         return {"parts": parts, "score": 0, "zoo": zoo,
-                "symmetry": {"asymmetry": asym, "mirror_gap": {"median_mm": gap}}}
-    bodies = {"a+ain": rec(pair, "v2", 0.0, 0.6), "b+ain": rec(pair, "v2", 0.0, 1.2),
-              "c+ain": rec({"pouch_l": {"symmetry": "one-sided"}}, "v2", 0.3, 2.0), "a": rec(pair, "v1", 0.0, 0.0)}
+                "symmetry": {"asymmetry": 0.0, "mirror_gap": {"median_mm": gap},
+                             "field": {"x0_mm": -0.5, "yaw_deg": 0.0, "mode": "mirror", "noise_mm": noise,
+                                       "noise_axes_mm": [4.0, noise, noise], "islands": 1, "significant": 1,
+                                       "significant_area": sig, "classes": ["add-on"]}}}
+    bodies = {"a+ain": rec(pair, "v2", 0.6, 0.9, 0.0), "b+ain": rec(pair, "v2", 1.2, 0.5, 0.0),
+              "c+ain": rec({"pouch_l": {"symmetry": "one-sided"}}, "v2", 2.0, 1.0, 0.3),
+              "d+ain": rec(pair, "v2", 1.0, 1.1, 0.05), "a": rec(pair, "v1", 0.0, 0.0, 0.0)}
     a = zb.totals(bodies)["ain_symmetric"]
-    assert a == {"bodies": 2, "asymmetry_above_0": 0, "mirror_gap_above_0": 2, "mirror_gap_median_mm": [0.6, 1.2]}
+    assert a == {"bodies": 3, "field_read": 3, "field_sees_skew": 2, "field_quiet": 2, "field_noise_mm": [0.5, 1.1],
+                 "mirror_gap_above_0": 3, "mirror_gap_median_mm": [0.6, 1.2]}
     text = zb.write_summary({"bodies": bodies}, tmp_path / "summary.txt")
-    assert "acceptance 'asymmetry > 0' NOT met" in text and "is not measured" in text
+    assert "acceptance 'asymmetry > 0' NOT met for the product's field" in text and "is not measured" in text
+    for k in ("b+ain", "d+ain"):
+        bodies[k]["symmetry"]["field"].update(noise_mm=1.0, significant_area=0.001)
+    text = zb.write_summary({"bodies": bodies}, tmp_path / "summary.txt")
+    assert "acceptance 'asymmetry > 0' met for the product's field" in text
 
 
 def test_a_stored_baseline_record_rescores_to_its_stored_score():

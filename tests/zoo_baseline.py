@@ -15,6 +15,9 @@ Per body:
     part the product's plan gives a row of its own (one row covering >= 60 % of it) is found too
   - parts.one_sided_parts and the mirror numbers (straddles_middle, mirror_plane, asymmetry, and
     the mirror gap: how far the mirror image of each vertex lies from the surface)
+  - the product's own mirror-match field (forge_bpy.symmetry, when the product has it): its plane,
+    its noise floor (overall and per axis) and the islands it finds at the budget; the summary
+    reads the +ain acceptance from it
   - the Step 4 parts plan for Symmetry "auto" (steps.prepare_maps, the default path) and for each
     side asked (steps.plan_parts), with every region the plan cuts, protects, paints or makes
     rigid and how much of each limb that region holds
@@ -81,6 +84,9 @@ AIN = {**AI, "skew": 0.003}                                        # ... and not
 VARIANTS = {"off": [("", {})], "on": [("+ai", AI)], "ain": [("+ain", AIN)], "both": [("", {}), ("+ai", AI)],
             "all": [("", {}), ("+ai", AI), ("+ain", AIN)]}
 MIRROR_MODES = ("exact", "keep-around")                            # the product's modes that mirror the body
+AIN_SKEW = AIN["skew"]                                             # the skew's median displacement (m)
+SEES_SKEW = 0.25                                                   # a noise floor this share of the skew sees it
+FALSE_SHARE = 0.02                                                 # false protection: significant islands under 2%
 
 # what the product's appendage kinds can say about each zoo kind
 PRODUCT_KIND_OK = {"tail": {"tail"}, "ear": {"ear"}, "horn": {"horn"}, "trunk": {"snout", "trunk"}, "antler": {"horn"}}
@@ -494,6 +500,34 @@ def _ledger_module():
         return importlib.import_module("forge_bpy.ledger")
     except ImportError:
         return None
+
+
+def _symmetry_module():
+    """The product's mirror-match field (forge_bpy.symmetry: fit_plane, field, islands), or None
+    in a product that has none."""
+    try:
+        return importlib.import_module("forge_bpy.symmetry")
+    except ImportError:
+        return None
+
+
+def field_reading(me, budget: int) -> dict | None:
+    """What the product's own mirror-match field (symmetry.field / islands at this budget) reads
+    on the body: its plane, its noise floor (overall and per axis of the mirror frame), and the
+    islands it finds - how many, how many significant, and the share of the area the significant
+    ones cover. None in a product without the field."""
+    sym = _symmetry_module()
+    if sym is None:
+        return None
+    fld = sym.field(me, budget)
+    isl = sym.islands(me, fld)
+    area = max(float(fld["area"]), 1e-300)
+    sig = [i for i in isl if i["significant"]]
+    return {"x0_mm": round(1000 * fld["plane"]["x0"], 3), "yaw_deg": round(math.degrees(fld["plane"]["yaw"]), 4),
+            "mode": fld["plane"]["mode"], "noise_mm": round(1000 * fld["noise"], 3),
+            "noise_axes_mm": [round(1000 * a, 3) for a in fld["noise_axes"]], "islands": len(isl),
+            "significant": len(sig), "significant_area": round(sum(i["area"] for i in sig) / area, 5),
+            "classes": sorted(i["cls"] for i in isl)}
 
 
 def stored_ledger(ob, me):
@@ -1058,6 +1092,9 @@ def run_body(key, gen, kw, args) -> dict:
     # the original measured once for the new columns (sizes, trees, the mirror gap of every vertex)
     O = step("measure the original", lambda: Original(me, lab, labels, info["face_truth"], info["appendages"]),
              errors="errors_new")
+    fr = step("symmetry.field", lambda: field_reading(me, args.budget), errors="errors_new")
+    if fr is not None:
+        rec["symmetry"]["field"] = fr
     if O is not None:
         rec["symmetry"]["mirror_gap"] = O.gap_summary()
         rec["tolerances"] = {"tau_mm": round(1000 * O.tau, 2), "noise_floor_mm": round(1000 * O.noise, 2),
@@ -1452,17 +1489,35 @@ def totals(bodies: dict) -> dict:
     out["old_total"] = out["v1"]["old_lines"]
     out["new_lines_total"] = out["v1"]["new_lines"]
     out["zoo_v2_total"] = round(out["v2"]["old_lines"] + out["v2"]["new_lines"], 2)
-    # the plan's acceptance 'on +ain every symmetric body shows asymmetry > 0', read two ways:
-    # the product's own measure (density.asymmetry) and this harness's mirror gap
+    # the plan's acceptance 'on +ain every symmetric body shows asymmetry > 0', as the lead read
+    # it: the product's own noise floor sees the skew - symmetry.field's noise > 0 and at least a
+    # quarter of the skew's median displacement (bodies_zoo.SKEW) - while no significant island
+    # appears (they cover under 2% of the area: no false protection). Read two ways: the
+    # product's field and this harness's mirror gap
     ain = [r for k, r in sorted(bodies.items()) if k.endswith("+ain") and r.get("parts")
            and all(v.get("symmetry") in ("pair", "centre") for v in r["parts"].values())]
     gaps = [float((r.get("symmetry", {}).get("mirror_gap") or {}).get("median_mm") or 0.0) for r in ain]
+    fields = [r.get("symmetry", {}).get("field") for r in ain]
+    noise = [float(f["noise_mm"]) for f in fields if f]
     out["ain_symmetric"] = {
         "bodies": len(ain),
-        "asymmetry_above_0": sum(1 for r in ain if float(r.get("symmetry", {}).get("asymmetry") or 0.0) > 0),
+        "field_read": len(noise),
+        "field_sees_skew": sum(1 for f in fields
+                               if f and 0 < f["noise_mm"] and f["noise_mm"] >= SEES_SKEW * 1000 * AIN_SKEW),
+        "field_quiet": sum(1 for f in fields if f and f["significant_area"] < FALSE_SHARE),
+        "field_noise_mm": [round(min(noise), 3), round(max(noise), 3)] if noise else None,
         "mirror_gap_above_0": sum(1 for g in gaps if g > 0),
         "mirror_gap_median_mm": [round(min(gaps), 3), round(max(gaps), 3)] if gaps else None}
     return out
+
+
+def _field_words(f) -> str:
+    """The product's field on one line: plane, noise floor, islands."""
+    if not f:
+        return "-"
+    return (f"{{plane {f['x0_mm']} mm {f['yaw_deg']} deg {f['mode']}, noise {f['noise_mm']} mm (x/y/z "
+            f"{f['noise_axes_mm']}), islands {f['islands']} ({f['significant']} significant, "
+            f"{100 * f['significant_area']:.2f}% of the area) {f['classes']}}}")
 
 
 def _fmt_runs(rec, kind: str) -> list:
@@ -1500,10 +1555,13 @@ def write_summary(doc: dict, path: Path) -> str:
          f"{v2['by']['detect']:g}) + new lines {v2['new_lines']:g} {v2['new_by']}"]
     a = t.get("ain_symmetric") or {}
     if a.get("bodies"):
-        L.append(f"  +ain, {a['bodies']} bodies built symmetric: the product's asymmetry() > 0 on "
-                 f"{a['asymmetry_above_0']} (acceptance 'asymmetry > 0' "
-                 f"{'met' if a['asymmetry_above_0'] == a['bodies'] else 'NOT met'} for the product's measure), "
-                 f"the harness's mirror gap > 0 on {a['mirror_gap_above_0']} (median {a['mirror_gap_median_mm']} mm)")
+        met = a["field_sees_skew"] == a["field_quiet"] == a["field_read"] == a["bodies"]
+        L.append(f"  +ain, {a['bodies']} bodies built symmetric: the product's field (symmetry.field) read on "
+                 f"{a['field_read']}: its noise floor sees the skew (> 0 and >= a quarter of it) on "
+                 f"{a['field_sees_skew']} (noise {a['field_noise_mm']} mm), no significant island (< 2% of the "
+                 f"area) on {a['field_quiet']} (acceptance 'asymmetry > 0' {'met' if met else 'NOT met'} for the "
+                 f"product's field); the harness's mirror gap > 0 on {a['mirror_gap_above_0']} "
+                 f"(median {a['mirror_gap_median_mm']} mm)")
     L += ["",
           "HOW TO READ",
           "  unplanned change: label-free, original against result; tau = the body's noise floor (3 x its median "
@@ -1517,6 +1575,7 @@ def write_summary(doc: dict, path: Path) -> str:
         sym = r.get("symmetry", {})
         L.append(f"== {k} [{r.get('zoo', 'v1')}]: {r['score']} {r.get('score_by', '')} | new {r.get('score_new', '-')} "
                  f"{r.get('score_new_by', '')} | asymmetry {sym.get('asymmetry')} mirror gap {sym.get('mirror_gap')} "
+                 f"field {_field_words(sym.get('field'))} "
                  f"| QR auto {sym.get('qr_symmetry_auto')} ({sym.get('qr_symmetry_auto_from', '-')})")
         for side in sorted(r.get("plan", {})):
             p = r["plan"][side]
