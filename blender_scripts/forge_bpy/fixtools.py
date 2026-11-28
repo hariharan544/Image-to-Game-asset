@@ -985,7 +985,9 @@ def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", u
         _result_rows(res, f0, chain.findings, off, ch, place)
         res.log = {"findings": [K.counts(f0), K.counts(chain.findings)], "fit_mm": [1000 * off[0], 1000 * off[1]],
                    "faces_changed": ch[0], "beyond": ch[1], "tris_delta": ch[3] - ch[2], "rungs": res.verdicts,
-                   "put_back": sum(t.info.get("put_back", 0) for t, _v in chain.accepted)}
+                   "put_back": sum(t.info.get("put_back", 0) for t, _v in chain.accepted),
+                   "patch_faces": [int(k) - 1 for k in patch.faces],
+                   "topology": any(t.topology for t, _v in chain.accepted)}
         chain.commit(undo)
         res.ok = True
         return res
@@ -1044,7 +1046,8 @@ def run_tool(ob, patch: K.Patch, target: K.Target, tool: str, base=None, place: 
         res.rows = rows[:4]
         res.log = {"findings": [K.counts(f0), K.counts(chain.findings)], "fit_mm": [1000 * off[0], 1000 * off[1]],
                    "faces_changed": ch[0], "beyond": ch[1], "tris_delta": ch[3] - ch[2],
-                   "put_back": t.info.get("put_back", 0)}
+                   "put_back": t.info.get("put_back", 0), "patch_faces": [int(k) - 1 for k in patch.faces],
+                   "topology": False}
         chain.commit(undo)
         res.ok = True
         return res
@@ -1130,6 +1133,7 @@ def tool_fix(ob, tool: str, target: K.Target, base=None, words=None, both_sides:
                 jobs.append((None, _face_keys(geo, tw), words.side(geo, tw) if words else "", p.e_loc))
     out = []
     undo = True
+    moved_faces = False
     base = base if base is not None else K.base_geo(ob)
     for p, keys, side, e in jobs:
         if p is None or out:
@@ -1148,6 +1152,9 @@ def tool_fix(ob, tool: str, target: K.Target, base=None, words=None, both_sides:
             if p.verts else target
         r = run_tool(ob, p, loc_t, tool, base=base, place=place, undo=undo)
         r.side = side
+        if moved_faces:
+            r.log.pop("patch_faces", None)      # (its faces are numbered after an earlier fix made new ones)
+        moved_faces = moved_faces or bool(r.ok and r.log.get("topology"))
         undo = undo and not r.ok
         out.append(r)
     return out

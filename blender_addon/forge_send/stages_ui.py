@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 import bpy
-from bpy.props import EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
 from . import geometry as G
 
@@ -116,6 +116,9 @@ class ForgeStageState(bpy.types.PropertyGroup):
     busy: StringProperty(default="")             # unused since 1.2.1 (kept so old files load)
     error: StringProperty(default="")
     retopo_rep: StringProperty(default="{}")
+    fix_both_sides: BoolProperty(name="Both sides", default=True,
+                                 description="A fix on one side of a mirrored body is made on the other side too; "
+                                             "each side is checked on its own")
     uv_rep: StringProperty(default="{}")
     bake_rep: StringProperty(default="{}")
     rig_rep: StringProperty(default="{}")
