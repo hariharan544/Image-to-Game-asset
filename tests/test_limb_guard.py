@@ -643,18 +643,14 @@ def test_the_plan_still_makes_todays_good_cuts(name, cut, ignored):
         bpy.ops.wm.read_homefile(use_empty=True)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="open (decided: the ring verdict, U4, and the ledger's "
-                   "island candidates, U6, stop these cuts; the guard's own hand protection waits for WP9's verified "
-                   "hand markers): the one-sided cut of the sword takes 9-17% of the right arm, and the guard "
-                   "does not guess hands")
 @pytest.mark.parametrize("kw", [{}, {"point": "up"}], ids=["weapon_in_hand", "weapon_up"])
 def test_the_sword_cut_does_not_take_the_arm(kw):
     """weapon_in_hand (the sword held out) and weapon_up (held up), mirrored from the left: no
     region the plan cuts holds 5% or more of a limb. Today one_sided_parts grows the sword's cut
     into the forearm (17% and 10% of arm_r) and the guard has no terminal there (hands are
     terminals only once verified; an arm is protected only by the size cap and the one-piece
-    rule). Each turns into a pass, and its marker must go, when the ring verdict refuses the
-    cut through the hand or the ledger cuts only the mirror's island."""
+    rule). The ring verdict (rings.verdict) now refuses the cut through the hand, so neither
+    cut takes the arm."""
     from forge_bpy import density
     ob, info, S = _plan("weapon_in_hand", "left", **kw)
     try:
@@ -704,7 +700,7 @@ def test_the_runs_own_one_sided_cut_asks_the_guard(monkeypatch):
     import numpy as np
 
     from forge_bpy import common, density, limb_guard as LG, retopo
-    from test_retopo_shape import _body_with_tail
+    from test_retopo_shape import _body_with_tail, _qr_keeping_shells
     o = _body_with_tail()
     co = np.array([v.co[:] for v in o.data.vertices])
     foot = co[:, 2] < co[:, 2].min() + 0.15                  # where the ball stands on the ground
@@ -715,7 +711,9 @@ def test_the_runs_own_one_sided_cut_asks_the_guard(monkeypatch):
 
     def qr(obj, quads, args, timeout):
         yield 0.0
-        return retopo._quadriflow(obj, max(int(quads * 2), 600), {})
+        # (QuadriFlow drops the loose tail cone for some exact inputs; Quad Remesher keeps
+        # every shell, as this stand-in does)
+        return _qr_keeping_shells(obj, max(int(quads * 2), 600))
     monkeypatch.setattr(retopo, "_qr_part", qr)
     gen = retopo._run_qr({"target_tris": common.tri_count(o), "qr_timeout": 5, "symmetry": "left",
                           "carve": False, "shape_check": False, "split_thin": False})
