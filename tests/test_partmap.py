@@ -69,6 +69,37 @@ def limbs(info):
     return [nm for nm in info["limbs"]] + ["body"]
 
 
+def ai():
+    """The zoo's AI-like surface (blend and noise), as zoo_baseline runs its '+ai' bodies."""
+    import zoo_baseline as ZB
+    return dict(ZB.AI)
+
+
+def owner(pm, info, lab, mask):
+    """The truth owner of most of the vertices in mask."""
+    return info["labels"][int(np.bincount(lab[mask], minlength=len(info["labels"])).argmax())]
+
+
+def joined(*meshes):
+    """(V, N, T) of several (V, N, T) meshes as one mesh, and each vertex's mesh number."""
+    off, out = 0, ([], [], [], [])
+    for k, (V, N, T) in enumerate(meshes):
+        out[0].append(V)
+        out[1].append(N)
+        out[2].append(np.asarray(T) + off)
+        out[3].append(np.full(len(V), k))
+        off += len(V)
+    return np.vstack(out[0]), np.vstack(out[1]), np.vstack(out[2]), np.concatenate(out[3])
+
+
+def _evaluated(ob):
+    """(V, N, T) of an object with its modifiers applied, in world space."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    me = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
+    me.transform(ob.matrix_world)
+    return _arrays(me)
+
+
 # ---------------------------------------------------------------------------------------
 # parts in one piece, shape and flatness
 
@@ -118,6 +149,24 @@ def test_a_cape_is_one_part_and_the_limbs_it_touches_are_their_own():
     assert sh["cape"] >= 0.8 and all(sh[nm] <= 0.01 for nm in limbs(info)), sh
 
 
+@pytest.mark.xfail(strict=True, reason="open (U11, U2): at the zoo voxel the skirt's top fuses with the "
+                   "hips, so the skirt part is 0.57-0.59 of the skirt and the core holds 0.27-0.30 of it, "
+                   "against the plan's IoU 0.6 and core share 0.05")
+def test_the_skirt_meets_the_plans_iou_and_core_share():
+    _a, info, lab, pm = zoo("skirt", FINE)
+    skirt = truth(info, lab, "skirt")
+    iou, _lv, _d = best(pm, skirt)
+    assert iou >= 0.6 and float((skirt & pm.core).sum()) / float(skirt.sum()) <= 0.05
+
+
+@pytest.mark.xfail(strict=True, reason="open (U11): the core holds 0.06 of the cape where it rests on "
+                   "the shoulders, against the plan's 0.05")
+def test_the_cape_meets_the_plans_core_share():
+    _a, info, lab, pm = zoo("cape")
+    cape = truth(info, lab, "cape")
+    assert float((cape & pm.core).sum()) / float(cape.sum()) <= 0.05
+
+
 # ---------------------------------------------------------------------------------------
 # sub-parts
 
@@ -144,6 +193,27 @@ def test_a_trunk_and_ears_on_the_head_are_sub_parts_of_the_head():
         assert iou_e >= 0.7 and level_e == 2 and de["parent"] == head["id"] and de["flatness"] < 0.35
 
 
+def test_a_tail_or_a_tentacle_that_only_tapers_has_no_sub_part():
+    """The end of a part that just tapers is still the part, also on a curved tube whose
+    levels of the root distance cut it obliquely (tentacles, two tails, the snake of a naga),
+    with and without the AI-like surface. (Two tentacles fused at their base are one part with
+    two ends, each a branch, until the attachments step splits them: not asserted here.)"""
+    for name, kw in (("tentacles", {}), ("tentacles", ai()), ("two_tails", {}), ("two_tails", ai()), ("naga", {})):
+        _a, info, lab, pm = zoo(name, **kw)
+        for d in pm.parts:
+            m = pm.part == d["id"]
+            nm = owner(pm, info, lab, m)
+            single = float((lab[m] == info["labels"].index(nm)).mean()) >= 0.9
+            if single and nm != "body" and nm not in info["limbs"]:
+                assert not d["subparts"], (name, kw, nm, [pm.subparts[j - 1]["n"] for j in d["subparts"]])
+
+
+def test_back_spines_are_found_one_by_one():
+    _a, info, lab, pm = zoo("back_spines", FINE)
+    found = [best(pm, truth(info, lab, nm)) for nm in info["labels"] if nm.startswith("spike_")]
+    assert sum(1 for iou, _lv, _d in found if iou >= 0.5) >= 5, [round(f[0], 2) for f in found]
+
+
 def test_dragon_wings_tail_and_horns():
     _a, info, lab, pm = zoo("dragon")
     for w in ("wing_l", "wing_r"):
@@ -167,13 +237,20 @@ def test_a_held_staff_and_a_halo_are_shells_that_leave_the_joint_guess():
     sh = shares(pm, PM.mask_from(pm), info, lab)
     assert sh["staff_r"] == 1.0 and sh["halo"] == 1.0, sh
     assert all(sh[nm] == 0.0 for nm in limbs(info)), sh
+    # with the AI-like surface the halo grazes the head (a crossing shell): it holds no part's
+    # end and has no twin, so it still goes; the staff comes out of the fist on both sides
+    _a, info, lab, pm = zoo("held_staff", **ai())
+    sh = shares(pm, PM.mask_from(pm), info, lab)
+    assert sh["staff_r"] == 1.0 and sh["halo"] == 1.0, (sh, pm.shells)
+    assert all(sh[nm] == 0.0 for nm in limbs(info)), sh
 
 
 def _hand_island(info, lab, V, cls="add-on", significant=True):
     """The sword and the hand that holds it as one island, in symmetry.islands' format."""
     hand = truth(info, lab, "arm_r") & (np.linalg.norm(V - np.asarray(info["joints_hint"]["hand_r"]), axis=1) < 0.09)
     verts = np.nonzero(truth(info, lab, "sword_r") | hand)[0].astype(np.int64)
-    return hand, {"verts": verts, "side": "r", "cls": cls, "significant": significant, "area": 0.0}
+    return hand, {"verts": verts, "side": "-X", "cls": cls, "significant": significant, "area": 0.0,
+                  "s_share": 1.0}
 
 
 def test_a_held_sword_goes_beyond_its_narrowing_and_the_hand_stays():
@@ -187,6 +264,178 @@ def test_a_held_sword_goes_beyond_its_narrowing_and_the_hand_stays():
     # only significant add-ons count
     for other in (_hand_island(info, lab, V, significant=False)[1], _hand_island(info, lab, V, cls="posed")[1]):
         assert not PM.mask_from(pm, [other]).any()
+
+
+def _mirror_footprint(V, src, x0, tol):
+    """The vertices (outside src) whose mirror image across x = x0 lies within tol of src: where
+    an add-on's mirror image lands on the bare other side (symmetry.islands gives that place an
+    island of its own, 'add-on' but not sticking out)."""
+    from mathutils.kdtree import KDTree
+    idx = np.nonzero(src)[0]
+    kd = KDTree(len(idx))
+    for i in idx.tolist():
+        kd.insert(V[i].tolist(), i)
+    kd.balance()
+    out = np.zeros(len(V), bool)
+    for i in np.nonzero(~src)[0].tolist():
+        d = kd.find((2.0 * x0 - V[i, 0], V[i, 1], V[i, 2]))[2]
+        out[i] = d is not None and d <= tol
+    return out
+
+
+def test_an_add_on_goes_but_the_bare_place_its_mirror_image_lands_on_stays():
+    """A shield on the left forearm is an add-on island that sticks out; where its mirror image
+    lands, on the bare right forearm, symmetry.islands finds a second 'add-on' island that does
+    not stick out (s_share 0). Only the first leaves the joint guess. An island that does not
+    say whether it sticks out is left in (fail toward less)."""
+    (V, _N, T), info, lab, pm = zoo("forearm_shield")
+    shield = truth(info, lab, "shield_l")
+    edge = float(np.median(np.linalg.norm(V[T[:, 0]] - V[T[:, 1]], axis=1)))
+    foot = _mirror_footprint(V, shield, pm.x0, 3.0 * edge)
+    assert float(foot[truth(info, lab, "arm_r")].sum()) >= 0.5 * foot.sum() > 0
+    isl = [{"verts": np.nonzero(shield)[0], "cls": "add-on", "significant": True, "s_share": 1.0,
+            "sticks_out": True, "side": "+X"},
+           {"verts": np.nonzero(foot)[0], "cls": "add-on", "significant": True, "s_share": 0.0,
+            "sticks_out": False, "side": "-X"}]
+    sh = shares(pm, PM.mask_from(pm, isl), info, lab)
+    assert sh["shield_l"] >= 0.8, sh
+    assert all(sh[nm] <= 0.01 for nm in limbs(info)), sh
+    unknown = {"verts": np.nonzero(foot)[0], "cls": "add-on", "significant": True}
+    assert np.array_equal(PM.mask_from(pm, [unknown]), PM.mask_from(pm))
+
+
+def _metaballs(balls, res=0.025):
+    """(V, N, T) of ellipsoid metaballs (centre, radius, (sx, sy, sz)) fused into one surface."""
+    import bmesh
+    mb = bpy.data.metaballs.new("mb")
+    mb.resolution, mb.threshold = res, 0.6
+    ob = bpy.data.objects.new("mb", mb)
+    bpy.context.scene.collection.objects.link(ob)
+    for p, r, sz in balls:
+        e = mb.elements.new(type="ELLIPSOID")
+        e.co, e.radius = p, 1.0
+        e.size_x, e.size_y, e.size_z = r * sz[0], r * sz[1], r * sz[2]
+        e.stiffness = 2.0
+    dg = bpy.context.evaluated_depsgraph_get()
+    me = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
+    bpy.data.objects.remove(ob)
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    bm.to_mesh(me)
+    bm.free()
+    return _arrays(me)
+
+
+def _chain(a, b, r0, r1, n=14):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    return [(tuple(a + (b - a) * i / n), 2.0 * (r0 + (r1 - r0) * i / n), (1, 1, 1)) for i in range(n + 1)]
+
+
+def test_a_head_and_hands_made_as_shells_of_their_own_stay_in_the_joint_guess():
+    """A head pushed onto its neck and a hand on each arm's end, each a shell of its own, cap
+    the end of a part (the neck goes into the head; hand and arm's end overlap) and have a
+    mirror image (the head itself, the hands each other): they stay. A staff through a fist
+    comes out on both sides and goes."""
+    bpy.ops.wm.read_homefile(use_empty=True)
+    torso = [((0, 0, 0.75), 0.75, (1, 0.9, 1.15))]
+    arms = _chain((0.3, 0, 1.05), (0.95, 0, 1.10), 0.13, 0.10) + _chain((-0.3, 0, 1.05), (-0.95, 0, 1.10), 0.13, 0.10)
+    legs = _chain((0.2, 0, 0.5), (0.22, 0, 0.05), 0.16, 0.14, 8) + _chain((-0.2, 0, 0.5), (-0.22, 0, 0.05), 0.16, 0.14, 8)
+    neck = _chain((0, 0, 1.25), (0, 0, 1.55), 0.07, 0.07, 10)
+    body = _metaballs(torso + arms + legs + neck)
+    head = _metaballs([((0, 0, 1.62), 0.5, (1, 1, 1))])
+    hands = [_metaballs([((0.98 * x, 0, 1.10), 0.28, (1.2, 0.6, 1.0))]) for x in (1, -1)]
+    V, N, T, k = joined(body, head, *hands)
+    pm = PM.from_arrays(V, N, T, budget=40000)
+    ex = PM.mask_from(pm)
+    for i, nm in enumerate(("body", "head", "hand_l", "hand_r")):
+        assert float(ex[k == i].mean()) == 0.0, (nm, [(s_["kind"], s_["mirror"], s_["holds"], s_["held"])
+                                                     for s_ in pm.shells])
+    kinds = {s_["id"]: s_ for s_ in pm.shells}
+    hs = [kinds[int(np.bincount(pm.shell[k == i][pm.shell[k == i] >= 0]).argmax())] for i in (2, 3)]
+    assert all(h["mirror"] == "twin" and not h["through"] and not h["leaves"] for h in hs), hs
+    hd = kinds[int(np.bincount(pm.shell[k == 1][pm.shell[k == 1] >= 0]).argmax())]
+    assert hd["mirror"] == "self" and not hd["through"] and hd["holds"] > hd["held"], hd
+    # a staff through the right hand (crossing the arm's end) comes out on both sides: it goes
+    staff = _metaballs(_chain((-0.95, 0, 0.55), (-0.95, 0, 1.65), 0.035, 0.035, 22))
+    V2, N2, T2, k2 = joined(_metaballs(torso + arms + legs + neck + [((0, 0, 1.62), 0.5, (1, 1, 1))]), staff)
+    pm2 = PM.from_arrays(V2, N2, T2, budget=40000)
+    st = [s_ for s_ in pm2.shells if s_["kind"] != "main"]
+    assert len(st) == 1 and st[0]["through"] and st[0]["leaves"], st
+    ex2 = PM.mask_from(pm2)
+    assert float(ex2[k2 == 1].mean()) == 1.0 and float(ex2[k2 == 0].mean()) == 0.0
+
+
+def test_a_cape_and_a_skirt_made_as_shells_of_their_own_leave_the_joint_guess():
+    """Clothing modelled apart from the body (a solidified cape dipping into the back, a cone
+    skirt round the hips) is a sheet on a shell that touches the core: it leaves the joint
+    guess like a cape or a skirt fused to the body, and the body stays."""
+    (V, N, T), info, lab, _pm = zoo("horns_asym")
+    hint = info["joints_hint"]
+    sh = 0.5 * (np.asarray(hint["shoulder_l"]) + np.asarray(hint["shoulder_r"]))
+    pel = np.asarray(hint["pelvis"])
+    bpy.ops.wm.read_homefile(use_empty=True)
+
+    def solid(ob, thick):
+        m = ob.modifiers.new("s", "SOLIDIFY")
+        m.thickness, m.offset = thick, 0.0
+        ob.modifiers.new("t", "TRIANGULATE")
+        return _evaluated(ob)
+    near = np.abs(V[:, 2] - sh[2]) < 0.03
+    yb = float(V[near & (np.abs(V[:, 0]) < 0.1), 1].max())        # the back at shoulder height
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=40, y_subdivisions=60, size=1.0)
+    ob = bpy.context.active_object
+    co = np.array([v.co[:] for v in ob.data.vertices])
+    u, w = co[:, 0] + 0.5, co[:, 1] + 0.5
+    xyz = np.stack([(u - 0.5) * 0.42, yb - 0.01 + 0.25 * w ** 1.5, sh[2] - 0.02 - w * (sh[2] - pel[2] + 0.35)], axis=1)
+    for v, p in zip(ob.data.vertices, xyz):
+        v.co = p
+    cape = solid(ob, 0.024)
+    near = np.abs(V[:, 2] - (pel[2] + 0.05)) < 0.02
+    cy = float(np.median(V[near, 1]))
+    rw = float(np.max(np.hypot(V[near, 0], V[near, 1] - cy)))
+    bpy.ops.mesh.primitive_cone_add(vertices=64, radius1=rw + 0.17, radius2=rw - 0.01, depth=0.42,
+                                    end_fill_type="NOTHING", location=(0, cy, pel[2] + 0.05 - 0.21))
+    ob = bpy.context.active_object
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.subdivide(number_cuts=12)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    skirt = solid(ob, 0.022)
+    for cloth in (cape, skirt):
+        V2, N2, T2, k = joined((V, N, T), cloth)
+        pm = PM.from_arrays(V2, N2, T2, budget=40000)
+        ex = PM.mask_from(pm)
+        assert float(ex[k == 1].mean()) >= 0.9, [(s_["kind"], s_["touches_core"]) for s_ in pm.shells]
+        sh_ = shares(pm, ex[k == 0], info, lab)
+        assert all(sh_[nm] <= 0.01 for nm in limbs(info)), sh_
+
+
+def test_a_base_under_the_feet_is_not_the_body():
+    """A thick figurine base made as its own piece, the feet standing on it, is never the core:
+    the parts stay as without it, and the base leaves the joint guess."""
+    (V, N, T), info, lab, ref = zoo("horns_asym")
+    bpy.ops.wm.read_homefile(use_empty=True)
+    zmin = float(V[:, 2].min())
+    bpy.ops.mesh.primitive_cylinder_add(vertices=96, radius=0.6, depth=0.15, location=(0, 0, zmin - 0.075))
+    ob = bpy.context.active_object
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.subdivide(number_cuts=4)
+    bpy.ops.mesh.quads_convert_to_tris()
+    bpy.ops.object.mode_set(mode="OBJECT")
+    V2, N2, T2, k = joined((V, N, T), _evaluated(ob))
+    pm = PM.from_arrays(V2, N2, T2, budget=40000)
+    assert pm.T_trunk == pytest.approx(ref.T_trunk, rel=0.02)
+    base = [s_ for s_ in pm.shells if s_["base"]]
+    assert len(base) == 1 and base[0]["leaves"], pm.shells
+    for nm in ("arm_l", "leg_l", "horn_l"):
+        m = np.zeros(len(V2), bool)
+        m[: len(V)] = truth(info, lab, nm)
+        assert best(pm, m)[0] >= best(ref, truth(info, lab, nm))[0] - 0.05, nm
+    ex = PM.mask_from(pm)
+    assert float(ex[k == 1].mean()) == 1.0 and not ex[k == 0][np.isin(lab, [info["labels"].index(n) for n in limbs(info)])].any()
 
 
 # ---------------------------------------------------------------------------------------
@@ -215,6 +464,18 @@ def test_thin_for_the_budget_follows_the_budgets_quad_size():
     small = PM.from_arrays(V, N, T, budget=int(0.5 * (min(tails) + max(others))))
     thin = sorted(n for n, d in owner.items() if small.parts[d["id"] - 1]["thin_for_budget"])
     assert thin == ["tail_l", "tail_r"]
+    # sub-parts are candidates too: none here (a tail's tapering end is the tail, not a sub-part)
+    assert not [d for d in small.subparts if d["thin_for_budget"]], small.subparts
+
+
+@pytest.mark.xfail(strict=True, reason="open (lead decision): 2 pi r_stem < 8 e selects no part at the "
+                   "run's 40k budget, where today's product cuts the tails (thin against the body's size)")
+def test_thin_for_the_budget_selects_todays_cut_tails_at_the_runs_budget():
+    _a, info, lab, pm = zoo("two_tails")
+    thin = [d for d in pm.parts + pm.subparts if d["thin_for_budget"]]
+    owners = sorted(info["labels"][int(np.bincount(lab[(pm.part == d["id"]) if d["level"] == 1 else
+                                                       (pm.sub == d["id"])]).argmax())] for d in thin)
+    assert owners == ["tail_l", "tail_r"]
 
 
 # ---------------------------------------------------------------------------------------
