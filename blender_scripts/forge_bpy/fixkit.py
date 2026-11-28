@@ -1,8 +1,9 @@
 """Fix selected: the shared machinery for fixing part of Step 4's new mesh (the low).
 
 The director selects a spot on the new mesh in Edit Mode (faces, an edge line or points) and
-a tool repairs only that spot. This module is what every tool stands on; the tools themselves,
-the panel and the operator come later (docs/plan/DESIGN_fix_tools.md, F2-F10):
+a tool repairs only that spot. This module is what every tool stands on; the tools themselves
+and Find problems are in fixtools (F2), the panel and the operator in the add-on's fix_ui (F3);
+Follow crease and the rest come later (docs/plan/DESIGN_fix_tools.md, F4-F10):
 
   - patches(bm): the selection, grown by one ring, split into islands. Made faces (no original
     under them), kept faces and points with no fit record are left out and pinned; the outer
@@ -18,7 +19,11 @@ the panel and the operator come later (docs/plan/DESIGN_fix_tools.md, F2-F10):
   - diagnose(bm, patch, target): what is wrong in a patch (design 4.4): defects, dents and
     bumps, folds, a crease of the original cut across by big faces, bends in the wrong place,
     needles, long faces, flat corners, poles on a crease, density jumps, and the painted-full-
-    red annotation.
+    red annotation. The crease kinds are calibrated on Step 4's own output (X7, _crease_lines):
+    a crease is judged where Step 4's plan holds the original strictly (the face; everywhere
+    when there is no plan), it must run at least one local edge, and it counts as cut across
+    only where the new mesh does not come within tol of it (Step 4's crease_kept rule); bends
+    and poles count only next to such a run.
   - verify(before, after, patch, target, ...): the one gate every tool passes (G1-G7), against
     the state before the fix and against Step 4's own result (FORGE_fixbase_<part>), so ten
     small fixes in one place cannot drift. Each face is compared with itself before (forge_was:

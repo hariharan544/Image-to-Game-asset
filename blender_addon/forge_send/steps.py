@@ -681,6 +681,9 @@ def stop_cleanup(label: str = "") -> None:
     job that puts visibility back itself: a part the director hid stays hidden)."""
     if "retopo" in label:
         undo_retopo()                     # a half-done retopology is of no use: start clean
+    o = bpy.data.objects.get("FORGE_fix_before")   # (the fix box's Show before goes too)
+    if o is not None:
+        bpy.data.objects.remove(o)
     try:
         _mod("retopo").cleanup_jobs()     # first: retires the jobs of removed results
     except Exception:                     # noqa: BLE001
