@@ -153,7 +153,7 @@ def _summary(findings) -> list:
 
 # ----------------------------------------------------------------------------- Step 4's records (F0)
 
-def _step4_bull():
+def _step4_bull(plan: bool = False):
     """The bull with its tail curling to the mirrored side (-X), mirrored from the left, through
     Step 4 (retopo._run_qr, QuadriFlow standing in for Quad Remesher). Returns plain arrays: the
     next test resets the scene."""
@@ -166,6 +166,12 @@ def _step4_bull():
     ob["forge_plan"] = {"parts": "a plan the high made"}            # (an object property the low inherits)
     me = ob.data
     density.write_split(me, parts.one_sided_parts(me))
+    if plan:
+        # the face held strict, as Step 4's plan holds it (steps.ensure_detail_maps): carve cuts
+        # its creases in, and the fix kit judges creases there
+        from forge_bpy import joints
+        _f, lab, _n = density.region_factors(joints._verts(ob), joints.estimate(ob))
+        density.write_strict(me, np.where(lab == 1, 0.35, 1.0))
     density.write_qr_density(me, np.zeros(len(me.vertices)))     # (a high-only attribute: the detail map)
     me["forge_onesided_planned"] = True
     high = me.copy()
@@ -182,12 +188,23 @@ def _step4_bull():
         out[key] = {"co": bodies.coords(m), "faces": [tuple(p.vertices) for p in m.polygons]}
     out["fit"] = density.read_fit_src(low)
     out["split"] = density.read_split(high)
+    a = high.attributes.get(density.STRICT_ATTR)
+    out["strict"] = None
+    if a is not None:
+        out["strict"] = np.zeros(len(high.vertices), np.float32)
+        a.data.foreach_get("value", out["strict"])
     return out
 
 
 @pytest.fixture(scope="module")
 def bull():
     return _step4_bull()
+
+
+@pytest.fixture(scope="module")
+def bull_plan():
+    """The same with the face held strict as Step 4's plan holds it (carve on the head)."""
+    return _step4_bull(plan=True)
 
 
 def _rebuild(b):
@@ -205,6 +222,8 @@ def _rebuild(b):
     hi.update()
     if b["split"] is not None:
         density.write_split(hi, b["split"])
+    if b.get("strict") is not None:
+        density.write_strict(hi, b["strict"])
     return bodies._pair(lo, hi)
 
 
@@ -1105,6 +1124,21 @@ def _run_record(scale: float) -> dict:
     inner = [i for i, f in enumerate(geo.faces) if np.abs(geo.co[list(f)][:, :2]).max() < 0.75 * scale]
     p = F.patches(geo, seeds=inner, grow=0, cap=1.0)[0]
     out["crease"] = _summary(F.diagnose(geo, p, tg))
+    # the fix tools (F2): Auto fix, Snap, Smooth on each defect, the selection its findings' faces
+    for kind, tool in (("dent", "auto"), ("dent", "snap"), ("needle", "auto"), ("fold", "auto"),
+                       ("flat corner", "smooth"), ("defect", "auto")):
+        low, high = bodies.sphere_pair(scale)
+        F.make_base(low)
+        at = tuple(scale * x for x in (-0.35, -0.85, 0.35))
+        inject(low, kind, at)
+        res = _tool_on_findings(low, high, at, tool)
+        geo = F.Geo(bmesh.from_edit_mesh(low.data))
+        out[f"{tool} on {kind}"] = {"ok": [r.ok for r in res], "rungs": [r.verdicts for r in res],
+                                    "faces": [tuple(f) for f in geo.faces],
+                                    "co": np.round(geo.co / scale, 4).tolist(),
+                                    "log": [{k: r.log.get(k) for k in ("faces_changed", "beyond", "tris_delta", "stray",
+                                                                      "findings")} for r in res]}
+        _object_mode()
     return json.loads(json.dumps(out))
 
 
@@ -1120,6 +1154,500 @@ def test_same_answers_at_any_scale_and_in_a_fresh_process():
     line = next((ln for ln in child.stdout.splitlines() if ln.startswith(MARK)), None)
     assert line is not None, child.stdout[-2000:] + child.stderr[-2000:]
     assert json.loads(line[len(MARK):]) == first
+
+
+# ----------------------------------------------------------------------------- the fix tools (F2)
+
+def _select(ob, faces):
+    bm = bmesh.from_edit_mesh(ob.data)
+    bm.faces.ensure_lookup_table()
+    for f in bm.faces:
+        f.select_set(False)
+    bm.select_mode = {"FACE"}
+    for f in faces:
+        bm.faces[int(f)].select_set(True)
+    bm.select_flush_mode()
+    bmesh.update_edit_mesh(ob.data)
+
+
+def _findings_faces(geo, f0, tg, grow=2):
+    """The faces of what diagnose finds round face f0 (the spot Find problems would select)."""
+    from forge_bpy import fixkit as F
+    p = F.patches(geo, seeds=[f0], grow=grow)[0]
+    by = geo.face_by_id()
+    return sorted({by[k] for fd in F.diagnose(geo, p, tg) for k in fd.faces}) or [f0]
+
+
+def _tool_on_findings(low, high, at, tool, ft=None, **kw):
+    """In Edit Mode: select what is wrong round `at`, run the tool (fixtools.tool_fix)."""
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    bm = _edit(low)
+    geo = F.Geo(bm)
+    tg = F.Target.for_low(low, high, ft)
+    _select(low, _findings_faces(geo, _nearest_face(geo, at), tg))
+    return T.tool_fix(low, tool, tg, **kw)
+
+
+def _outside(geo, keep_faces):
+    """Points of the faces outside `keep_faces` (and their ring): (index, exact coordinates)."""
+    ring = set(keep_faces) | set(geo.face_ring(list(keep_faces), 2))
+    vs = sorted({v for f in range(len(geo.faces)) if f not in ring for v in geo.faces[f]})
+    return {int(geo.vid[v]): geo.co[v].astype(np.float32).tobytes() for v in vs}
+
+
+TOOLS_FOR = [("dent", "auto"), ("dent", "snap"), ("dent", "smooth"), ("bump", "auto"), ("bump", "snap"),
+             ("fold", "auto"), ("fold", "smooth"), ("needle", "auto"), ("needle", "smooth"), ("needle", "snap"),
+             ("flat corner", "auto"), ("flat corner", "smooth"), ("flat corner", "snap"), ("defect", "auto")]
+
+
+@pytest.mark.parametrize("kind,tool", TOOLS_FOR)
+def test_each_tool_mends_an_injected_defect_and_makes_nothing_worse(kind, tool):
+    """The quad sphere on its original, one defect put in (design 13): the spot's findings
+    selected in Edit Mode, the tool makes the finding go and adds none; the patch lies no
+    farther from the original than before; every point beyond the patch is bit for bit as it
+    was; one undo copy, Edit Mode kept, the rows at most 44 characters."""
+    import bodies
+    from forge_bpy import fixkit as F
+    low, high = bodies.sphere_pair()
+    F.make_base(low)
+    at = (-0.35, -0.85, 0.35)
+    inject(low, kind, at)
+    bm = _edit(low)
+    geo = F.Geo(bm)
+    tg = F.Target.for_low(low, high)
+    sel = _findings_faces(geo, _nearest_face(geo, at), tg)
+    p = F.patches(geo, seeds=sel)[0]
+    before = F.counts(F.diagnose(geo, p, tg))
+    outside = _outside(geo, F.patch_faces(geo, p))
+    _object_mode()
+    res = _tool_on_findings(low, high, at, tool)
+    assert len(res) == 1 and res[0].ok, (kind, tool, res[0].rows, res[0].verdicts)
+    assert low.mode == "EDIT" and F.undo_count(low) == 1
+    assert all(len(r) <= 44 for r in res[0].rows) and 1 <= len(res[0].rows) <= 4, res[0].rows
+    geo = F.Geo(bmesh.from_edit_mesh(low.data))
+    p2 = F.patches(geo, seeds=[_nearest_face(geo, at)], grow=3)[0]
+    after = F.counts(F.diagnose(geo, p2, tg))
+    want = "needle" if kind == "needle" else kind
+    assert after[want] < max(before[want], 1) and after[want] == 0, (kind, tool, before, after)
+    assert all(after[k] <= before[k] for k in F.KINDS), (kind, tool, before, after)
+    fb, fa = res[0].log["fit_mm"]
+    assert fa <= fb * F.FIT_GROWTH + 1e-6, (fb, fa)
+    now = {c.astype(np.float32).tobytes() for c in geo.co}
+    moved = [k for k, c in outside.items() if c not in now]       # (by place: a topology fix renumbers)
+    assert not moved, moved[:5]
+    _object_mode()
+
+
+def test_a_refused_fix_leaves_the_mesh_bit_identical():
+    """A fix the gate refuses changes nothing: a jump in quad size (no F2 tool for it), Snap on
+    a hole (nothing gets better), a tool that sinks the patch, and a tool that breaks: the edit
+    mesh's hash is as before, no undo copy, no stable-id layer left, the reason in plain rows."""
+    import bodies
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    for kind, tool in (("density jump", "auto"), ("defect", "snap"), ("dent", "sink"), ("dent", "break")):
+        low, high = bodies.sphere_pair()
+        F.make_base(low)
+        at = (-0.35, -0.85, 0.35)
+        inject(low, kind, at)
+        bm = _edit(low)
+        h0 = F.bm_hash(bm)
+        keep = T.Snap.__call__
+        if tool == "sink":
+            def sink(self, bm, patch, target):
+                _sink(6 * F.Geo(bm).tol)(bm, patch, target)
+            T.Snap.__call__ = sink
+        elif tool == "break":
+            def broken(self, bm, patch, target):
+                raise RuntimeError("an op failed")
+            T.Snap.__call__ = broken
+        try:
+            _object_mode()
+            res = _tool_on_findings(low, high, at, "snap" if tool in ("sink", "break") else tool)
+        finally:
+            T.Snap.__call__ = keep
+        bm = bmesh.from_edit_mesh(low.data)
+        assert not any(r.ok for r in res) and F.bm_hash(bm) == h0, (kind, tool, [r.rows for r in res])
+        assert F.undo_count(low) == 0 and bm.verts.layers.int.get(F.ID_LAYER) is None
+        assert res[0].rows and all(len(r) <= 44 for r in res[0].rows) and "Left as it was" in res[0].rows[0], res
+        _object_mode()
+
+
+def test_clean_triangles_keeps_crease_edges_and_tidy_stays_in_its_patch():
+    """L2 joins the triangles of a patch into quads but never across a crease edge (carve's own
+    line, forge_crease, protected as a seam while it runs): the crease edge count is unchanged.
+    L0 closes an opening the patch reaches round and leaves one elsewhere open (the patch only)."""
+    import bodies
+    from forge_bpy import density
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    low, high = bodies.crease_plate(theta=0.0, offset=(0.0, 0.0), n_lo=24)
+    bm = _bm_of(low)
+    mid = [f for f in bm.faces if np.abs(np.array(f.calc_center_median()[:2])).max() < 0.3]
+    bmesh.ops.triangulate(bm, faces=mid, quad_method="FIXED")
+    crease = bm.edges.layers.bool.get(density.CREASE_ATTR) or bm.edges.layers.bool.new(density.CREASE_ATTR)
+    for e in bm.edges:                 # the diagonals on one row of faces, as carve would mark its cut
+        a, b = (v.co for v in e.verts)
+        e[crease] = abs(a.x - b.x) > 1e-6 and abs(a.y - b.y) > 1e-6 and abs(min(a.y, b.y)) < 1e-6 and max(a.y, b.y) < 0.1
+    n_crease = sum(1 for e in bm.edges if e[crease])
+    _write(low, bm)
+    assert n_crease >= 4
+    F.make_base(low)
+    bm = _edit(low)
+    geo = F.Geo(bm)
+    tris = [f for f in range(len(geo.faces)) if len(geo.faces[f]) == 3 and np.abs(geo.centres[f][:2]).max() < 0.13]
+    _select(low, tris)
+    tg = F.Target.for_low(low, high)
+    res = T.tool_fix(low, "auto", tg)
+    geo = F.Geo(bmesh.from_edit_mesh(low.data))
+    assert res[0].ok and res[0].log["stray"][1] < res[0].log["stray"][0], (res[0].rows, res[0].verdicts)
+    assert int(geo.crease.sum()) == n_crease
+    assert all(len(geo.edge_faces[e]) == 2 for e in np.flatnonzero(geo.crease))   # (each still an edge line)
+    _object_mode()
+    # L0: two openings, one in the selected spot, one far away
+    low, high = bodies.sphere_pair()
+    F.make_base(low)
+    inject(low, "defect", (-0.35, -0.85, 0.35))
+    inject(low, "defect", (0.6, 0.6, -0.5))
+    open0 = bodies.open_edges(low.data)[0]
+    res = _tool_on_findings(low, high, (-0.35, -0.85, 0.35), "auto")
+    assert res[0].ok and res[0].log["tris_delta"] == 2, res[0].rows
+    F.sync(low)
+    assert open0 == 8 and bodies.open_edges(low.data)[0] == 4        # (the other one stays open)
+    _object_mode()
+
+
+def test_ten_smooth_fixes_do_not_drift_from_step4s_result():
+    """G4 and G6 against Step 4's own result (design 4.5): ten Smooth on surface fixes on one area
+    never take it farther than 1.02 x the base region's gap, nor its worst corner below
+    min(base's, 20 deg)."""
+    import bodies
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    low, high = bodies.sphere_pair()
+    F.make_base(low)
+    bm = _edit(low)
+    geo = F.Geo(bm)
+    f0 = _nearest_face(geo, (-0.35, -0.85, 0.35))
+    sel = [f0] + geo.face_ring([f0], 1)
+    tg = F.Target.for_low(low, high)
+    base = F.base_geo(low)
+    p0 = F.patches(geo, seeds=sel)[0]
+    bf = F.base_region(base, geo, F.patch_faces(geo, p0), p0.e_loc)
+    o0 = T._off(base, bf, base, bf, tg)[0]
+    w0 = F._shape_stats(base, bf)["worst"]
+    for _k in range(10):
+        _select(low, sel)
+        T.tool_fix(low, "smooth", tg)
+        geo = F.Geo(bmesh.from_edit_mesh(low.data))
+        p = F.patches(geo, seeds=sel)[0]
+        pf = F.patch_faces(geo, p)
+        assert T._off(geo, pf, geo, pf, tg)[0] <= F.FIT_GROWTH * o0 + F.FIT_FLOOR * geo.tol
+        assert F._shape_stats(geo, pf)["worst"] >= min(w0, F.ANGLE_FLOOR) - 1e-9
+    _object_mode()
+
+
+def test_place_words():
+    """Rows name the spot with the words Forge has: the cut-off part by its name, and its root
+    where it meets the body; a body region with its side; a face kit mark when there is one."""
+    import bodies
+    from forge_bpy import fixtools as T
+    low, high = bodies.sphere_pair()
+    low["forge_kind"] = "body"
+    geo = _geo(low)
+    w = T.Words(low, x0=0.0, body=False)
+    left = [_nearest_face(geo, (0.9, -0.3, 0.0))]
+    right = [_nearest_face(geo, (-0.9, -0.3, 0.0))]
+    mid = [_nearest_face(geo, (0.0, -1.0, 0.0))]
+    assert w.side(geo, left) == "left" and w.side(geo, right) == "right" and w.side(geo, mid) == ""
+    assert w.place(geo, left) == "the body, left" and w.place(geo, mid) == "the body"
+    marks = [{"name": "the left mouth corner", "co": list(geo.centres[left[0]])}]
+    assert T.Words(low, x0=0.0, marks=marks, body=False).place(geo, left) == "the left mouth corner"
+    # a cut-off part: its points carry fit source 3 + k; the root where it meets the body's
+    from forge_bpy import density
+    fit = geo.fit.copy()
+    tail = [f for f in range(len(geo.faces)) if geo.centres[f][2] < -0.6]
+    for f in tail:
+        fit[list(geo.faces[f])] = density.FIT_PART + 1
+    density.write_fit_src(low.data, fit)
+    geo = _geo(low)
+    w = T.Words(low, part_names={1: "tail"}, x0=0.0, body=False)
+    deep = [_nearest_face(geo, (0.0, 0.0, -1.0))]
+    ts = set(tail)
+    root = min((f for f in range(len(geo.faces)) if f not in ts and any(geo.fit[v] > 2 for v in geo.faces[f])),
+               key=lambda f: np.linalg.norm(geo.centres[f] - np.array([0.0, -0.8, -0.6])))
+    assert w.place(geo, deep) == "the tail" and w.place(geo, [root]) == "the tail root", \
+        (w.place(geo, deep), w.place(geo, [root]))
+
+
+def test_both_sides_fixes_each_side_on_its_own(bull):
+    """On the bull's Step 4 output (mirrored from the left), a dent put in on both sides: with
+    Both sides, Snap to original fixes the selected side and its mirror image, each through its
+    own gate, one undo copy for the press; a twin with nothing to snap is left as it was while
+    the selected side is fixed."""
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    for both in ("two dents", "one dent"):
+        low, high = _rebuild(bull)
+        ft = bull["rep"]["fit_target"]
+        at = (-0.12, -0.24, 0.42)
+        inject(low, "dent", at)
+        if both == "two dents":
+            inject(low, "dent", (0.12, -0.24, 0.42))
+        F.make_base(low)
+        words = T.Words(low, x0=float(ft["x0"]), body=False)
+        res = _tool_on_findings(low, high, at, "snap", ft=ft, both_sides=True, words=words)
+        assert len(res) == 2 and {r.side for r in res} == {"left", "right"}, [(r.side, r.rows) for r in res]
+        assert res[0].ok and res[0].side == "right"
+        assert res[1].ok == (both == "two dents"), (both, res[1].rows)
+        assert F.undo_count(low) == 1
+        _object_mode()
+
+
+def _step4_mouth() -> dict:
+    """mouth_head through Step 4 (the dent work's own run: a QuadriFlow stand-in for Quad
+    Remesher at the face's quad size, conform and carve, the whole face strict), and the stand-in
+    itself before any fit (the mouth line bridged): arrays, for both."""
+    import bodies
+    import test_fit_dents as T4
+    from forge_bpy import common, density, joints, retopo
+    ob, smooth, _off = bodies.mouth_head()
+    qco, qfaces = T4._stand_in(smooth)
+    co = bodies.coords(ob.data)
+    head = density.region_labels(co, joints.estimate_points(co)) == 1
+    head |= (co[:, 2] > 0.58) & (np.abs(co[:, 0]) < 0.17)
+    face = head & (np.abs(co[:, 0]) < 0.17) & (co[:, 2] < 0.82)
+    density.write_strict(ob.data, np.where(face, 0.35, 1.0))
+    hi = {"co": co, "faces": [tuple(p.vertices) for p in ob.data.polygons], "strict": np.where(face, 0.35, 1.0)}
+    qr = bpy.data.meshes.new("qr")
+    qr.from_pydata(qco.tolist(), [], qfaces)
+    qr.update()
+    ob["forge_role"], ob["forge_part"] = "low", "Body"
+
+    def fake(obj, quads, args, timeout):
+        yield 0.0
+        retopo._replace_mesh(obj, qr.copy())
+        return True
+    retopo._qr_part, keep = fake, retopo._qr_part
+    try:
+        tris = sum(len(p.vertices) - 2 for p in qr.polygons)
+        gen = retopo._run_qr({"target_tris": int(tris / 0.94), "qr_timeout": 5, "shape_check": False})
+        try:
+            while True:
+                next(gen)
+        except StopIteration as stop:
+            rep = stop.value
+    finally:
+        retopo._qr_part = keep
+    assert common.tri_count(ob) > 0.9 * tris
+    me = ob.data
+    cr = me.attributes.get(density.CREASE_ATTR)
+    flags = np.zeros(len(me.edges), bool)
+    if cr is not None:
+        cr.data.foreach_get("value", flags)
+    ev = np.array([e.vertices[:] for e in me.edges], np.int64).reshape(-1, 2)
+    return {"high": hi, "ft": rep["parts"]["Body"].get("fit_target"),
+            "low": {"co": bodies.coords(me), "faces": [tuple(p.vertices) for p in me.polygons],
+                    "fit": density.read_fit_src(me), "crease": ev[flags]},
+            "standin": {"co": qco, "faces": qfaces, "fit": np.full(len(qco), density.FIT_WHOLE), "crease": None}}
+
+
+@pytest.fixture(scope="module")
+def mouth():
+    return _step4_mouth()
+
+
+def _rebuild_mouth(m, which="low"):
+    import bodies
+    from forge_bpy import density, fixkit
+    fixkit.clear_cache()
+    bpy.ops.wm.read_homefile(use_empty=True)
+    d = m[which]
+    lo = bpy.data.meshes.new("Body_low")
+    lo.from_pydata(np.asarray(d["co"]).tolist(), [], d["faces"])
+    lo.update()
+    density.write_fit_src(lo, d["fit"])
+    if d["crease"] is not None and len(d["crease"]):
+        key = {tuple(sorted(e.vertices)): i for i, e in enumerate(lo.edges)}
+        flags = np.zeros(len(lo.edges), bool)
+        for a, b in d["crease"].tolist():
+            if (min(a, b), max(a, b)) in key:
+                flags[key[(min(a, b), max(a, b))]] = True
+        lo.attributes.new(density.CREASE_ATTR, "BOOLEAN", "EDGE").data.foreach_set("value", flags)
+    hi = bpy.data.meshes.new("Body")
+    hi.from_pydata(m["high"]["co"].tolist(), [], m["high"]["faces"])
+    hi.update()
+    density.write_strict(hi, m["high"]["strict"])
+    return bodies._pair(lo, hi)
+
+
+def _mouth_corners(high):
+    """The two mouth corners of mouth_head (where its mouth lines end, up at the back)."""
+    import math
+
+    import bodies
+    from forge_bpy import density
+    from mathutils import Vector
+    tree = density.source_tree(high.data)
+    mc, rad = np.array(bodies.MUZZLE), np.array(bodies.MUZZLE_R)
+    out = []
+    for side in (1, -1):
+        p, e = math.radians(side * 112.0), math.radians(-32.0)
+        d = np.array([rad[0] * math.sin(p) * math.cos(e), -rad[1] * math.cos(p) * math.cos(e), rad[2] * math.sin(e)])
+        d /= np.linalg.norm(d)
+        out.append(np.array(tree.ray_cast(Vector(mc + d * 0.001), Vector(d), 1.0)[0][:]))
+    return out
+
+
+def test_auto_fix_on_the_mouth_corners_of_step4_output(mouth):
+    """mouth_head through Step 4 (carve on, the mouth line kept): at each mouth corner Auto fix
+    joins the stray triangles (not carve's), the worst corner does not get worse, the patch
+    stays within 1.02 x Step 4's own gap (G4) with no new dent (G5), carve's crease edges are all
+    still there. Under 2 s of CPU per corner."""
+    import time
+
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    low, high = _rebuild_mouth(mouth)
+    F.make_base(low)
+    n_crease = int(_geo(low).crease.sum())
+    bm = _edit(low)
+    tg = F.Target.for_low(low, high, mouth["ft"])
+    for c in _mouth_corners(high):
+        geo = F.Geo(bmesh.from_edit_mesh(low.data))
+        sel = [f for f in range(len(geo.faces)) if np.linalg.norm(geo.centres[f] - c) < 0.02]
+        _select(low, sel)
+        t = time.process_time()
+        res = T.tool_fix(low, "auto", tg)
+        dt = time.process_time() - t
+        r = res[0]
+        assert r.ok, (r.rows, r.verdicts)
+        s0, s1 = r.log["stray"]
+        w0, w1 = r.log["worst"]
+        assert s1 < s0 and w1 >= w0 - 1e-9, r.log
+        assert r.log["fit_mm"][1] <= F.FIT_GROWTH * r.log["fit_mm"][0] + 1e-6
+        assert all(len(x) <= 44 for x in r.rows) and dt < 5.0, (r.rows, dt)
+    assert int(F.Geo(bmesh.from_edit_mesh(low.data)).crease.sum()) == n_crease
+    _object_mode()
+
+
+def test_find_problems_on_step4_output(mouth):
+    """Find problems over the whole part, as a generator (design 7): on mouth_head before the fit
+    (the stand-in: its mouth lines bridged by the quads), both mouth corners are among the top
+    three spots, as creases cut across; on Step 4's own output (carve kept the lines) no crease
+    finding is listed. It yields at least every 0.5 s of CPU (about every 0.1 s by design) and,
+    stopped after its first yield, has changed nothing."""
+    import time
+
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    low, high = _rebuild_mouth(mouth, "standin")
+    tg = F.Target.for_low(low, high)
+    h0 = F.mesh_hash(low)
+    gen = T.find_problems(low, tg)
+    next(gen)
+    gen.close()
+    assert F.mesh_hash(low) == h0
+    gen = T.find_problems(low, tg)
+    gaps, t = [], time.process_time()
+    try:
+        while True:
+            next(gen)
+            gaps.append(time.process_time() - t)
+            t = time.process_time()
+    except StopIteration as stop:
+        rep = stop.value
+    assert len(gaps) >= 5 and max(gaps) < 0.5, gaps
+    assert len(rep.spots) and len(rep.rows) <= 4 + len(F.RED_ADVICE) and all(len(r) <= 44 for r in rep.rows)
+    geo = _geo(low)
+    for c in _mouth_corners(high):
+        near = {f for f in range(len(geo.faces)) if np.linalg.norm(geo.centres[f] - c) < 0.02}
+        rank = next(i for i, s in enumerate(rep.spots) if near & set(s.faces))
+        assert rank < 3 and "crease cut across" in rep.spots[rank].counts, (rank, rep.spots[rank].counts)
+    assert F.mesh_hash(low) == h0
+    low, high = _rebuild_mouth(mouth)
+    rep = _drain(T.find_problems(low, F.Target.for_low(low, high, mouth["ft"])))
+    kinds = {k for s in rep.spots for k in s.counts}
+    assert not kinds & {"crease cut across", "bend in the wrong place", "pole on a crease"}, kinds
+
+
+def _drain(gen):
+    try:
+        while True:
+            next(gen)
+    except StopIteration as stop:
+        return stop.value
+
+
+def test_find_problems_ranks_injected_defects_and_skips_kept_and_made_faces(bull_plan):
+    """The bull's Step 4 output (its face held strict, as Step 4's plan holds it) with a dent, a
+    fold, a needle and a hole put in apart: each is listed, the hole first, the dent and the fold
+    in the top ten; a spot
+    marked Keep as is, and faces Forge made (forge_made), are never listed."""
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    low, high = _rebuild(bull_plan)
+    ft = bull_plan["rep"]["fit_target"]
+    spots = {"dent": (-0.12, -0.24, 0.42), "fold": (0.15, -0.2, 0.3), "needle": (0.0, 0.25, 0.45),
+             "defect": (0.2, 0.15, 0.5)}
+    for kind, at in spots.items():
+        inject(low, kind, at)
+    tg = F.Target.for_low(low, high, ft)
+    rep = _drain(T.find_problems(low, tg))
+    geo = _geo(low)
+    ranks = {}
+    for kind, at in spots.items():
+        f = _nearest_face(geo, at)
+        near = set(geo.face_ring([f], 2)) | {f}
+        ranks[kind] = next((i for i, s in enumerate(rep.spots) if near & set(s.faces)), None)
+    # every one is listed; the hole first, the dent and the fold in the top ten (a needle is a
+    # thin streak: it ranks with Step 4's own spots of the same size, about tenth here)
+    assert all(r is not None for r in ranks.values()), (ranks, [s.words for s in rep.spots[:12]])
+    assert ranks["defect"] == 0 and ranks["dent"] < T.TOP and ranks["fold"] < T.TOP, ranks
+    # keep the dent's spot, mark the fold's faces made: neither is listed again
+    me = low.data
+    keep = np.zeros(len(me.polygons), np.int32)
+    made = np.zeros(len(me.polygons), np.int32)
+    keep[rep.spots[ranks["dent"]].faces] = 1
+    made[rep.spots[ranks["fold"]].faces] = 1
+    me.attributes.new(F.KEEP_ATTR, "INT", "FACE").data.foreach_set("value", keep)
+    me.attributes.new(F.MADE_ATTR, "INT", "FACE").data.foreach_set("value", made)
+    rep2 = _drain(T.find_problems(low, F.Target.for_low(low, high, ft)))
+    listed = {f for s in rep2.spots for f in s.faces}
+    assert not listed & set(np.flatnonzero(keep).tolist()) and not listed & set(np.flatnonzero(made).tolist())
+
+
+def test_auto_fix_speed_and_on_the_bull(bull):
+    """A 300-face Auto fix on the bull's Step 4 output (a dent and a needle put in), the
+    original's lookups built: the ladder (snap, clean triangles, smooth) under 2 s of CPU (CI
+    limit 5 s); the dent and the needle are gone."""
+    import time
+
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    low, high = _rebuild(bull)
+    at = (-0.12, -0.24, 0.42)
+    for kind in ("dent", "needle"):
+        inject(low, kind, at)
+    F.make_base(low)
+    bm = _edit(low)
+    tg = F.Target.for_low(low, high, bull["rep"]["fit_target"])
+    geo = F.Geo(bm)
+    C = geo.centres
+    f0 = _nearest_face(geo, at)
+    _select(low, list(np.argsort(np.linalg.norm(C - C[f0], axis=1))[:230]))
+    p = F.patches(F.Geo(bmesh.from_edit_mesh(low.data)))[0]
+    assert 250 <= len(p.faces) <= 360, len(p.faces)
+    tg.tree_for(1)
+    F.base_geo(low)
+    t = time.process_time()
+    res = T.tool_fix(low, "auto", tg)
+    dt = time.process_time() - t
+    r = res[0]
+    assert r.ok and r.log["findings"][1]["dent"] == 0 and r.log["findings"][1]["needle"] == 0, (r.rows, r.log)
+    assert dt < 5.0, dt
+    _object_mode()
 
 
 def test_compare_with_original_works_in_edit_mode():

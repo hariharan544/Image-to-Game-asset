@@ -69,10 +69,10 @@ SMOOTH_STEP = 0.5        # each round moves a point this share of the way to its
 JUDGED = 3               # a point is judged again when a neighbour is put back, at most this many times
 JOIN_ANGLE = 40.0        # deg: join_triangles' face and shape thresholds (L2)
 DEGENERATE = 1e-3        # x e_loc: L2's zero-length edge
-TWIN_REACH = 0.5         # x e_loc: a face's twin has its middle this close to the mirror image of the face's
+TWIN_REACH = 1.0         # x e_loc: a face's twin has its middle within one local edge of the face's mirror image
 SIDE_SHARE = 0.02        # a spot this share of the part's size (or 2 e_loc) off the middle has a side
 CHUNK_SECONDS = 0.1      # Find problems yields after about this much work
-BLOCK_FACES = 160        # Find problems judges the part in blocks of about this many faces
+BLOCK_FACES = 80         # Find problems judges the part in blocks of about this many faces
 TOP = 10                 # spots listed and walked by Next / Previous
 PLURAL = {"dent": ("a dent", "dents"), "bump": ("a bump", "bumps"), "fold": ("a fold", "folds"),
           "crease cut across": ("a crease cut across", "creases cut across"),
@@ -1460,12 +1460,15 @@ def find_problems(ob, target: K.Target, words: Words | None = None, chunk: float
         if own:
             bm.free()
     rep.faces = len(geo.faces)
-    judged = [f for f in range(len(geo.faces)) if K.judged(geo, f) and not geo.keep[f]]
+    yield 0.0
     tick = time.process_time()
+    fit_none = geo.fit == density.FIT_NONE
+    bad = np.maximum.reduceat(fit_none[geo.lv].astype(np.int8), geo.ls) > 0 if len(geo.ls) else np.zeros(0, bool)
+    judged = np.flatnonzero(~geo.made & ~geo.keep & ~bad).tolist()
 
     def due():
         return time.process_time() - tick >= chunk
-    yield 0.0
+    yield 0.02
     tick = time.process_time()
     for src in sorted({K.face_source(geo, f) for f in judged[:: max(1, len(judged) // 500)]} | {density.FIT_WHOLE}):
         target.tree_for(src)
@@ -1552,56 +1555,109 @@ def find_problems(ob, target: K.Target, words: Words | None = None, chunk: float
     return rep
 
 
+SEVERITY_CAP = 50.0      # a spot's severity, in tol, at most this (a degenerate face is not infinitely worse)
+
+
+def _visible(kind: str, sev: float, e: float, tol: float) -> float:
+    """How far off the eye sees a finding, in tol: a dent, a bump or a crease cut across by how
+    far the faces lie off the original (their own severities); a fold turns faces over, as
+    visible as a dent half a local edge deep; the shape faults (thin faces, flat corners, jumps
+    in quad size, bends, poles) a tol each, a little more the worse they are (their ratio past
+    the limit, up to 4)."""
+    if kind in ("dent", "bump", "crease cut across"):
+        v = sev
+    elif kind == "fold":
+        v = 0.5 * e / tol
+    elif kind == "defect":
+        v = SEVERITY_CAP
+    else:
+        v = min(max(sev, 1.0), 4.0)
+    return float(min(max(v, 0.0), SEVERITY_CAP))
+
+
 def _rank(geo: K.Geo, flags: dict, words: Words | None) -> tuple:
-    faces = sorted({f for k in K.KINDS for f in flags[k]})
+    """Spots: each kind's flagged faces in islands (sharing a corner), and the islands of
+    different kinds that share a face put together (a fold with its flat corner is one spot; two
+    findings that only touch are two). Ranked by what shows: holes and doubled faces first (they
+    stop the later steps), then the worst finding's visible size in tol (_visible) times the
+    spot's area in local quads, ties by the number of findings, then the lowest id."""
     red = bool(flags.get("painted full red"))
-    if not faces:
+    groups = []                                    # (kind, faces)
+    for k in K.KINDS:
+        if flags[k]:
+            for isl in K._islands(geo, list(flags[k])):
+                groups.append((k, isl))
+    if not groups:
         return [], red
-    spots = []
+    parent = list(range(len(groups)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    owner: dict = {}
+    for gi, (_k, isl) in enumerate(groups):
+        for f in isl:
+            if f in owner:
+                a, b = find(owner[f]), find(gi)
+                if a != b:
+                    parent[max(a, b)] = min(a, b)
+            else:
+                owner[f] = gi
+    merged: dict = {}
+    for gi in range(len(groups)):
+        merged.setdefault(find(gi), []).append(gi)
     sides = np.maximum.reduceat(geo.sides, geo.ls) if len(geo.ls) else np.zeros(0)
-    for isl in K._islands(geo, faces):
-        s = Spot()
-        s.faces = list(isl)
-        s.ids = [int(geo.fid[f]) for f in isl]
-        s.counts = {}
-        worst = 0.0
-        for k in K.KINDS:
-            mine = [f for f in isl if f in flags[k]]
-            if not mine:
-                continue
-            groups = K._islands(geo, mine)
-            s.counts[k] = len(groups)
-            worst = max(worst, max(flags[k][f][1] for f in mine))
-        e = float(np.median(sides[isl])) or 1e-30
-        area = float(geo.areas[isl].sum()) / (e * e)
-        s.worst = worst
-        s.score = max(worst, 1.0) * max(area, 1.0)
-        s.where = words.place(geo, isl) if words else ""
-        s.words = ", ".join(_count_words(k, n) for k, n in s.counts.items())
-        spots.append(s)
-    spots.sort(key=lambda s: (-round(s.score, 9), -sum(s.counts.values()), min(s.ids)))
-    return spots, red
+    spots = []
+    for members in merged.values():
+        sp = Spot()
+        faces = sorted({f for gi in members for f in groups[gi][1]})
+        sp.faces = faces
+        sp.ids = [int(geo.fid[f]) for f in faces]
+        e = float(np.median(sides[faces])) or 1e-30
+        sp.counts, worst, hole = {}, 0.0, False
+        for gi in members:
+            k, isl = groups[gi]
+            sp.counts[k] = sp.counts.get(k, 0) + 1
+            worst = max(worst, _visible(k, max(flags[k][f][1] for f in isl), e, geo.tol))
+            hole = hole or k == "defect"
+        sp.counts = {k: sp.counts[k] for k in K.KINDS if k in sp.counts}
+        area = float(geo.areas[faces].sum()) / (e * e)
+        sp.worst = worst
+        sp.score = (2.0 if hole else 1.0) * max(worst, 1.0) * max(area, 1.0)
+        sp.where = words.place(geo, faces) if words else ""
+        sp.words = ", ".join(_count_words(k, n) for k, n in sp.counts.items())
+        spots.append((not hole, sp))
+    spots.sort(key=lambda hs: (hs[0], -round(hs[1].score, 9), -sum(hs[1].counts.values()), min(hs[1].ids)))
+    return [sp for _h, sp in spots], red
 
 
 def _report_rows(rep: Report, top: int) -> list:
     """At most four rows (plus the painted-red advice): how many spots, then per place what is
-    there, worst places first."""
+    there (in short words, the most first), worst places first."""
     n = len(rep.spots)
     if not n:
         return ["Nothing found that needs a fix."]
     rows = [f"{n} spot{'s' if n != 1 else ''} found, worst first ({min(n, top)} shown):"]
     by_place: dict = {}
     order = []
-    for s in rep.spots[:top]:
-        w = s.where or "here"
+    for sp in rep.spots[:top]:
+        w = sp.where or "the new mesh"
         if w not in by_place:
             by_place[w] = {}
             order.append(w)
-        for k, c in s.counts.items():
+        for k, c in sp.counts.items():
             by_place[w][k] = by_place[w].get(k, 0) + c
     for w in order[:3]:
-        bits = ", ".join(_count_words(k, c) for k, c in sorted(by_place[w].items(), key=lambda kv: -kv[1])[:2])
-        rows += K.wrap(f"{w}: {bits}")[:1]
+        bits = sorted(by_place[w].items(), key=lambda kv: (-kv[1], K.KINDS.index(kv[0])))
+        row = f"{w}:"
+        for k, c in bits:
+            word = _count_words(k, c)
+            if len(row) + 2 + len(word) > K.PANEL_WIDTH:
+                break
+            row += (" " if row.endswith(":") else ", ") + word
+        rows.append(row if not row.endswith(":") else (f"{w}: " + SHORT[bits[0][0]])[:K.PANEL_WIDTH])
     if rep.red:
         rows += list(K.RED_ADVICE)
     return [r[:K.PANEL_WIDTH] for r in rows]
