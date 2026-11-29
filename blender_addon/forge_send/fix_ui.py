@@ -576,7 +576,7 @@ def draw(col, st, context) -> None:
     rep = s.get("report")
     if rep is not None:
         for line in rep.rows[:5]:
-            c.label(text="  " + line)
+            c.label(text=line, icon="BLANK1")   # (indent by an empty icon: the row keeps its 44 characters)
         if rep.spots:
             r = c.row(align=True)
             r.enabled = in_edit
@@ -608,7 +608,7 @@ def draw(col, st, context) -> None:
         _btn(r, "fix_kept", "Fix them too", "CHECKMARK")
         _btn(r, "leave_kept", "Leave them", "X")
     for line in s.get("rows") or []:
-        c.label(text="  " + line)
+        c.label(text=line, icon="BLANK1")   # (indent by an empty icon: the row keeps its 44 characters)
     for line in s.get("block") or []:
         c.label(text=line, icon="ERROR")
     if s.get("block"):
@@ -625,7 +625,7 @@ def draw(col, st, context) -> None:
         r.label(text=f"Fixes: {n}")
         r.operator("forge.fix", text="Undo all fixes", icon="CANCEL").tool = "undo_all"
     for line in s.get("kept_rows") or []:
-        c.label(text="  " + line)
+        c.label(text=line, icon="BLANK1")   # (indent by an empty icon: the row keeps its 44 characters)
 
 
 def rows_for_test(st, context) -> list:
@@ -640,13 +640,13 @@ def rows_for_test(st, context) -> list:
            "Both sides (this body is mirrored)", "Fix them too", "Leave them"]
     rep = s.get("report")
     if rep is not None:
-        out += ["  " + x for x in rep.rows[:5]]
+        out += list(rep.rows[:5])
     q = s.get("question")
     if q:
         out += q["rows"]
-    out += ["  " + x for x in s.get("rows") or []]
+    out += list(s.get("rows") or [])
     out += list(s.get("block") or [])
-    out += ["  " + x for x in s.get("kept_rows") or []]
+    out += list(s.get("kept_rows") or [])
     return out
 
 
