@@ -66,6 +66,7 @@ from . import fixkit as K
 
 SMOOTH_ROUNDS = 6        # rounds of the relax along the surface (6.1)
 SMOOTH_STEP = 0.5        # each round moves a point this share of the way to its neighbours' middle
+SMOOTH_GAIN = 0.05       # Smooth's own gain: the worst corner up, or the edge-length spread down, by this share
 JUDGED = 3               # a point is judged again when a neighbour is put back, at most this many times
 JOIN_ANGLE = 40.0        # deg: join_triangles' face and shape thresholds (L2)
 DEGENERATE = 1e-3        # x e_loc: L2's zero-length edge
@@ -74,6 +75,14 @@ SIDE_SHARE = 0.02        # a spot this share of the part's size (or 2 e_loc) off
 CHUNK_SECONDS = 0.1      # Find problems yields after about this much work
 BLOCK_FACES = 80         # Find problems judges the part in blocks of about this many faces
 TOP = 10                 # spots listed and walked by Next / Previous
+LADDER = {                 # Auto fix's rungs, in order, and the findings each one is tried for (design 5)
+    "tidy": ("defect", "fold"),          # (a fold may be a face turned over: the winding flood)
+    "snap": ("dent", "bump"),
+    "clean": ("needle", "long face"),
+    # (L3 also takes what L1 and L2 left: its relax and re-projection lift a dent the point-by-
+    # point put-back of Snap cannot, and even out what clean triangles joined)
+    "smooth": ("flat corner", "fold", "needle", "long face", "dent", "bump"),
+}
 PLURAL = {"dent": ("a dent", "dents"), "bump": ("a bump", "bumps"), "fold": ("a fold", "folds"),
           "crease cut across": ("a crease cut across", "creases cut across"),
           "bend in the wrong place": ("a bend in the wrong place", "bends in the wrong place"),
@@ -547,14 +556,33 @@ class Smooth(Tool):
                          worst=(s0["worst"], s1["worst"]), cv=(s0["cv"], s1["cv"]))
 
     def goal(self) -> K.Goal:
-        """The worst corner rises or the spread of edge lengths falls (G4 holds: verify)."""
-        info = self.info
+        """A finding resolved and none added, or - none added - a measurable gain in shape
+        (_shape_gain: the worst corner never lower). G4 holds: verify."""
+        return _smooth_goal(self)
 
-        def check(before, after, m):
-            w0, w1 = info.get("worst", (0.0, 0.0))
-            c0, c1 = info.get("cv", (0.0, 0.0))
-            return info.get("moved", 0) > 0 and (w1 > w0 + 1e-9 or c1 < c0 - 1e-12)
-        return K.Goal("none", check=check)
+
+def _shape_gain(info: dict) -> bool:
+    """Smooth's own gain (design 6.1, measured): it moved something, the worst corner is not
+    lower, and the worst corner rose or the spread of edge lengths (CV) fell by SMOOTH_GAIN of
+    itself at least - a relax that trades a corner for evener edges is no gain."""
+    w0, w1 = info.get("worst", (0.0, 0.0))
+    c0, c1 = info.get("cv", (0.0, 0.0))
+    if info.get("moved", 0) <= 0 or w1 < w0 - 1e-9:
+        return False
+    return w1 >= (1.0 + SMOOTH_GAIN) * w0 or c1 <= (1.0 - SMOOTH_GAIN) * c0
+
+
+def _smooth_goal(tool) -> K.Goal:
+    """G7 for Smooth on surface: Auto's (a finding resolved, none added), or no finding added and
+    its own shape gain (_shape_gain)."""
+    auto = K.Goal("auto")
+
+    def check(before, after, m):
+        if auto.reached(before, after, m):
+            return True
+        cb, ca = K.counts(before), K.counts(after)
+        return all(ca[k] <= cb[k] for k in K.KINDS) and _shape_gain(tool.info)
+    return K.Goal("none", check=check)
 
 
 def _ids(bm):
@@ -976,15 +1004,17 @@ def _changed_row(changed: tuple) -> list:
 
 
 def _result_rows(res: IslandResult, before: list, after: list, off: tuple, changed: tuple, place: str) -> None:
-    """One to four rows: what was fixed and where, how far off the original before and after,
-    how many faces changed, and what is left."""
+    """One to four rows: what was fixed and where; what is still here, right after it, so a fix
+    of one finding is never read as the fix of the one left; how far off the original before
+    and after; how many faces changed."""
     cb, ca = K.counts(before), K.counts(after)
     gone = [(k, cb[k] - ca[k]) for k in K.KINDS if cb[k] > ca[k]]
     what = ", ".join(_count_words(k, n) for k, n in gone[:2]) or "the shape"
     rows = K.wrap(f"{_cap(place)}: fixed {what}" if place else f"Fixed {what}")[:2]
+    rows += _left_row(ca)
     rows += K.wrap(f"{_mm(off[1])} mm off the original (was {_mm(off[0])} mm)")
     rows += _changed_row(changed)
-    res.rows = (rows + _left_row(ca))[:4]
+    res.rows = rows[:4]
 
 
 def _left_row(ca: dict) -> list:
@@ -1011,32 +1041,16 @@ def _stray(geo: K.Geo, faces) -> int:
     return n
 
 
-def _tidy_goal(tool: Tool, chain: _Chain) -> K.Goal:
-    """L2 and L3's goal in the ladder: a finding resolved and none added (Goal 'auto'), or -
-    nothing added - their own gain: fewer stray triangles (L2), a larger worst corner or a
-    smaller spread of edge lengths (L3)."""
-    def check(before, after, m):
-        cb, ca = K.counts(before), K.counts(after)
-        if any(ca[k] > cb[k] for k in K.KINDS):
-            return False
-        if sum(ca.values()) < sum(cb.values()):
-            return True
-        info = tool.info
-        if isinstance(tool, CleanTriangles):
-            return info.get("stray", (0, 0))[1] < info.get("stray", (0, 0))[0]
-        w0, w1 = info.get("worst", (0.0, 0.0))
-        c0, c1 = info.get("cv", (0.0, 0.0))
-        return info.get("moved", 0) > 0 and (w1 > w0 + 1e-9 or c1 < c0 - 1e-12)
-    return K.Goal("auto", check=check)
-
-
 def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", undo: bool = True) -> IslandResult:
     """Auto fix on one island (design 5): diagnose, then the ladder L0 tidy (holes, doubled
-    faces), L1 snap (dents, bumps), L2 clean triangles (needles, long faces, stray triangles),
-    L3 smooth on surface (flat corners, folds; after L2), each verified on the result of the
-    last accepted rung (a finding resolved and none added; L2 and L3 may also count their own
-    gain: _tidy_goal). It stops as soon as nothing is left. Nothing found (no finding and no
-    stray triangle) or no rung accepted: the mesh is not touched."""
+    faces), L1 snap (dents, bumps), L2 clean triangles (needles, long faces), L3 smooth on
+    surface (flat corners, folds, and what L1 and L2 left: a dent Snap's point-by-point put-back
+    could not lift, a needle not joined away; and after an accepted L2, to even out the faces it
+    joined), each verified on the result of the last accepted rung with design G7: a finding
+    resolved and none added (L3 after L2 may also count its own measured gain in shape). It stops
+    as soon as nothing is left, but for L3 after L2.
+    Nothing found, or no rung accepted: the mesh is not touched (a spot's stray triangles or
+    uneven quads alone are not findings: they are the tidy-up pass's, F9)."""
     res = IslandResult()
     res.where = place
     if patch.refused:
@@ -1050,36 +1064,29 @@ def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", u
         fb = K.patch_faces(chain.before0, patch)
         stray0 = _stray(chain.before0, fb)
         sh0 = _Mini(chain.before0.co, [chain.before0.faces[f] for f in fb], chain.before0.fit).shape()
-        if not f0 and not stray0:
+        if not f0:
             off = _off(chain.before0, fb, chain.before0, fb, target)[0]
             thin = "no thin triangles" if not K._shape_faults(chain.before0, fb)["needle"] else "thin faces Forge made"
             res.rows = K.wrap(f"Nothing wrong found here ({_mm(off)} mm from the original, {thin})")
             chain.abort()
             return res
-        ran_l2 = False
-        for rung in ("tidy", "snap", "clean", "smooth"):
+        joined = False
+        for rung in LADDER:
             c = K.counts(chain.findings)
-            stray = _stray(chain.geo, K.patch_faces(chain.geo, chain.patch))
-            if not sum(c.values()) and not (stray and rung == "clean") and not (ran_l2 and rung == "smooth"):
-                if not sum(c.values()) and (rung in ("tidy", "snap") or not stray):
-                    continue
-            if rung == "tidy" and not c["defect"]:
-                continue
-            if rung == "snap" and not (c["dent"] or c["bump"]):
-                continue
-            if rung == "clean" and not (c["needle"] or c["long face"] or stray):
-                continue
-            if rung == "smooth" and not (c["flat corner"] or c["fold"] or c["needle"] or c["long face"] or ran_l2):
+            if not any(c[k] for k in LADDER[rung]) and not (rung == "smooth" and joined):
                 continue
             tool = {"tidy": Tidy, "snap": Snap, "clean": CleanTriangles, "smooth": Smooth}[rung](base)
-            goal = _tidy_goal(tool, chain) if rung in ("clean", "smooth") else K.Goal("auto")
-            v = chain.step(tool, goal)
+            # (after clean triangles resolved a finding, L3 evens out the faces it joined: its own
+            # measurable gain then counts too - design 5's 'after L2')
+            v = chain.step(tool, _smooth_goal(tool) if rung == "smooth" and joined else K.Goal("auto"))
             res.verdicts.append((rung, v.ok, list(v.failed)))
-            ran_l2 = ran_l2 or (rung == "clean" and v.ok)
+            joined = joined or (rung == "clean" and v.ok)
         if not chain.accepted:
             chain.abort()
-            res.rows = K.wrap(f"{_cap(place)}: left as it was" if place else "Left as it was") + \
-                K.wrap("every repair made it worse" if res.verdicts else "nothing here Auto fix can repair yet")
+            only_g7 = all(set(failed) <= {"G7"} for _r, _ok, failed in res.verdicts)
+            why = ("nothing here Auto fix can repair yet" if not res.verdicts else
+                   "no repair took the problem away" if only_g7 else "no repair fixed it without harm")
+            res.rows = K.wrap(f"{_cap(place)}: left as it was" if place else "Left as it was") + K.wrap(why)
             res.log = {"findings": [K.counts(f0), K.counts(f0)], "rungs": res.verdicts}
             return res
         fa = K.patch_faces(chain.geo, chain.patch)
@@ -1088,15 +1095,6 @@ def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", u
         _result_rows(res, f0, chain.findings, off, ch, place)
         stray1 = _stray(chain.geo, fa)
         sh1 = _Mini(chain.geo.co, [chain.geo.faces[f] for f in fa], chain.geo.fit).shape()
-        if not f0 or K.counts(chain.findings) == K.counts(f0):
-            # (nothing was found: what got better is the shape)
-            bits = ([f"{stray0 - stray1} fewer triangles"] if stray1 < stray0 else []) + \
-                ([f"worst corner {sh1['worst']:.0f} deg (was {sh0['worst']:.0f} deg)"] if sh1["worst"] > sh0["worst"] else [])
-            head = f"{_cap(place)}: tidied" if place else "Tidied"
-            res.rows = (K.wrap(head + (": " + bits[0] if bits else "")) + [K.wrap(b)[0] for b in bits[1:]] +
-                        res.rows[1:])[:4]
-            if len(res.rows) == 4 and K.counts(chain.findings) and not res.rows[-1].startswith("Still"):
-                res.rows = res.rows[:3] + _left_row(K.counts(chain.findings))
         res.log = {"findings": [K.counts(f0), K.counts(chain.findings)], "fit_mm": [1000 * off[0], 1000 * off[1]],
                    "faces_changed": ch[0], "beyond": ch[1], "tris_delta": ch[3] - ch[2], "rungs": res.verdicts,
                    "put_back": sum(t.info.get("put_back", 0) for t, _v in chain.accepted),

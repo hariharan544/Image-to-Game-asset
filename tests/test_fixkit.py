@@ -1248,8 +1248,16 @@ def test_a_refused_fix_leaves_the_mesh_bit_identical():
     import bodies
     from forge_bpy import fixkit as F
     from forge_bpy import fixtools as T
-    for kind, tool in (("density jump", "auto"), ("defect", "snap"), ("dent", "sink"), ("dent", "break")):
+    for kind, tool in (("density jump", "auto"), ("density jump", "auto creases"), ("defect", "snap"),
+                       ("dent", "sink"), ("dent", "break")):
         low, high = bodies.sphere_pair()
+        if tool == "auto creases":
+            # (crease edges as carve leaves them on any Step 4 output: Auto fix may not tidy round the
+            # jump and call that a fix - design G7, a finding resolved and none added)
+            flags = np.zeros(len(low.data.edges), bool)
+            flags[::29] = True
+            low.data.attributes.new(F.CREASE_ATTR, "BOOLEAN", "EDGE").data.foreach_set("value", flags)
+            tool = "auto"
         F.make_base(low)
         at = (-0.35, -0.85, 0.35)
         inject(low, kind, at)
@@ -1301,9 +1309,17 @@ def test_clean_triangles_keeps_crease_edges_and_tidy_stays_in_its_patch():
     tris = [f for f in range(len(geo.faces)) if len(geo.faces[f]) == 3 and np.abs(geo.centres[f][:2]).max() < 0.13]
     _select(low, tris)
     tg = F.Target.for_low(low, high)
+    # (no finding here: Auto fix leaves the triangles alone; the rung itself, through its gate)
+    h0 = F.bm_hash(bmesh.from_edit_mesh(low.data))
     res = T.tool_fix(low, "auto", tg)
+    assert not res[0].ok and F.bm_hash(bmesh.from_edit_mesh(low.data)) == h0, res[0].rows
+    p = F.patches(F.Geo(bmesh.from_edit_mesh(low.data)))[0]
+    chain = T._Chain(low, p, tg, F.base_geo(low))
+    tool = T.CleanTriangles(chain.base)
+    v = chain.step(tool, F.Goal("none"))
+    assert v.ok and tool.info["stray"][1] < tool.info["stray"][0], (v.failed, tool.info)
+    chain.commit(True)
     geo = F.Geo(bmesh.from_edit_mesh(low.data))
-    assert res[0].ok and res[0].log["stray"][1] < res[0].log["stray"][0], (res[0].rows, res[0].verdicts)
     assert int(geo.crease.sum()) == n_crease
     assert all(len(geo.edge_faces[e]) == 2 for e in np.flatnonzero(geo.crease))   # (each still an edge line)
     _object_mode()
@@ -1405,6 +1421,22 @@ def test_both_sides_fixes_each_side_on_its_own(bull):
         assert res[1].ok == (both == "two dents"), (both, res[1].rows)
         assert F.undo_count(low) == 1
         _object_mode()
+    # Auto fix: the twin side with nothing wrong (Step 4's own triangles) is not touched
+    low, high = _rebuild(bull)
+    ft = bull["rep"]["fit_target"]
+    at, twin = (-0.12, -0.24, 0.42), (0.12, -0.24, 0.42)
+    inject(low, "dent", at)
+    F.make_base(low)
+    geo = _geo(low)
+    f_twin = _nearest_face(geo, twin)
+    ring = [f_twin] + geo.face_ring([f_twin], 3)
+    keep = {v: geo.co[v].astype(np.float32).tobytes() for f in ring for v in geo.faces[f]}
+    words = T.Words(low, x0=float(ft["x0"]), body=False)
+    res = _tool_on_findings(low, high, at, "auto", ft=ft, both_sides=True, words=words)
+    assert res[0].ok and not res[1].ok and res[1].rows[0].startswith("Nothing wrong found"), [r.rows for r in res]
+    now = {c.astype(np.float32).tobytes() for c in F.Geo(bmesh.from_edit_mesh(low.data)).co}
+    assert all(c in now for c in keep.values())
+    _object_mode()
 
 
 def _step4_mouth() -> dict:
@@ -1503,35 +1535,39 @@ def _mouth_corners(high):
 
 
 def test_auto_fix_on_the_mouth_corners_of_step4_output(mouth):
-    """mouth_head through Step 4 (carve on, the mouth line kept): at each mouth corner Auto fix
-    joins the stray triangles (not carve's), the worst corner does not get worse, the patch
-    stays within 1.02 x Step 4's own gap (G4) with no new dent (G5), carve's crease edges are all
-    still there. Under 2 s of CPU per corner."""
+    """mouth_head through Step 4 (carve on, the mouth line kept): nothing is wrong at either mouth
+    corner, so Auto fix leaves the mesh bit for bit as it was and says so (design 5: stray
+    triangles and uneven quads alone are not findings - they are the tidy-up pass's, F9). On
+    the stand-in before the fit, where the quads cut across the mouth line, Auto fix finds the
+    crease cut across and leaves it to the crease repair (F4) rather than tidying round it."""
     import time
 
     from forge_bpy import fixkit as F
     from forge_bpy import fixtools as T
-    low, high = _rebuild_mouth(mouth)
-    F.make_base(low)
-    n_crease = int(_geo(low).crease.sum())
-    bm = _edit(low)
-    tg = F.Target.for_low(low, high, mouth["ft"])
-    for c in _mouth_corners(high):
-        geo = F.Geo(bmesh.from_edit_mesh(low.data))
-        sel = [f for f in range(len(geo.faces)) if np.linalg.norm(geo.centres[f] - c) < 0.02]
-        _select(low, sel)
-        t = time.process_time()
-        res = T.tool_fix(low, "auto", tg)
-        dt = time.process_time() - t
-        r = res[0]
-        assert r.ok, (r.rows, r.verdicts)
-        s0, s1 = r.log["stray"]
-        w0, w1 = r.log["worst"]
-        assert s1 < s0 and w1 >= w0 - 1e-9, r.log
-        assert r.log["fit_mm"][1] <= F.FIT_GROWTH * r.log["fit_mm"][0] + 1e-6
-        assert all(len(x) <= 44 for x in r.rows) and dt < 5.0, (r.rows, dt)
-    assert int(F.Geo(bmesh.from_edit_mesh(low.data)).crease.sum()) == n_crease
-    _object_mode()
+    for which in ("low", "standin"):
+        low, high = _rebuild_mouth(mouth, which)
+        F.make_base(low)
+        n_crease = int(_geo(low).crease.sum())
+        bm = _edit(low)
+        tg = F.Target.for_low(low, high, mouth["ft"] if which == "low" else None)
+        for c in _mouth_corners(high):
+            geo = F.Geo(bmesh.from_edit_mesh(low.data))
+            sel = [f for f in range(len(geo.faces)) if np.linalg.norm(geo.centres[f] - c) < 0.02]
+            _select(low, sel)
+            h0 = F.bm_hash(bmesh.from_edit_mesh(low.data))
+            t = time.process_time()
+            res = T.tool_fix(low, "auto", tg)
+            dt = time.process_time() - t
+            r = res[0]
+            assert not r.ok and F.bm_hash(bmesh.from_edit_mesh(low.data)) == h0 and F.undo_count(low) == 0
+            if which == "low":
+                assert r.rows[0].startswith("Nothing wrong found here"), r.rows
+            else:
+                assert "crease cut across" in {k for v in r.log["findings"] for k, n in v.items() if n}, r.log
+                assert r.rows[-1] == "nothing here Auto fix can repair yet", r.rows
+            assert all(len(x) <= 44 for x in r.rows) and dt < 5.0, (r.rows, dt)
+        assert int(F.Geo(bmesh.from_edit_mesh(low.data)).crease.sum()) == n_crease
+        _object_mode()
 
 
 def test_find_problems_on_step4_output(mouth):
@@ -1618,6 +1654,64 @@ def test_find_problems_ranks_injected_defects_and_skips_kept_and_made_faces(bull
     rep2 = _drain(T.find_problems(low, F.Target.for_low(low, high, ft)))
     listed = {f for s in rep2.spots for f in s.faces}
     assert not listed & set(np.flatnonzero(keep).tolist()) and not listed & set(np.flatnonzero(made).tolist())
+
+
+def _push_in(low, at, depth):
+    """A dent `depth` x tol deep: the point nearest `at` and its neighbours pushed in along its
+    normal."""
+    from mathutils import Vector
+    geo = _geo(low)
+    v = _inner_vertex(geo, _nearest_face(geo, at))
+    nrm = geo.vertex_normals([v])[0]
+    nb = [int(geo.edges[e][0] if geo.edges[e][1] == v else geo.edges[e][1]) for e in geo.vert_edges[v]]
+    bm = _bm_of(low)
+    for w in [v] + nb:
+        bm.verts[w].co += Vector(nrm * -depth * geo.tol)
+    _write(low, bm)
+
+
+def test_auto_fix_lifts_deep_dents_on_triangle_heavy_step4_output(bull):
+    """The bull's Step 4 output (nearly all triangles) with a dent 12 tol deep at five seeded
+    spots, its findings selected. Snap to original's point-by-point put-back lifts some only part
+    of the way and refuses others (it would fold them); Auto fix then goes on to Smooth on
+    surface for what Snap left, so wherever Snap or Smooth alone takes the dent away, Auto fix
+    does too (at four spots of the five here), adds nothing, and its first row names the dent.
+    Where nothing takes it away, Auto fix says so and changes nothing."""
+    from forge_bpy import fixkit as F
+    low, _high = _rebuild(bull)
+    co = bodies_coords(low)
+    rng = np.random.default_rng(11)
+    spots = [tuple(co[int(i)]) for i in rng.integers(0, len(co), 5)]
+    gone = {}
+    for at in spots:
+        for tool in ("snap", "smooth", "auto"):
+            low, high = _rebuild(bull)
+            F.make_base(low)
+            _push_in(low, at, 12.0)
+            h0 = F.mesh_hash(low)
+            r = _tool_on_findings(low, high, at, tool, ft=bull["rep"]["fit_target"])[0]
+            if r.ok:
+                b, a = r.log["findings"]
+                gone[at, tool] = bool(b["dent"] and not a["dent"])
+            else:
+                F.sync(low)
+                assert F.mesh_hash(low) == h0
+                gone[at, tool] = False
+            if tool == "auto" and r.ok:
+                assert all(a[k] <= b[k] for k in F.KINDS), (at, b, a, r.verdicts)
+                assert "dent" in r.rows[0] and all(len(x) <= 44 for x in r.rows), r.rows
+                assert r.log["fit_mm"][1] < 0.25 * r.log["fit_mm"][0], r.log["fit_mm"]
+            elif tool == "auto":
+                assert r.rows[0] == "Left as it was", r.rows
+            _object_mode()
+        assert gone[at, "auto"] or not (gone[at, "snap"] or gone[at, "smooth"]), (at, gone)
+    assert sum(gone[at, "auto"] for at in spots) >= 4, gone
+    assert sum(gone[at, "snap"] for at in spots) < sum(gone[at, "auto"] for at in spots), gone
+
+
+def bodies_coords(ob):
+    import bodies
+    return bodies.coords(ob.data)
 
 
 def test_auto_fix_speed_and_on_the_bull(bull):
