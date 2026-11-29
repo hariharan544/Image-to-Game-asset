@@ -1110,7 +1110,11 @@ def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", u
             why = ("nothing here Auto fix can repair yet" if not res.verdicts else
                    "no repair took the problem away" if only_g7 else "no repair fixed it without harm")
             res.rows = K.wrap(f"{_cap(place)}: left as it was" if place else "Left as it was") + K.wrap(why)
-            res.log = {"findings": [K.counts(f0), K.counts(f0)], "rungs": res.verdicts}
+            if crease.get("tried"):
+                # (the crease rungs were tried: say what went wrong and what to try instead)
+                res.rows = (res.rows + FC.why_not([(t, f) for t, f in crease["tried"] if f]))[:4]
+            res.log = {"findings": [K.counts(f0), K.counts(f0)], "rungs": res.verdicts,
+                       "crease": {k: v for k, v in crease.items() if k != "tried"}}
             return res
         fa = K.patch_faces(chain.geo, chain.patch)
         off = _off(chain.before0, fb, chain.geo, fa, target)
@@ -1124,7 +1128,7 @@ def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", u
                    "patch_faces": [int(k) - 1 for k in patch.faces],
                    "topology": any(t.topology for t, _v in chain.accepted),
                    "stray": [stray0, stray1], "worst": [sh0["worst"], sh1["worst"]],
-                   "crease": crease}
+                   "crease": {k: v for k, v in crease.items() if k != "tried"}}
         chain.commit(undo)
         res.ok = True
         return res
