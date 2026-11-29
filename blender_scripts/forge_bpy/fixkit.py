@@ -20,8 +20,10 @@ Follow crease and the rest come later (docs/plan/DESIGN_fix_tools.md, F4-F10):
     bumps, folds, a crease of the original cut across by big faces, bends in the wrong place,
     needles, long faces, flat corners, poles on a crease, density jumps, and the painted-full-
     red annotation. The crease kinds are calibrated on Step 4's own output (X7, _crease_lines):
-    a crease is judged where Step 4's plan holds the original strictly (the face; everywhere
-    when there is no plan), it must run at least one local edge, and it counts as cut across
+    a crease is judged only where Step 4's plan holds the original strictly (the face: where
+    carve cuts creases in and crease_kept measures them; nowhere when there is no plan - Step 4
+    then cuts and measures no crease, and the bake keeps them all), it must run at least one
+    local edge, and it counts as cut across
     only where the new mesh does not come within tol of it (Step 4's crease_kept rule); bends
     and poles count only next to such a run.
   - verify(before, after, patch, target, ...): the one gate every tool passes (G1-G7), against
@@ -135,12 +137,15 @@ RUN = 3                  # crease points in a row, not followed, make a 'crease 
 CREASE_LINE = 1.0        # x e: a crease is a line an edge loop could follow only if it runs at least one
                          # local edge (its points' extent along the line); shorter is a dimple of the
                          # original's own facets
-CREASE_WHERE = "strict"  # crease points are taken where Step 4's plan holds the original strictly (the
-                         # face), or everywhere when the original carries no plan ("all": everywhere)
+CREASE_WHERE = "strict"  # crease points are taken only where Step 4's plan holds the original strictly
+                         # (the face), none when the original carries no plan ("all": everywhere)
 STRICT_BELOW = 0.999     # a strict factor under this is the plan's strict region
 BEND = 20.0              # deg: a low edge bending this much ...
 BEND_HALF = 1.0 / 8.0    # ... where the original turns less than half as much across +- e/8
 FOLD_DIHEDRAL = 100.0    # deg: a dihedral over this where the original turns less than FOLD_TURN is a fold
+ANGLE_RES = 1e-3         # deg: a bend or a turn is compared with its limit at this resolution, above the
+                         # float noise of the coordinates it is measured from (about 1e-4 deg: a bend of
+                         # exactly 100 deg reads 99.9999 at one scale and 100.0001 at another)
 FOLD_TURN = 45.0
 SMOOTH = 0.5             # the original's normal under a point: its facets' normals averaged over a disc
                          # of this x the half width of the test it is for, round the foot (so a point
@@ -605,6 +610,21 @@ class Geo:
         if self._areas is None:
             _ = self.normals
         return self._areas
+
+    @property
+    def normal_ok(self) -> np.ndarray:
+        """Per face: its normal is its own, not float noise - its height (twice its area over
+        its longest side) is above the float-noise floor (FIT_FLOOR x tol). A face that has
+        collapsed onto a line (Step 4 leaves a few) has a normal made of the coordinates' last
+        bits, which turn with the model's scale; it is judged by its shape (a needle), never by
+        which way it faces."""
+        if getattr(self, "_normal_ok", None) is None:
+            if not len(self.lt):
+                self._normal_ok = np.zeros(0, bool)
+            else:
+                longest = np.maximum.reduceat(self.sides, self.ls)
+                self._normal_ok = 2.0 * self.areas > FIT_FLOOR * self.tol * longest
+        return self._normal_ok
 
     @property
     def sides(self) -> np.ndarray:
@@ -1308,6 +1328,53 @@ class Target:
             out.append(None if h[0] is None else (h[0], h[1], int(pmap[h[2]]) if pmap is not None else h[2], h[3]))
         return out
 
+    def _ties_h(self, key, Ph, D0, eps) -> list:
+        """Per point: every polygon of the original as near as its nearest one (within D0 + eps,
+        high space), [(co, no, polygon)] by polygon, the nearest point of each."""
+        from mathutils import Vector
+        crop, (tree, pmap) = self._lookup(key)
+        out = []
+        for p, d0 in zip(Ph.tolist(), np.asarray(D0, np.float64).tolist()):
+            v = Vector(p)
+            R = d0 + eps
+            if crop is not None and R <= crop.room(v):
+                res, pm = crop.tree.find_nearest_range(v, R), crop.pmap
+            elif tree is not None:
+                res, pm = tree.find_nearest_range(v, R), pmap
+            else:
+                out.append([])
+                continue
+            best: dict = {}
+            for h in res:
+                k = int(pm[h[2]]) if pm is not None else int(h[2])
+                if k not in best or h[3] < best[k][3]:
+                    best[k] = h
+            out.append([(best[k][0], best[k][1], k) for k in sorted(best)])
+        return out
+
+    def nearest_ties_many(self, P, S, D, eps: float) -> list:
+        """Per point (low space; D: its distance to its nearest original point): every polygon of
+        its own original as near as that one, within eps, as [(co, no, polygon)] in polygon
+        order, low space. A nearest-point lookup picks one of them by the last bits of the
+        coordinates - over the original's sharp crease, between the two sides of a thin sheet -
+        and so by the model's scale; a test that looks at all of them does not."""
+        Ph, flip = self._query_points(P, S)
+        D = np.broadcast_to(np.asarray(D, np.float64), (len(Ph),)) / self._scale
+        out: list = [[] for _ in range(len(Ph))]
+        for key, idx in self._groups(S, len(Ph)).items():
+            res = self._ties_h(key, Ph[idx], D[idx], eps / self._scale)
+            for i, row in zip(idx, res):
+                if not row:
+                    continue
+                co = np.array([h[0][:] for h in row], np.float64)
+                no = np.array([h[1][:] for h in row], np.float64)
+                if flip[i]:
+                    co = self.reflect(co)
+                    no[:, 0] *= -1.0
+                co, no = self.to_low(co), self.dir_to_low(no)
+                out[i] = [(co[j], no[j], row[j][2]) for j in range(len(row))]
+        return out
+
     def _ray_h(self, key, Ph, Dh, reach) -> list:
         """Per point: (co, no, polygon, dist) of the first original surface along the direction
         within reach, or None."""
@@ -1565,10 +1632,15 @@ class Target:
         na, nb = PN[fa], PN[fb]
         dots = np.clip((na * nb).sum(axis=1), -1.0, 1.0)
         sharp = np.flatnonzero(np.degrees(np.arccos(dots)) >= SHARP)
-        if S.strict is not None and CREASE_WHERE == "strict":
+        if CREASE_WHERE == "strict":
             # where Step 4's plan holds the original strictly (the face: carve cuts its creases
             # in, its rows measure how many it keeps); elsewhere a crease the remesher bridges
-            # goes into the detail bake's normal map, as Step 4 says
+            # goes into the detail bake's normal map, as Step 4 says. With no plan (a prop, a
+            # run with Detail focus 0, a body whose joints were not found) Step 4 cuts and
+            # measures no crease at all (carve: 'no strict region'; crease_kept: {}), so none
+            # is judged here either.
+            if S.strict is None:
+                return empty
             st = S.strict < STRICT_BELOW
             sharp = sharp[st[ea[sharp]] & st[eb[sharp]]]
         if not len(sharp):
@@ -1723,7 +1795,7 @@ class _FaceLook:
     middle and each side's middle) to the nearest point of its own original, and the samples
     along its normal both ways within its longest side."""
 
-    __slots__ = ("k", "near", "nv", "pts", "reach", "src", "down", "up")
+    __slots__ = ("k", "near", "nv", "pts", "reach", "src", "down", "up", "ties")
 
 
 _FACE_CACHE_MAX = 200000
@@ -1747,6 +1819,7 @@ def _face_looks(geo: Geo, faces, target: Target) -> dict:
         rec = cache.get(key)
         if rec is None:
             rec = _FaceLook()
+            rec.ties = None
             rec.src, rec.k = src, len(P)
             rec.nv = geo.normals[fi].copy()
             rec.pts = np.vstack([P, geo.centres[fi][None], 0.5 * (P + np.roll(P, -1, axis=0))])
@@ -1773,6 +1846,23 @@ def _face_looks(geo: Geo, faces, target: Target) -> dict:
     return out
 
 
+def _face_ties(looks: dict, faces, target: Target, eps: float) -> None:
+    """The tied polygons (Target.nearest_ties_many) of every sample of the faces' lookups that
+    has none yet, in one pass; kept on the lookups."""
+    todo = [looks[f] for f in faces if f in looks and looks[f].ties is None]
+    if not todo:
+        return
+    P = np.vstack([r.pts for r in todo])
+    S = np.concatenate([np.full(len(r.pts), r.src, np.int64) for r in todo])
+    D = np.concatenate([np.where(r.near[3], r.near[2], 0.0) for r in todo])
+    ties = target.nearest_ties_many(P, S, D, eps)
+    a = 0
+    for r in todo:
+        n = len(r.pts)
+        r.ties = [ties[a + k] if r.near[3][k] else [] for k in range(n)]
+        a += n
+
+
 def _under(r: _FaceLook, j: int, fallback):
     """The original under sample j of a face: along its normal both ways within its size, the
     nearer hit facing it, else `fallback` (the nearest point)."""
@@ -1793,23 +1883,30 @@ def face_gaps(geo: Geo, faces, target: Target, tol: float | None = None) -> dict
     tol = geo.tol if tol is None else tol
     out = {}
     looks = _face_looks(geo, faces, target)
+    nok = geo.normal_ok
+    _face_ties(looks, [int(f) for f in faces if nok[int(f)]], target, FIT_FLOOR * geo.tol)
     for fi in faces:
         r = looks.get(int(fi))
-        if r is None:
+        if r is None or not nok[int(fi)]:
             continue
-        co, no, _dist, ok = r.near
+        _co, _no, _dist, ok = r.near
         ns, under, worst = [], [], 0.0
         for k in range(len(r.pts)):
-            if not ok[k] or float(no[k] @ r.nv) <= 0.0:
+            # every polygon as near as the nearest that faces the face (not the one a lookup
+            # happens to pick: over a crease or between a thin sheet's sides that is float noise),
+            # the foot on the lowest of them
+            facing = [t for t in r.ties[k] if float(t[1] @ r.nv) > 0.0] if ok[k] else []
+            if not facing:
                 continue
-            ns.append(no[k])
+            ns += [t[1] for t in facing]
+            c, n = facing[0][0], facing[0][1]
             if k < r.k:
-                under.append(co[k])
+                under.append(c)
                 continue
-            gap = float((r.pts[k] - co[k]) @ no[k])
+            gap = float((r.pts[k] - c) @ n)
             if abs(gap) > abs(worst):
                 worst = gap
-            under.append(_under(r, k - r.k, co[k]))
+            under.append(_under(r, k - r.k, c))
         if len(ns) < 2 or not worst:
             continue
         N = np.array(ns)
@@ -1890,7 +1987,7 @@ def _turns_across(target: Target, mids, us, half, srcs) -> np.ndarray:
     N, ok = target.normal_at_many(P, np.concatenate([S, S]), SMOOTH * half, 4.0 * half + 1e-30)
     n = len(mids)
     dots = np.clip((N[:n] * N[n:]).sum(axis=1), -1.0, 1.0)
-    out = np.degrees(np.arccos(dots))
+    out = _angle_res(np.degrees(np.arccos(dots)))
     return np.where(ok[:n] & ok[n:], out, np.nan)
 
 
@@ -2116,14 +2213,22 @@ RED_ADVICE = ("This area is painted full red. It takes", "quads from the rest an
 
 
 def _dihedrals(geo: Geo, edges) -> np.ndarray:
-    """The angle (deg) between the two faces of each edge (nan for an edge without two)."""
+    """The angle (deg) between the two faces of each edge (nan for an edge without two, or with
+    a face whose normal is float noise: Geo.normal_ok)."""
     out = np.full(len(edges), np.nan)
-    two = [i for i, ei in enumerate(edges) if len(geo.edge_faces[ei]) == 2]
+    nok = geo.normal_ok
+    two = [i for i, ei in enumerate(edges) if len(geo.edge_faces[ei]) == 2 and nok[geo.edge_faces[ei][0]]
+           and nok[geo.edge_faces[ei][1]]]
     if two:
         F = np.array([geo.edge_faces[edges[i]] for i in two], np.int64)
         N = geo.normals
-        out[two] = np.degrees(np.arccos(np.clip((N[F[:, 0]] * N[F[:, 1]]).sum(axis=1), -1.0, 1.0)))
+        out[two] = _angle_res(np.degrees(np.arccos(np.clip((N[F[:, 0]] * N[F[:, 1]]).sum(axis=1), -1.0, 1.0))))
     return out
+
+
+def _angle_res(deg):
+    """Angles (deg) at ANGLE_RES: the resolution limits are compared at."""
+    return np.round(np.asarray(deg, np.float64) / ANGLE_RES) * ANGLE_RES
 
 
 def _across(geo: Geo, ei) -> tuple:
@@ -2146,11 +2251,13 @@ def _folds(geo: Geo, faces, target: Target, e: float) -> list:
     edge bending over FOLD_DIHEDRAL where the original turns less than FOLD_TURN across it."""
     bad = {}
     faces = [int(f) for f in faces]
-    if faces:
-        S = [face_source(geo, f) for f in faces]
-        Nn, ok = target.normal_at_many(geo.centres[faces], S, SMOOTH * BEND_HALF * e, REACH * e)
-        dots = (Nn * geo.normals[faces]).sum(axis=1)
-        for f, d, k in zip(faces, dots.tolist(), ok.tolist()):
+    nok = geo.normal_ok
+    turned = [f for f in faces if nok[f]]          # (a face collapsed onto a line faces no way)
+    if turned:
+        S = [face_source(geo, f) for f in turned]
+        Nn, ok = target.normal_at_many(geo.centres[turned], S, SMOOTH * BEND_HALF * e, REACH * e)
+        dots = (Nn * geo.normals[turned]).sum(axis=1)
+        for f, d, k in zip(turned, dots.tolist(), ok.tolist()):
             if k and d < 0.0:
                 bad[f] = 180.0
     fs = set(faces)
@@ -2206,8 +2313,9 @@ def _patch_creases(geo: Geo, faces, target: Target, e: float) -> dict:
             if h[0] is None:
                 continue
             # a point on an edge is as near to the faces on both sides: the lowest of them, so
-            # the last bits of a float (the model's scale) never pick the face
-            near = [owner[x[2]] for x in low.find_nearest_range(p, h[3] + 1e-6 * e)] or [owner[h[2]]]
+            # the last bits of a float (the model's scale) never pick the face (as near: within
+            # the float-noise floor, FIT_FLOOR x tol, above the coordinates' own rounding)
+            near = [owner[x[2]] for x in low.find_nearest_range(p, h[3] + FIT_FLOOR * geo.tol)] or [owner[h[2]]]
             near = [g for g in near if g in fs and face_source(geo, g) == src]
             if not near:
                 continue

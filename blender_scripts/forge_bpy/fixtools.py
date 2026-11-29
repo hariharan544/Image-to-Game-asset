@@ -1554,6 +1554,8 @@ def find_problems(ob, target: K.Target, words: Words | None = None, chunk: float
 
 
 SEVERITY_CAP = 50.0      # a spot's severity, in tol, at most this (a degenerate face is not infinitely worse)
+SCORE_DIGITS = 3         # spots are ranked by their scores to this many significant digits (then by findings, id):
+                         # a sliver's side lengths carry 1e-5 of float noise, which turns with the scale
 
 
 def _visible(kind: str, sev: float, e: float, tol: float) -> float:
@@ -1627,7 +1629,10 @@ def _rank(geo: K.Geo, flags: dict, words: Words | None) -> tuple:
         sp.where = words.place(geo, faces) if words else ""
         sp.words = ", ".join(_count_words(k, n) for k, n in sp.counts.items())
         spots.append((not hole, sp))
-    spots.sort(key=lambda hs: (hs[0], -round(hs[1].score, 9), -sum(hs[1].counts.values()), min(hs[1].ids)))
+    # (scores that agree to SCORE_DIGITS significant digits - 0.1%: the same size to the eye -
+    # are a tie, broken by what does not turn with the model's scale)
+    spots.sort(key=lambda hs: (hs[0], -float(f"{hs[1].score:.{SCORE_DIGITS}g}"), -sum(hs[1].counts.values()),
+                               min(hs[1].ids)))
     return [sp for _h, sp in spots], red
 
 

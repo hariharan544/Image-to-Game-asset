@@ -217,6 +217,14 @@ def _rebuild(b):
     lo.from_pydata(b["low"]["co"].tolist(), [], b["low"]["faces"])
     lo.update()
     density.write_fit_src(lo, b["fit"])
+    if b.get("crease") is not None and len(b["crease"]):
+        key = {tuple(sorted(e.vertices)): i for i, e in enumerate(lo.edges)}
+        flags = np.zeros(len(lo.edges), bool)
+        for a, c in b["crease"].tolist():
+            i = key.get((min(a, c), max(a, c)))
+            if i is not None:
+                flags[i] = True
+        lo.attributes.new(density.CREASE_ATTR, "BOOLEAN", "EDGE").data.foreach_set("value", flags)
     hi = bpy.data.meshes.new("Body")
     hi.from_pydata(b["high"]["co"].tolist(), [], b["high"]["faces"])
     hi.update()
@@ -225,6 +233,56 @@ def _rebuild(b):
     if b.get("strict") is not None:
         density.write_strict(hi, b["strict"])
     return bodies._pair(lo, hi)
+
+
+def _step4_zoo(name: str, ai: bool = False, plan: bool = True) -> dict:
+    """A zoo body (plain, or with the AI-like surface) through Step 4 (retopo._run_qr, QuadriFlow
+    standing in for Quad Remesher, 8000 triangles, the mirror found by itself), with the face held
+    strict as Step 4's plan holds it, or with no plan (a run with Detail focus 0, a body whose
+    joints were not found): arrays, as _step4_bull."""
+    import bodies
+    import bodies_zoo as Z
+    import test_retopo_shape as T
+    from forge_bpy import density, joints, parts, retopo
+    bpy.ops.wm.read_homefile(use_empty=True)
+    ob, _info = Z.ZOO[name](**({"preset": "ai"} if ai else {}))
+    ob.name = "Body_low"
+    ob["forge_role"], ob["forge_part"] = "low", "Body"
+    me = ob.data
+    density.write_split(me, parts.one_sided_parts(me))
+    if plan:
+        _f, lab, _n = density.region_factors(joints._verts(ob), joints.estimate(ob))
+        density.write_strict(me, np.where(lab == 1, 0.35, 1.0))
+    high = me.copy()
+    keep = retopo._qr_part
+    retopo._qr_part = T._stand_in_qr()
+    try:
+        rep = T._run({"target_tris": 8000, "qr_timeout": 5, "symmetry": "auto"})
+    finally:
+        retopo._qr_part = keep
+    low = ob.data
+    cr = low.attributes.get(density.CREASE_ATTR)
+    flags = np.zeros(len(low.edges), bool)
+    if cr is not None:
+        cr.data.foreach_get("value", flags)
+    ev = np.array([e.vertices[:] for e in low.edges], np.int64).reshape(-1, 2)
+    out = {"rep": rep["parts"]["Body"], "fit": density.read_fit_src(low), "split": density.read_split(high),
+           "crease": ev[flags], "strict": None}
+    for key, m in (("low", low), ("high", high)):
+        out[key] = {"co": bodies.coords(m), "faces": [tuple(q.vertices) for q in m.polygons]}
+    a = high.attributes.get(density.STRICT_ATTR)
+    if a is not None:
+        out["strict"] = np.zeros(len(high.vertices), np.float32)
+        a.data.foreach_get("value", out["strict"])
+    return out
+
+
+@pytest.fixture(scope="module")
+def zoo_outputs():
+    """Clean Step 4 outputs of the zoo: the dragon with the plan's strict face, and the bat wings,
+    plain and with the AI-like surface, with no plan."""
+    return {"dragon": _step4_zoo("dragon"), "bat_wings no plan": _step4_zoo("bat_wings", plan=False),
+            "bat_wings+ai no plan": _step4_zoo("bat_wings", ai=True, plan=False)}
 
 
 def test_step4_records_the_fit_source_and_keeps_only_low_data(bull):
@@ -954,27 +1012,33 @@ def test_the_original_turns_smoothly_under_a_point():
         assert all(15.0 < a < 45.0 for a in sides), (x, sides)    # (both sides count, neither alone)
 
 
-def test_same_findings_on_step4_output_at_any_scale(bull):
+def test_same_findings_on_step4_output_at_any_scale(bull, bull_plan):
     """Universality on real Step 4 output: the bull's low and original (mirrored body, side
     tail) scaled together by 0.01, 100 and 7.3 give, part-wide, the same findings on the same
-    faces as at x1."""
+    faces as at x1 - with the face held strict as Step 4's plan holds it (the creases judged
+    there), and with no plan (no crease judged: Step 4 cuts and measures none). The output has
+    faces collapsed onto a line (their normals are float noise, which turns with the scale) and
+    points over the original's creases as near to two of its facets: neither decides a finding."""
     from forge_bpy import fixkit as F
     from mathutils import Matrix
-    out = {}
-    for s in (1.0, 0.01, 100.0, 7.3):
-        low, high = _rebuild(bull)
-        for o in (low, high):
-            o.data.transform(Matrix.Scale(s, 4))
-            o.data.update()
-        ft = dict(bull["rep"]["fit_target"])
-        ft["x0"] = float(ft["x0"]) * s
-        tg = F.Target.for_low(low, high, ft)
-        out[s] = _summary(F.diagnose(_geo(low), None, tg))
-    kinds = {f[0] for f in out[1.0]}
-    assert {"bend in the wrong place", "fold", "crease cut across", "dent"} <= kinds, kinds
-    for s in (0.01, 100.0, 7.3):
-        assert out[s] == out[1.0], (s, [f for f in out[s] if f not in out[1.0]][:4],
-                                    [f for f in out[1.0] if f not in out[s]][:4])
+    CREASE = {"bend in the wrong place", "crease cut across", "pole on a crease"}
+    for b, plan in ((bull_plan, True), (bull, False)):
+        out = {}
+        for s in (1.0, 0.01, 100.0, 7.3):
+            low, high = _rebuild(b)
+            for o in (low, high):
+                o.data.transform(Matrix.Scale(s, 4))
+                o.data.update()
+            ft = dict(b["rep"]["fit_target"])
+            ft["x0"] = float(ft["x0"]) * s
+            tg = F.Target.for_low(low, high, ft)
+            out[s] = _summary(F.diagnose(_geo(low), None, tg))
+        kinds = {f[0] for f in out[1.0]}
+        assert {"fold", "dent"} <= kinds, kinds
+        assert (CREASE & kinds) if plan else not (CREASE & kinds), (plan, kinds)
+        for s in (0.01, 100.0, 7.3):
+            assert out[s] == out[1.0], (plan, s, [f for f in out[s] if f not in out[1.0]][:4],
+                                        [f for f in out[1.0] if f not in out[s]][:4])
 
 
 def test_no_gap_is_judged_below_the_floats_where_the_low_lies_on_the_original():
@@ -1608,6 +1672,54 @@ def test_find_problems_on_step4_output(mouth):
     rep = _drain(T.find_problems(low, F.Target.for_low(low, high, mouth["ft"])))
     kinds = {k for s in rep.spots for k in s.counts}
     assert not kinds & {"crease cut across", "bend in the wrong place", "pole on a crease"}, kinds
+
+
+def test_find_problems_judges_creases_only_where_step4_holds_them(zoo_outputs):
+    """X7, by Step 4's own principle: a crease is judged only where Step 4's plan holds the
+    original strictly (the face), where carve cuts creases in and Step 4's rows measure how many
+    it keeps; with no plan Step 4 cuts and measures none, and the bake keeps them. So on clean
+    Step 4 output with no plan (the bat wings, plain and AI-like: before, 14-20 crease findings
+    each and nine or ten of the top ten spots), and on the dragon with its plan, Find problems
+    lists no crease finding."""
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    CREASE = {"crease cut across", "bend in the wrong place", "pole on a crease"}
+    for name, b in zoo_outputs.items():
+        low, high = _rebuild(b)
+        assert (high.data.attributes.get("forge_strict") is None) == name.endswith("no plan")
+        rep = _drain(T.find_problems(low, F.Target.for_low(low, high, b["rep"].get("fit_target"))))
+        kinds = {k for sp in rep.spots for k in sp.counts}
+        assert not kinds & CREASE, (name, [sp.counts for sp in rep.spots[:10]])
+        assert all(len(r) <= 44 for r in rep.rows)
+
+
+def test_find_problems_gives_the_same_spots_at_any_scale(zoo_outputs):
+    """The zoo dragon's clean Step 4 output (a face collapsed onto a line, points over the
+    original's sharp creases and between a thin sheet's two sides) and its original scaled
+    together by 0.01 and 100: Find problems lists the same spots, of the same kinds, on the same
+    faces, the ten it shows in the same order."""
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    from mathutils import Matrix
+    b = zoo_outputs["dragon"]
+    out = {}
+    for s in (1.0, 0.01, 100.0):
+        low, high = _rebuild(b)
+        for o in (low, high):
+            o.data.transform(Matrix.Scale(s, 4))
+            o.data.update()
+        ft = dict(b["rep"].get("fit_target") or {})
+        if "x0" in ft:
+            ft["x0"] = float(ft["x0"]) * s
+        rep = _drain(T.find_problems(low, F.Target.for_low(low, high, ft or None)))
+        out[s] = [(tuple(sp.faces), tuple(sorted(sp.counts.items()))) for sp in rep.spots]
+    assert len(out[1.0]) > T.TOP
+    for s in (0.01, 100.0):
+        # every spot, and the ten listed in their order (further down, spots of the same size to
+        # 0.1% may take turns: a sliver's sides carry the coordinates' float noise)
+        diff = next((i for i, (x, y) in enumerate(zip(out[1.0], out[s])) if x != y), None)
+        assert sorted(out[s]) == sorted(out[1.0]) and out[s][:T.TOP] == out[1.0][:T.TOP], \
+            (s, len(out[1.0]), len(out[s]), diff, diff is not None and (out[1.0][diff][1], out[s][diff][1]))
 
 
 def _drain(gen):
