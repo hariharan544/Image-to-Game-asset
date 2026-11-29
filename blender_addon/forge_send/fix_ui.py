@@ -174,8 +174,9 @@ def clear_lines() -> None:
                 bpy.data.curves.remove(cu)
 
 
-def show_line(low, pts, name: str):
-    """A traced crease as a wire line in front of the new mesh (low space points), not
+def show_line(low, pieces, name: str):
+    """A traced crease as a wire line in front of the new mesh (low space points; one piece per
+    crease run - a stretch where the crease fades out between them is not drawn), not
     selectable: Follow crease shows it before anything changes."""
     o = bpy.data.objects.get(name)
     if o is not None:
@@ -185,10 +186,11 @@ def show_line(low, pts, name: str):
             bpy.data.curves.remove(cu)
     cu = bpy.data.curves.new(name, "CURVE")
     cu.dimensions = "3D"
-    sp = cu.splines.new("POLY")
-    sp.points.add(max(0, len(pts) - 1))
-    for q, p in zip(sp.points, pts):
-        q.co = (float(p[0]), float(p[1]), float(p[2]), 1.0)
+    for pts in pieces:
+        sp = cu.splines.new("POLY")
+        sp.points.add(max(0, len(pts) - 1))
+        for q, p in zip(sp.points, pts):
+            q.co = (float(p[0]), float(p[1]), float(p[2]), 1.0)
     o = bpy.data.objects.new(name, cu)
     o.matrix_world = low.matrix_world.copy()
     o.show_in_front = True
@@ -364,9 +366,9 @@ class FORGE_OT_fix(bpy.types.Operator):
         s["crease"] = {"line": line, "other": other, "rows": rows} if line is not None else None
         s["rows"] = [] if line is not None else rows
         if line is not None:
-            show_line(low, line.pts, CREASE)
+            show_line(low, line.pieces(), CREASE)
             if other is not None:
-                show_line(low, other.pts, CREASE_OTHER)
+                show_line(low, other.pieces(), CREASE_OTHER)
 
     def do_crease_use(self, context, st, low):
         self._follow(context, st, low, "line")

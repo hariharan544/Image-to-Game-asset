@@ -14,21 +14,27 @@ none can. This module gives the corner its edge line:
     first snaps to the sharpest point of the original within SNAP x e. The path is smoothed (two
     3-point averages) and resampled every SAMPLE x e. A sample counts as crease where the
     original's normal turns SHARP degrees or more across it (fixkit's sharp crease, 4.3) and its
-    profile across dips or rises more than DEPTH x tol against the chord. A second line (the
+    profile across dips or rises more than DEPTH x tol against the chord. The line runs from its
+    first crease sample to its last (Line.cropped): a click that lay off the crease (no sharp
+    point within SNAP x e) starts the path on the flat beside it, and that stretch is dropped; a
+    run of fewer than MIN_POINTS crease samples counts as none. Where two crease samples in a
+    row lie more than GAP x e apart along the line (the crease fades out between), the stretch
+    between is no crease: the line is shown, measured and followed as its crease runs
+    (Line.runs), and the tools leave the stretch alone. A second line (the
     first line's edges costing OTHER_COST x) is offered as its part more than OTHER_AWAY x e
     from the first (its crossings back to the shared clicks are no crease), when that part's
     share of crease samples is at least OTHER_SHARP of the first's. Mirrored bodies: a click on
     the mirrored side is traced on the kept side and the line reflected back, as Step 4 fitted
     it.
-  - Slide (L4a, move-only): the new mesh's edge path nearest the line (a shortest path, cost =
-    length + PATH_DIST x the distance to the line, within PATH_REACH x e of it); each of its
+  - Slide (L4a, move-only): for each crease run, the new mesh's edge path nearest it (a shortest
+    path, cost = length + PATH_DIST x the distance to the run, within PATH_REACH x e of it); each of its
     points onto the line and back onto its own original, then two rings of neighbours relaxed
     along the surface; each move judged on its own (fixtools._put_back: worst corner, flattest
     corner (FLAT), area; its faces no farther from the original than the chord slack, no deeper
     dig), then the patch bound (G4). No triangles. Its edges on the line are marked forge_crease.
   - Cut (L4b, topology): where the crease turns more than the faces can follow (the chord rule:
     straight edges follow a turn of radius rho within tol only if no longer than
-    sqrt(8 rho tol)), the faces the line crosses are made denser (one level, at most two:
+    sqrt(8 rho tol)), the faces the crease runs cross are made denser (one level, at most two:
     subdivide, n-gons and straight corners triangulated), the new points put on the original
     and relaxed; then the slide; then each edge the line crosses is split where it crosses (an
     end within CUT_END of the crossing is slid onto the line instead) and each face holding two
@@ -55,13 +61,18 @@ none can. This module gives the corner its edge line:
     leave the spot out of the face), each its run's own line (run_line).
   - auto_rungs(chain, base, lines, res): Auto fix's L4a / L4b on fixtools' chain, after L0-L3:
     for each line, its judged part traced again over the original's sharpest edges (with TRIM x e
-    of crease beyond it), the slide, then the cut where the slide leaves it under FOLLOWED.
+    of crease beyond it), the slide, then the cut where the slide leaves it under FOLLOWED. A
+    rung is kept only when it reaches the line's own goal (G7 above) and no finding of any kind
+    covers more faces than before (crease_goal(auto=True)).
   - crease_rows / changed_rows / found_rows / why_not: the plain rows (at most 44 characters).
 
 Principles: sizes are ratios of the local edge (e) or tol, angles in degrees; the original is
 walked in vertex-id order and the new mesh in index order after fixkit.sort_new, ties broken by
-id, so the same clicks give the same line and the same mesh at x0.01, x1 and x100 and under any
-PYTHONHASHSEED.
+id. Two path costs or distances within TIE_E x e of each other are a tie (the float noise of the
+model's scale, never its last bits, would choose otherwise): a shortest path takes, from its end
+back, the lowest-index neighbour within that of the cheapest; a line sample as near to two faces
+(on the edge they share) belongs to both. So the same clicks give the same line and the same
+mesh at x0.01, x1 and x100 and under any PYTHONHASHSEED.
 """
 
 from __future__ import annotations
@@ -83,7 +94,8 @@ FLAT_COST = 9.0        # an edge of the original with no bend costs (1 + this) x
 SHARP_PCT = 99.0       # an edge this sharp (this percentile of the ellipse's dihedrals) or more counts as fully sharp
 SNAP = 0.5             # x e: a click snaps to the sharpest point of the original within this
 SAMPLE = 0.25          # x e: the line is resampled every this
-END_DROP = 0.5         # x e: a traced end lying farther than this from the next smoothed point is dropped
+GAP = 1.1              # x e: crease samples farther apart than this along a line are two runs (the stretch
+                       # between is no crease; just over four sample steps, whatever the line's own step)
 OTHER_COST = 10.0      # the second line: the first line's edges cost this many times more
 OTHER_SHARP = 0.7      # ... offered when at least this sharp as the first (the share of its samples that are crease)
 OTHER_AWAY = 1.0       # ... and more than this x e away from it on average (its part that far from the first)
@@ -103,6 +115,9 @@ TRIM = 2.0             # x e: Auto fix's line runs this far beyond that part (on
 SHARP_CORNER = 30.0    # deg: after the cut, faces with a corner under this are evened out once more
 TIE = 1e-6             # x the line's length: two places on a line this near in distance are a tie (float noise
                        # of float32 coordinates is about 1e-7 of them)
+TIE_E = 1e-3           # x e: two path costs, or a point's distances to two faces, this near are a tie (the float
+                       # noise of float32 coordinates summed along a path is up to about 1e-5 e; a difference
+                       # this small is no difference in shape)
 
 
 # ----------------------------------------------------------------------------- the line
@@ -159,6 +174,35 @@ class Line:
         out.judge, out.near = self.judge.copy(), self.near.copy()
         return out
 
+    def runs(self) -> list:
+        """The line's crease runs, as (start, end) sample indices (end exclusive): from one crease
+        sample to the next while no two in a row lie more than GAP x e apart along the line (the
+        stretch between is no crease). Runs of a single sample left out."""
+        return [(a, b) for a, b in _runs(self.pts, self.crease, self.e) if b - a >= 2]
+
+    def pieces(self) -> list:
+        """The points of each crease run (what the tools follow, and what is shown)."""
+        return [self.pts[a:b] for a, b in self.runs()]
+
+    @property
+    def crease_length(self) -> float:
+        """The length of the crease runs (the stretches between them are no crease)."""
+        return float(sum(np.linalg.norm(np.diff(P, axis=0), axis=1).sum() for P in self.pieces()))
+
+    def cropped(self) -> Line:
+        """The line from its first crease sample to its last: a traced end that is no crease (the
+        stretch from a click off the crease to it) dropped, a run of fewer than MIN_POINTS crease
+        samples counting as no crease. A line with no crease left comes back whole, with none."""
+        c = self.crease.copy()
+        for a, b in _runs(self.pts, c, self.e):
+            if int(c[a:b].sum()) < MIN_POINTS:
+                c[a:b] = False
+        idx = np.flatnonzero(c)
+        if not len(idx):
+            return Line(self.pts, c, self.sharp, self.src, self.e)
+        a, b = int(idx[0]), int(idx[-1]) + 1
+        return Line(self.pts[a:b], c[a:b], self.sharp, self.src, self.e)
+
     def trimmed(self, margin: float | None = None) -> Line:
         """The part of the line (after focus()) where the faces cut across the crease, and
         `margin` x e (TRIM) beyond it each way - Auto fix's line: its edge path starts and ends
@@ -184,6 +228,82 @@ class Line:
     @classmethod
     def from_dict(cls, d: dict) -> Line:
         return cls(np.asarray(d["pts"], np.float64), np.asarray(d["crease"], bool), d["sharp"], d["src"], d["e"])
+
+
+def _runs(P: np.ndarray, crease: np.ndarray, e: float) -> list:
+    """Runs of crease samples along a line (points P), as (start, end) indices, end exclusive:
+    two crease samples in a row more than GAP x e apart along it start a new run."""
+    idx = np.flatnonzero(np.asarray(crease, bool))
+    if not len(idx):
+        return []
+    s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))])
+    brk = np.flatnonzero(np.diff(s[idx]) > GAP * e)
+    first = np.concatenate([[0], brk + 1])
+    last = np.concatenate([brk, [len(idx) - 1]])
+    return [(int(idx[i]), int(idx[j]) + 1) for i, j in zip(first.tolist(), last.tolist())]
+
+
+def _dist_to(P: np.ndarray, pieces: list) -> np.ndarray:
+    """Each point's distance to the nearest of some polylines (inf with none)."""
+    P = np.asarray(P, np.float64).reshape(-1, 3)
+    out = np.full(len(P), np.inf)
+    for R in pieces:
+        A, B = _segments(R)
+        out = np.minimum(out, K._seg_dist(P, A, B))
+    return out
+
+
+def _lowest_near_min(values, keys, floor: float) -> int:
+    """The position of the lowest key among the values within `floor` of their least: a tie
+    to the float noise of the model's scale goes to the lower key, never to the last bits."""
+    values = np.asarray(values, np.float64)
+    near = np.flatnonzero(values <= values.min() + floor)
+    return int(near[np.argmin(np.asarray(keys)[near])])
+
+
+def _shortest(n: int, nbrs, a: int, b: int | None, floor: float) -> tuple:
+    """Shortest paths from node a over a graph (nbrs(u) -> [(v, cost)], symmetric, every cost
+    over `floor`): (dist, reached, back) - back(v) gives the path from a to v ([] when not
+    reached). Dijkstra for the distances
+    (stopping at b when given); each step of a path back to a then goes to the lowest-index
+    neighbour whose distance + cost comes within `floor` of the node's own (two costs that agree
+    to the float noise of the model's scale are a tie), so the path never depends on the last
+    bits of the coordinates or on the order the heap met equal costs."""
+    dist = np.full(n, np.inf)
+    prev = np.full(n, -1, np.int64)
+    done = np.zeros(n, bool)
+    dist[a] = 0.0
+    heap = [(0.0, a)]
+    while heap:
+        d, u = heapq.heappop(heap)
+        if done[u]:
+            continue
+        done[u] = True
+        if u == b:
+            break
+        for v, c in nbrs(u):
+            nd = d + c
+            if nd < dist[v]:
+                dist[v] = nd
+                prev[v] = u
+                heapq.heappush(heap, (nd, v))
+
+    def back(v: int) -> list:
+        if not done[v]:
+            return []
+        out = [v]
+        seen = {v}
+        while out[-1] != a:
+            w = out[-1]
+            cand = [u for u, c in nbrs(w) if done[u] and u not in seen and dist[u] + c <= dist[w] + floor]
+            # (a degenerate graph - two points on the same spot - may leave none: the heap's own)
+            u = min(cand) if cand else int(prev[w])
+            if u < 0 or u in seen:
+                return []
+            out.append(u)
+            seen.add(u)
+        return out[::-1]
+    return dist, done, back
 
 
 def _turn_radius(P: np.ndarray, e: float) -> np.ndarray:
@@ -284,53 +404,39 @@ class _Graph:
     def cost(self) -> np.ndarray:
         return self.length * (1.0 + FLAT_COST * (1.0 - self.sharpness(np.arange(len(self.edges)))))
 
-    def snap(self, p: np.ndarray, radius: float) -> int:
-        """The sharpest vertex within radius of p (ties: the nearer, then the lower id); the
-        nearest vertex when none is that near."""
+    def snap(self, p: np.ndarray, radius: float, floor: float) -> int:
+        """The sharpest vertex within radius of p (ties: the nearer - to `floor` -, then the
+        lower id); the nearest vertex when none is that near."""
         d = np.linalg.norm(self.co - p, axis=1)
         near = np.flatnonzero(d <= radius)
         if not len(near):
-            return int(np.argmin(d))
-        best = np.lexsort((self.ids[near], d[near], -np.round(self.vsharp[near] / K.ANGLE_RES)))
-        return int(near[best[0]])
+            return int(_lowest_near_min(d, self.ids, floor))
+        cls = np.round(self.vsharp[near] / K.ANGLE_RES)
+        near = near[cls == cls.max()]
+        return int(near[_lowest_near_min(d[near], self.ids[near], floor)])
 
-    def path(self, a: int, b: int, cost: np.ndarray) -> tuple:
+    def path(self, a: int, b: int, cost: np.ndarray, floor: float) -> tuple:
         """The cheapest path a -> b: (vertex list, edge list), or ([], []) when there is none.
-        Ties go to the lower local index (the original's vertex order)."""
-        n = len(self.ids)
-        dist = np.full(n, np.inf)
-        prev_v = np.full(n, -1, np.int64)
-        prev_e = np.full(n, -1, np.int64)
-        dist[a] = 0.0
-        heap = [(0.0, a)]
-        done = np.zeros(n, bool)
-        while heap:
-            d, u = heapq.heappop(heap)
-            if done[u]:
-                continue
-            done[u] = True
-            if u == b:
-                break
+        Costs within `floor` are a tie, going to the lower local index (the original's vertex
+        order)."""
+        def nbrs(u):
             s, t = self.adj_s[u], self.adj_s[u + 1]
-            for v, ei in zip(self.adj_v[s:t].tolist(), self.adj_e[s:t].tolist()):
-                nd = d + float(cost[ei])
-                if nd < dist[v] or (nd == dist[v] and u < prev_v[v]):
-                    dist[v] = nd
-                    prev_v[v] = u
-                    prev_e[v] = ei
-                    heapq.heappush(heap, (nd, v))
-        if not done[b]:
+            return zip(self.adj_v[s:t].tolist(), cost[self.adj_e[s:t]].tolist())
+        _dist, _done, back = _shortest(len(self.ids), lambda u: list(nbrs(u)), a, b, floor)
+        vs = back(b)
+        if len(vs) < 2:
             return [], []
-        vs, es = [b], []
-        while vs[-1] != a:
-            es.append(int(prev_e[vs[-1]]))
-            vs.append(int(prev_v[vs[-1]]))
-        return vs[::-1], es[::-1]
+        es = []
+        for u, v in zip(vs, vs[1:]):
+            s, t = self.adj_s[u], self.adj_s[u + 1]
+            k = int(np.flatnonzero(self.adj_v[s:t] == v)[0])
+            es.append(int(self.adj_e[s + k]))
+        return vs, es
 
 
-def _smooth_resample(P: np.ndarray, step: float, drop: float) -> np.ndarray:
-    """Two 3-point averages (the ends kept), an end farther than `drop` from the next smoothed
-    point dropped, then points every `step` along it (both ends kept)."""
+def _smooth_resample(P: np.ndarray, step: float) -> np.ndarray:
+    """Two 3-point averages (the ends kept), then points every `step` along it (both ends
+    kept). (A traced end that is no crease is dropped afterwards, by the crease test: Line.cropped.)"""
     P = np.asarray(P, np.float64)
     for _r in range(2):
         if len(P) < 3:
@@ -338,10 +444,6 @@ def _smooth_resample(P: np.ndarray, step: float, drop: float) -> np.ndarray:
         Q = P.copy()
         Q[1:-1] = (P[:-2] + P[1:-1] + P[2:]) / 3.0
         P = Q
-    while len(P) > 2 and np.linalg.norm(P[0] - P[1]) > drop:
-        P = P[1:]
-    while len(P) > 2 and np.linalg.norm(P[-1] - P[-2]) > drop:
-        P = P[:-1]
     seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
     s = np.concatenate([[0.0], np.cumsum(seg)])
     L = float(s[-1])
@@ -363,8 +465,15 @@ def _query(target: K.Target, a, b, src: int) -> tuple:
     return Ph, target._key(src), bool(flip[0])
 
 
+def _edge_keys(pairs) -> np.ndarray:
+    """One int per edge of the original, from its two vertex ids (the lower first)."""
+    p = np.sort(np.asarray(pairs, np.int64).reshape(-1, 2), axis=1)
+    return (p[:, 0] << 32) + p[:, 1]
+
+
 def _trace_one(target, a, b, e, src, avoid=None) -> tuple:
-    """(line points low space, mean sharpness, graph, path edges) of the cheapest path, or None."""
+    """(line points low space, mean sharpness, graph, the path's edges as the original's vertex
+    id pairs) of the cheapest path, or None. avoid: id pairs of edges that cost OTHER_COST x."""
     Ph, key, flip = _query(target, a, b, src)
     sc = target._dist_scale()
     eh = e / sc
@@ -375,18 +484,19 @@ def _trace_one(target, a, b, e, src, avoid=None) -> tuple:
     cost = g.cost()
     if avoid is not None and len(avoid):
         cost = cost.copy()
-        cost[avoid] *= OTHER_COST
-    va, vb = g.snap(A, SNAP * eh), g.snap(B, SNAP * eh)
+        cost[np.isin(_edge_keys(g.ids[g.edges]), _edge_keys(avoid))] *= OTHER_COST
+    floor = TIE_E * eh
+    va, vb = g.snap(A, SNAP * eh, floor), g.snap(B, SNAP * eh, floor)
     if va == vb:
         return None
-    vs, es = g.path(va, vb, cost)
+    vs, es = g.path(va, vb, cost, floor)
     if len(vs) < 2:
         return None
     sharp = float((g.sharpness(np.asarray(es)) * g.length[es]).sum() / max(g.length[es].sum(), 1e-300))
-    P = _smooth_resample(g.co[vs], SAMPLE * eh, END_DROP * eh)
+    P = _smooth_resample(g.co[vs], SAMPLE * eh)
     if flip:
         P = target.reflect(P)
-    return target.to_low(P), sharp, g, es
+    return target.to_low(P), sharp, g, g.ids[g.edges[np.asarray(es, np.int64)]]
 
 
 def _crease_samples(target: K.Target, P: np.ndarray, src: int, e: float, tol: float) -> np.ndarray:
@@ -419,13 +529,26 @@ def _crease_samples(target: K.Target, P: np.ndarray, src: int, e: float, tol: fl
 def trace(target: K.Target, a, b, e: float, src: int, tol: float) -> tuple:
     """The crease between two clicks a, b (low space) on the original of fit source `src`, at the
     local edge e: (Line or None, the other Line or None). See the module's notes."""
-    first = _trace_one(target, np.asarray(a, np.float64), np.asarray(b, np.float64), e, src)
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    first = _trace_one(target, a, b, e, src)
     if first is None:
         return None, None
     P, sharp, g, es = first
-    line = Line(P, _crease_samples(target, P, src, e, tol), sharp, src, e)
+    # (its ends that are no crease - from a click that lay off the crease to it - dropped)
+    line = Line(P, _crease_samples(target, P, src, e, tol), sharp, src, e).cropped()
+    if len(line.pts) < len(P) and int(line.crease.sum()) >= MIN_POINTS:
+        # (a click off the crease: traced again between the two ends of its crease, which lie on
+        # it - so the line neither ends in the hook where the path from the click turned onto
+        # the crease, nor depends on how far off the click was)
+        again = _trace_one(target, line.pts[0], line.pts[-1], e, src)
+        if again is not None:
+            P2, sharp2, _g2, es2 = again
+            line2 = Line(P2, _crease_samples(target, P2, src, e, tol), sharp2, src, e).cropped()
+            if int(line2.crease.sum()) >= MIN_POINTS:
+                P, es, line = P2, es2, line2
+                a, b = line.pts[0], line.pts[-1]
     other = None
-    second = _trace_one(target, np.asarray(a, np.float64), np.asarray(b, np.float64), e, src, avoid=np.asarray(es))
+    second = _trace_one(target, a, b, e, src, avoid=np.asarray(es))
     if second is not None and len(P) > 1:
         # (the second path leaves the clicks with the first and crosses over to its own crease:
         # the other line is its part more than OTHER_AWAY x e from the first, from its first
@@ -439,7 +562,9 @@ def trace(target: K.Target, a, b, e: float, src: int, tol: float) -> tuple:
             share0 = float(line.crease.mean()) if len(line.crease) else 0.0
             away = float(np.mean(K._seg_dist(Q, P[:-1], P[1:])))
             if float(cq.mean()) >= OTHER_SHARP * share0 and away > OTHER_AWAY * e:
-                other = Line(Q, cq, float(cq.mean()), src, e)
+                other = Line(Q, cq, float(cq.mean()), src, e).cropped()
+                if int(other.crease.sum()) < MIN_POINTS:
+                    other = None
     return line, other
 
 
@@ -620,13 +745,14 @@ def _onto(target: K.Target, z: _Zone, Q: np.ndarray, idx) -> np.ndarray:
 def _relax_some(z: _Zone, target: K.Target, P: np.ndarray, which: np.ndarray, rounds: int,
                 line: Line | None = None) -> np.ndarray:
     """Smooth on surface's relax (fixtools._relax: crease points slide along their crease only)
-    on some of the zone's movable points, each round back onto the original. A point on the line
-    (within tol of it) that is not on a crease edge stays where it is: a relax never takes a
-    point off the crease (one on a crease edge slides along it)."""
+    on some of the zone's movable points, each round back onto the original. A point on a crease
+    run of the line (within tol of it) that is not on a crease edge stays where it is: a relax
+    never takes a point off the crease (one on a crease edge slides along it)."""
     keep = z.inner
-    if line is not None and len(line.pts) > 1:
+    pieces = line.pieces() if line is not None else []
+    if pieces:
         free = np.array([len(c) == 0 for c in z.crease_nb], bool)
-        which = which & ~((K._seg_dist(P, line.pts[:-1], line.pts[1:]) <= z.tol) & free)
+        which = which & ~((_dist_to(P, pieces) <= z.tol) & free)
     z.inner = keep & which
     try:
         for _r in range(rounds):
@@ -649,10 +775,12 @@ def _rings(z: _Zone, seeds, n: int) -> np.ndarray:
 
 
 def _path(z: _Zone, line_pts: np.ndarray, P: np.ndarray) -> list:
-    """The zone's edge path nearest the line, between the points nearest its two ends."""
+    """The zone's edge path nearest a crease run, between the points nearest its two ends (ties
+    within TIE_E x e to the lower index, at the ends and along the path)."""
     A, B = _segments(line_pts)
     dist = K._seg_dist(P, A, B)
     reach = PATH_REACH * z.e
+    floor = TIE_E * z.e
     E = z.edges()
     if not len(E):
         return []
@@ -665,8 +793,8 @@ def _path(z: _Zone, line_pts: np.ndarray, P: np.ndarray) -> list:
     used = np.unique(E)
     d0 = np.linalg.norm(P[used] - line_pts[0], axis=1)
     d1 = np.linalg.norm(P[used] - line_pts[-1], axis=1)
-    a = int(used[np.lexsort((used, d0))[0]])
-    b = int(used[np.lexsort((used, d1))[0]])
+    a = int(used[_lowest_near_min(d0, used, floor)])
+    b = int(used[_lowest_near_min(d1, used, floor)])
     if a == b:
         return []
     n = len(P)
@@ -674,30 +802,8 @@ def _path(z: _Zone, line_pts: np.ndarray, P: np.ndarray) -> list:
     for (u, v), c in zip(E.tolist(), cost.tolist()):
         adj[u].append((v, c))
         adj[v].append((u, c))
-    dist_ = np.full(n, np.inf)
-    prev = np.full(n, -1, np.int64)
-    dist_[a] = 0.0
-    heap = [(0.0, a)]
-    done = np.zeros(n, bool)
-    while heap:
-        d, u = heapq.heappop(heap)
-        if done[u]:
-            continue
-        done[u] = True
-        if u == b:
-            break
-        for v, c in sorted(adj[u]):
-            nd = d + c
-            if nd < dist_[v] or (nd == dist_[v] and u < prev[v]):
-                dist_[v] = nd
-                prev[v] = u
-                heapq.heappush(heap, (nd, v))
-    if not done[b]:
-        return []
-    out = [b]
-    while out[-1] != a:
-        out.append(int(prev[out[-1]]))
-    return out[::-1]
+    _dist, _done, back = _shortest(n, lambda u: adj[u], a, b, floor)
+    return back(b)
 
 
 def _mark(bm, z: _Zone, P: np.ndarray, pairs, line_pts: np.ndarray, tol: float) -> int:
@@ -726,23 +832,27 @@ def slide(bm, patch: K.Patch, target: K.Target, line: Line, base=None, size=None
     P0 = z.P0
     pts = line.points
     f0 = followed(P0, z.faces, pts, tol)
-    path = _path(z, line.pts, P0)
-    info = {"followed": (f0, f0), "moved": 0, "put_back": 0, "path": len(path)}
-    if len(path) < 2:
+    # (each crease run its own path: a stretch of the line that is no crease is left alone)
+    paths = [(p, R) for p, R in ((_path(z, R, P0), R) for R in line.pieces()) if len(p) >= 2]
+    info = {"followed": (f0, f0), "moved": 0, "put_back": 0, "path": sum(len(p) for p, _R in paths)}
+    if not paths:
         return info
     P1 = P0.copy()
-    mov = [j for j in path if z.inner[j]]
-    if mov:
-        Q, _s = _nearest_on_line(P0[mov], line.pts)
-        P1[mov] = _onto(target, z, Q, mov)
-    ring = _rings(z, path, 2) & ~np.isin(np.arange(len(P0)), path)
+    on: list = []
+    for path, R in paths:
+        mov = [j for j in path if z.inner[j]]
+        if mov:
+            Q, _s = _nearest_on_line(P0[mov], R)
+            P1[mov] = _onto(target, z, Q, mov)
+        on += path
+    ring = _rings(z, on, 2) & ~np.isin(np.arange(len(P0)), on)
     P1 = _relax_some(z, target, P1, ring, RING_ROUNDS, line)
     cur, back = T._put_back(z, target, P0, P1, _rule_follow)
     cur, back2 = T._bound(z, target, P0, cur, base)
     info["moved"] = z.write(cur)
     info["put_back"] = back + back2
     info["followed"] = (f0, followed(cur, z.faces, pts, tol))
-    info["marked"] = _mark(bm, z, cur, list(zip(path, path[1:])), line.pts, tol)
+    info["marked"] = sum(_mark(bm, z, cur, list(zip(path, path[1:])), R, tol) for path, R in paths)
     return info
 
 
@@ -759,18 +869,22 @@ def _crease_layer(bm):
 
 
 def crease_goal(tool, auto: bool = False) -> K.Goal:
-    """G7 for Follow crease (6.3, 4): the line's crease points within tol of an edge reach FOLLOWED
-    or rise by FOLLOWED_GAIN, no more bends in the wrong place along the line, no dent, bump or fold
-    added (G3 and G5 hold them too). With auto (Auto fix's L4a / L4b): Auto's own goal - a finding
-    resolved, none added - or, none added, the line's goal."""
-    base_auto = K.Goal("auto")
-
+    """G7 for Follow crease (6.3, 4) and for Auto fix's crease rungs (L4a / L4b, 5): the line's
+    crease points within tol of an edge reach FOLLOWED or rise by FOLLOWED_GAIN, no more bends
+    in the wrong place along the line, no dent, bump or fold added (G3 and G5 hold them too).
+    With auto, also no finding of any kind on more faces than before (fixkit.face_counts: two
+    spots merging into one bigger spot is no finding resolved). A crease rung is kept only for
+    the crease it gives an edge line - Auto's own goal (a finding resolved, by its count) is not
+    enough: it would keep a slide that follows the crease no better."""
     def check(before, after, m):
-        cb, ca = K.counts(before), K.counts(after)
-        if auto and base_auto.reached(before, after, m):
-            return True
-        if any(ca[k] > cb[k] for k in ("dent", "bump", "fold") + ((K.KINDS) if auto else ())):
-            return False
+        if auto:
+            fb, fa = K.face_counts(before), K.face_counts(after)
+            if any(fa[k] > fb[k] for k in K.KINDS):
+                return False
+        else:
+            cb, ca = K.counts(before), K.counts(after)
+            if any(ca[k] > cb[k] for k in ("dent", "bump", "fold")):
+                return False
         f0, f1 = tool.info.get("followed", (0.0, 0.0))
         b0, b1 = tool.info.get("bends", (0, 0))
         return b1 <= b0 and f1 > f0 + 1e-9 and (f1 >= FOLLOWED - 1e-9 or f1 >= f0 + FOLLOWED_GAIN - 1e-9)
@@ -805,22 +919,41 @@ class Slide(T.Tool):
 # ----------------------------------------------------------------------------- cut mode
 
 def _dense(line: Line, step: float) -> tuple:
-    """The line resampled every `step`, with each new sample's turn radius (the nearest sample's)."""
-    P = line.pts
-    seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
-    s = np.concatenate([[0.0], np.cumsum(seg)])
-    if s[-1] <= 0:
-        return P.copy(), line.rho.copy()
-    t = np.linspace(0.0, s[-1], max(2, int(math.ceil(s[-1] / step)) + 1))
-    Q = np.column_stack([np.interp(t, s, P[:, k]) for k in range(3)])
-    j = np.clip(np.searchsorted(s, t), 0, len(P) - 1)
-    jm = np.clip(j - 1, 0, len(P) - 1)
-    near = np.where(np.abs(s[jm] - t) < np.abs(s[j] - t), jm, j)
-    return Q, line.rho[near]
+    """The line's crease runs resampled every `step` (the stretches between them left out),
+    with each new sample's turn radius (the nearest sample's)."""
+    QQ, RR = [np.zeros((0, 3))], [np.zeros(0)]
+    for a, b in line.runs():
+        P, rho = line.pts[a:b], line.rho[a:b]
+        seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+        s = np.concatenate([[0.0], np.cumsum(seg)])
+        if s[-1] <= 0:
+            QQ.append(P.copy())
+            RR.append(rho.copy())
+            continue
+        t = np.linspace(0.0, s[-1], max(2, int(math.ceil(s[-1] / step)) + 1))
+        QQ.append(np.column_stack([np.interp(t, s, P[:, k]) for k in range(3)]))
+        j = np.clip(np.searchsorted(s, t), 0, len(P) - 1)
+        jm = np.clip(j - 1, 0, len(P) - 1)
+        RR.append(rho[np.where(np.abs(s[jm] - t) < np.abs(s[j] - t), jm, j)])
+    return np.vstack(QQ), np.concatenate(RR)
+
+
+def _nearest_faces(tree, q, reach: float, floor: float) -> list:
+    """Every face of a BVH tree as near to q as the nearest one (to `floor`), within reach: a
+    point on the edge two faces share belongs to both - the float noise of the model's scale
+    never picks one of them."""
+    from mathutils import Vector
+    v = Vector(q)
+    h = tree.find_nearest(v, reach)
+    if h[0] is None:
+        return []
+    return sorted({int(h[2])} | {int(x[2]) for x in tree.find_nearest_range(v, h[3] + floor)})
 
 
 def _faces_crossed(z: _Zone, line: Line) -> dict:
-    """The zone's faces the line runs through (local index -> the tightest turn radius there)."""
+    """The zone's faces the line's crease runs go through (local index -> the tightest turn
+    radius there); a sample as near to two faces as to one (on their shared edge) counts for
+    both (TIE_E x e)."""
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
     out: dict = {}
@@ -829,9 +962,7 @@ def _faces_crossed(z: _Zone, line: Line) -> dict:
     tree = BVHTree.FromPolygons([Vector(p) for p in z.P0.tolist()], z.faces)
     Q, rho = _dense(line, z.e / 16.0)
     for q, r in zip(Q.tolist(), rho.tolist()):
-        h = tree.find_nearest(Vector(q), 0.5 * z.e)
-        if h[0] is not None:
-            f = int(h[2])
+        for f in _nearest_faces(tree, q, 0.5 * z.e, TIE_E * z.e):
             out[f] = min(out.get(f, math.inf), r)
     return out
 
@@ -921,19 +1052,19 @@ def _sides(z: _Zone, P: np.ndarray, line_pts: np.ndarray, N: np.ndarray | None =
     return side, s, inside
 
 
-def _cut(bm, patch, target, line: Line, base, size: float, places: dict) -> dict:
-    """Straight chords along the line: each inner edge of the zone the line crosses split where it
-    crosses (an end within CUT_END of the crossing slid onto the line instead, when its faces keep
-    their shape), the new point onto the line and its original; then every two crease points next
-    to each other along the line that share a face joined by one straight edge (density.cut_between,
-    carve's own join). Returns {'split', 'slid', 'joined'}."""
+def _cut(bm, patch, target, R: np.ndarray, base, size: float, places: dict, e: float) -> dict:
+    """Straight chords along one crease run (points R, local edge e): each inner edge of the zone
+    it crosses split where it crosses (an end within CUT_END of the crossing slid onto the run
+    instead, when its faces keep their shape), the new point onto the run and its original; then
+    every two crease points next to each other along the run that share a face joined by one
+    straight edge (density.cut_between, carve's own join). Returns {'split', 'slid', 'joined'}."""
     tol = K.TOL_REL * size
-    z = _Zone(bm, patch, patch.e_loc or line.e, tol, size)
+    z = _Zone(bm, patch, e, tol, size)
     P = z.P0.copy()
-    A, B = _segments(line.pts)
+    A, B = _segments(R)
     dist = K._seg_dist(P, A, B)
     NZ = z.normals(P)
-    side, s, inside = _sides(z, P, line.pts, NZ)
+    side, s, inside = _sides(z, P, R, NZ)
     on = dist <= tol
     zone = set(z.bmfaces)
     near = dist <= 1.5 * z.e
@@ -948,14 +1079,14 @@ def _cut(bm, patch, target, line: Line, base, size: float, places: dict) -> dict
         # (one normal for the whole edge, so its two ends and every point between are judged alike)
         nab = NZ[a] + NZ[b]
         nab = (nab / max(float(np.linalg.norm(nab)), 1e-300))[None]
-        ga = _sides(z, P[[a]], line.pts, nab)[0][0]
-        gb = _sides(z, P[[b]], line.pts, nab)[0][0]
+        ga = _sides(z, P[[a]], R, nab)[0][0]
+        gb = _sides(z, P[[b]], R, nab)[0][0]
         if ga * gb >= 0:
             continue
         for _i in range(40):
             mid = 0.5 * (lo + hi)
             q = P[a] + (P[b] - P[a]) * mid
-            sm = _sides(z, q[None], line.pts, nab)[0][0]
+            sm = _sides(z, q[None], R, nab)[0][0]
             if (sm < 0) == (ga < 0):
                 lo = mid
             else:
@@ -968,7 +1099,7 @@ def _cut(bm, patch, target, line: Line, base, size: float, places: dict) -> dict
         for v, tt in ((a, t), (b, 1.0 - t)):
             if tt < CUT_END and z.inner[v] and v not in ends:
                 Q = P.copy()
-                q, _sv = _nearest_on_line(P[[v]], line.pts)
+                q, _sv = _nearest_on_line(P[[v]], R)
                 Q[v] = _onto(target, z, q, [v])[0]
                 if T._shape_ok(z, Q, z.vfaces[v], orig):
                     P = Q
@@ -984,7 +1115,7 @@ def _cut(bm, patch, target, line: Line, base, size: float, places: dict) -> dict
         if ed is None:
             continue
         q = P[a] + (P[b] - P[a]) * t
-        qq, _sq = _nearest_on_line(q[None], line.pts)
+        qq, _sq = _nearest_on_line(q[None], R)
         todo.append((ed, z.bmverts[a], t, qq[0], int(z.fit[a])))
     lay_fit = bm.verts.layers.int.get(K.FIT_ATTR)
     made = []
@@ -1007,7 +1138,7 @@ def _cut(bm, patch, target, line: Line, base, size: float, places: dict) -> dict
     if not pts:
         return {"split": 0, "slid": slid, "joined": 0}
     Pc = np.array([v.co[:] for v in pts], np.float64)
-    _q, sc = _nearest_on_line(Pc, line.pts)
+    _q, sc = _nearest_on_line(Pc, R)
     order = np.lexsort((Pc[:, 2], Pc[:, 1], Pc[:, 0], sc))
     pairs = [(pts[order[i]], pts[order[i + 1]]) for i in range(len(order) - 1)]
     fl = _fid(bm)
@@ -1042,11 +1173,18 @@ class Cut(T.Tool):
         fol0 = followed(z0.P0, z0.faces, line.points, tol)
         # (the zone's edges that already lie on the line are its crease edges from the start: the
         # relaxes below slide their points along it, never off it)
-        _mark(bm, z0, z0.P0, [tuple(x) for x in z0.edges().tolist()], line.pts, tol)
+        pieces = line.pieces()
+        for R in pieces:
+            _mark(bm, z0, z0.P0, [tuple(x) for x in z0.edges().tolist()], R, tol)
         split = _denser(bm, patch, target, line, self.base, size, places)
         sl = slide(bm, patch, target, line, self.base, size)
         K.sort_new(bm, places)
-        cut = _cut(bm, patch, target, line, self.base, size, places)
+        # (each crease run cut on its own: a stretch of the line that is no crease is left alone)
+        cut = {"split": 0, "slid": 0, "joined": 0}
+        for R in pieces:
+            for k, n in _cut(bm, patch, target, R, self.base, size, places, e).items():
+                cut[k] += n
+            K.sort_new(bm, places)
         z = _Zone(bm, patch, e, tol, size)
         tri = [f for f in z.bmfaces if len(f.verts) > 4]
         if tri:
@@ -1112,37 +1250,31 @@ def _run_graph(edge_pairs: np.ndarray, idx) -> dict:
     return adj
 
 
-def _walk(co: np.ndarray, adj: dict, s: int) -> tuple:
-    """Shortest paths along a run from point s: (distance, previous point) per point reached."""
-    dist = {s: 0.0}
-    prev = {s: -1}
-    heap = [(0.0, s)]
-    while heap:
-        d, u = heapq.heappop(heap)
-        if d > dist[u]:
-            continue
-        for w in sorted(adj[u]):
-            nd = d + float(np.linalg.norm(co[u] - co[w]))
-            if nd < dist.get(w, math.inf) - 1e-300 or (nd == dist.get(w) and u < prev[w]):
-                dist[w] = nd
-                prev[w] = u
-                heapq.heappush(heap, (nd, w))
-    return dist, prev
+def _walk(co: np.ndarray, adj: dict, s: int, floor: float) -> tuple:
+    """Shortest paths along a run from point s: (distance per point reached, back(v): the path
+    from s to v), ties within `floor` to the lower index (_shortest)."""
+    n = len(co)
+
+    def nbrs(u):
+        return [(w, float(np.linalg.norm(co[u] - co[w]))) for w in sorted(adj[u])]
+    dist, done, back = _shortest(n, nbrs, s, None, floor)
+    return {int(i): float(dist[i]) for i in np.flatnonzero(done)}, back
 
 
-def _ends(co: np.ndarray, edge_pairs: np.ndarray, idx) -> tuple:
+def _ends(co: np.ndarray, edge_pairs: np.ndarray, idx, floor: float = 0.0) -> tuple:
     """The two ends of a run of crease points (indices idx into co; points next to each other
     share a vertex of the original, edge_pairs): the two points farthest apart along the run (a
-    shortest-path diameter, ties to the lower index), so a crease that turns (a corner, a U)
-    still gives its own two ends."""
+    shortest-path diameter; distances within `floor` a tie, to the lower index), so a crease that
+    turns (a corner, a U) still gives its own two ends."""
     idx = [int(i) for i in idx]
     if len(idx) < 2:
         return (idx[0], idx[0]) if idx else (None, None)
     adj = _run_graph(edge_pairs, idx)
 
     def far(s):
-        dist, _prev = _walk(co, adj, s)
-        return max(sorted(dist), key=lambda i: (dist[i], -i))
+        dist, _back = _walk(co, adj, s, floor)
+        keys = sorted(dist)
+        return keys[_lowest_near_min([-dist[i] for i in keys], keys, floor)]
     a = far(min(idx))
     b = far(a)
     return (a, b) if a <= b else (b, a)
@@ -1154,19 +1286,18 @@ def run_line(target: K.Target, cp: dict, idx, e: float, src: int, tol: float) ->
     order along the run between its two ends (the shortest path along it), smoothed and
     resampled as a traced line is, its samples judged as crease by the same test."""
     idx = [int(i) for i in idx]
-    a, b = _ends(cp["co"], cp["edge"], idx)
+    floor = TIE_E * e
+    a, b = _ends(cp["co"], cp["edge"], idx, floor)
     if a is None or a == b:
         return None
-    _dist, prev = _walk(cp["co"], _run_graph(cp["edge"], idx), a)
-    if b not in prev:
+    _dist, back = _walk(cp["co"], _run_graph(cp["edge"], idx), a, floor)
+    path = back(b)
+    if len(path) < 2:
         return None
-    path = [b]
-    while prev[path[-1]] != -1:
-        path.append(prev[path[-1]])
-    P = _smooth_resample(cp["co"][path[::-1]], SAMPLE * e, END_DROP * e)
+    P = _smooth_resample(cp["co"][path], SAMPLE * e)
     if len(P) < 2:
         return None
-    return Line(P, _crease_samples(target, P, src, e, tol), 1.0, src, e)
+    return Line(P, _crease_samples(target, P, src, e, tol), 1.0, src, e).cropped()
 
 
 def crease_runs(geo: K.Geo, faces, target: K.Target, e: float) -> tuple:
@@ -1201,7 +1332,7 @@ def clicks_of(geo: K.Geo, patch: K.Patch, target: K.Target, e: float):
     if not full:
         return None
     best = max(full, key=lambda c: (int(lines["off"][c].sum()), K._extent(cp["co"][c]), -min(c)))
-    i, j = _ends(cp["co"], cp["edge"], best)
+    i, j = _ends(cp["co"], cp["edge"], best, TIE_E * e)
     if i is None or i == j:
         return None
     return cp["co"][i].copy(), cp["co"][j].copy()
@@ -1246,11 +1377,11 @@ def _same(a: Line, b: Line, e: float) -> bool:
 
 def line_patch(geo: K.Geo, line: Line, e: float, part_word: str = "the body") -> K.Patch | None:
     """Follow crease's patch for a line: the faces whose middle lies within FOLLOW_REACH x e of
-    it, grown by one ring (fixkit.patches: made, kept and unrecorded faces left out; the size
-    cap). The island holding most of them; None when the line runs over no face."""
+    its crease runs, grown by one ring (fixkit.patches: made, kept and unrecorded faces left
+    out; the size cap). The island holding most of them; None when the line runs over no face."""
     if len(line.pts) < 2 or not len(geo.faces):
         return None
-    d = K._seg_dist(geo.centres, line.pts[:-1], line.pts[1:])
+    d = _dist_to(geo.centres, line.pieces() or [line.pts])
     seeds = np.flatnonzero(d <= FOLLOW_REACH * e).tolist()
     if not seeds:
         return None
@@ -1294,9 +1425,9 @@ def found_rows(line: Line | None, other: Line | None) -> list:
     """The rows under Follow crease once a line is traced (each at most 44 characters)."""
     if line is None:
         return K.wrap("No crease found between those points.") + K.wrap("Click closer to it, or select across it.")
-    rows = K.wrap(f"Crease found: {_mm_len(line.length)} long (orange).")
+    rows = K.wrap(f"Crease found: {_mm_len(line.crease_length)} long (orange).")
     if other is not None:
-        rows += K.wrap(f"Another one: {_mm_len(other.length)} long (blue).")
+        rows += K.wrap(f"Another one: {_mm_len(other.crease_length)} long (blue).")
     return rows
 
 
@@ -1342,10 +1473,10 @@ def needs_cut(geo: K.Geo, faces, line: Line) -> bool:
     Q, rho = _dense(line, line.e / 16.0)
     sides = np.maximum.reduceat(geo.sides, geo.ls) if len(geo.ls) else np.zeros(0)
     for q, r in zip(Q.tolist(), rho.tolist()):
-        h = tree.find_nearest(Vector(q), 0.5 * line.e)
-        if h[0] is None or not np.isfinite(r):
+        if not np.isfinite(r):
             continue
-        if float(sides[fs[int(h[2])]]) > float(chord_limit(r, geo.tol)):
+        lim = float(chord_limit(r, geo.tol))
+        if any(float(sides[fs[f]]) > lim for f in _nearest_faces(tree, q, 0.5 * line.e, TIE_E * line.e)):
             return True
     return False
 
@@ -1533,13 +1664,14 @@ def _judged_line(target: K.Target, geo: K.Geo, faces, line: Line) -> Line | None
     traces it between two clicks - over the original's sharpest edges, so where the run is a
     band of sharp edges (a groove's floor and its rims) the line keeps to the sharpest; the
     run's own line when the trace finds no crease there."""
-    part = line.trimmed()
-    if len(part.pts) < 2:
+    part = line.trimmed().cropped()
+    if len(part.pts) < 2 or int(part.crease.sum()) < MIN_POINTS:
         return None
     traced, _other = trace(target, part.pts[0], part.pts[-1], line.e, line.src, geo.tol)
     if traced is not None and int(traced.crease.sum()) >= MIN_POINTS:
         traced.focus(geo, faces)
         return traced
+    part.focus(geo, faces)
     return part
 
 
@@ -1549,9 +1681,9 @@ def auto_rungs(chain, base, lines: list, res) -> dict:
     an edge): L4a, the slide (move-only, no triangles); then L4b, the cut, where the crease is
     still under FOLLOWED followed (the design also asks that the faces it crosses be longer than
     the chord rule allows for its turn: here that rule decides where the cut makes them denser
-    first, and needs_cut is logged as 'chord'). Each through the gate with Auto's goal (a finding resolved, none
-    added) or the line's own (crease_goal). Returns {'accepted', 'followed': (before, after)
-    over all the lines' crease points, 'modes': the rungs accepted}."""
+    first, and needs_cut is logged as 'chord'). Each through the gate with the line's own goal
+    and no finding on more faces (crease_goal(auto=True)). Returns {'accepted', 'followed':
+    (before, after) over all the lines' crease points, 'modes': the rungs accepted}."""
     out = {"accepted": False, "followed": (1.0, 1.0), "modes": [], "lines": len(lines)}
     if not lines:
         return out

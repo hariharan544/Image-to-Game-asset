@@ -1017,7 +1017,8 @@ def _result_rows(res: IslandResult, before: list, after: list, off: tuple, chang
     and after; how many faces changed."""
     cb, ca = K.counts(before), K.counts(after)
     gone = [(k, cb[k] - ca[k]) for k in K.KINDS if cb[k] > ca[k]]
-    if crease and crease.get("accepted"):
+    if crease and crease.get("accepted") and crease["followed"][1] > crease["followed"][0] + 1e-9:
+        # (a crease the rungs gave an edge line: the headline says how much more of it is followed)
         from . import fixcrease as FC
         f0, f1 = crease["followed"]
         rows = FC.crease_rows(place, f0, f1)
