@@ -819,3 +819,118 @@ def test_fix_box_both_sides_only_on_a_mirrored_body_and_find_stops():
         assert K.mesh_hash(low) == h0 and "Stopped" in st.error
     finally:
         F.unregister()
+
+
+class _Layout:
+    """A layout that records what draw() puts in it: each operator button with its text, tool and
+    whether it can be pressed (every enclosing row enabled)."""
+
+    def __init__(self, parent=None):
+        self.enabled = True
+        self.scale_y = 1.0
+        self.parent = parent
+        self.buttons = parent.buttons if parent is not None else []
+        self.labels = parent.labels if parent is not None else []
+
+    def _on(self):
+        return self.enabled and (self.parent is None or self.parent._on())
+
+    def row(self, align=False):
+        return _Layout(self)
+
+    column = box = row
+
+    def label(self, text="", icon=""):
+        self.labels.append(text)
+
+    def prop(self, *a, **k):
+        pass
+
+    def operator(self, op, text="", icon="", depress=False):
+        from types import SimpleNamespace
+        props = SimpleNamespace(tool="", kept="", action="")
+        self.buttons.append((text, props, self))
+        return props
+
+    def pressable(self, text):
+        return [b._on() for t, _p, b in self.buttons if t == text]
+
+
+def test_follow_crease_in_the_fix_box():
+    """Follow crease in the Step 4 box (design 6.3, 11): greyed outside Edit Mode (and refused
+    there); with two points selected it finds the crease on the original and shows it as a wire
+    line in front of the new mesh, with its rows and [Use it] - nothing changed yet; [Use it]
+    writes the fix (one undo copy, a log entry, the row says how much of the crease is followed)
+    and removes the line; Undo last fix puts the mesh back bit for bit. Every row fits 44
+    characters, the painted-red advice too."""
+    import bmesh
+    import numpy as np
+    sys.path.insert(0, str(ROOT / "tests"))
+    import bodies
+
+    F = importlib.import_module("forge_send")
+    F.register()
+    try:
+        from forge_bpy import density
+        from forge_bpy import fixkit as K
+        from forge_send import fix_ui
+        from forge_send import steps as S
+        low, high = bodies.crease_corner()
+        low["forge_kind"] = high["forge_kind"] = "body"
+        col = bpy.data.collections.new("Forge Parts")
+        bpy.context.scene.collection.children.link(col)
+        col.objects.link(high)
+        st = bpy.context.scene.forge_stage
+        st.repair, st.retopo = "approved", "review"
+        st.retopo_rep = json.dumps({"parts": {"Body": {
+            "tris_after": 800, "open_edges": 0, "bad_edges": 0, "loose": 0, "stacked": 0,
+            "fit_target": {"mirror": "", "x0": 0.0, "side": ""}, "low_fp": density.low_fp(low.data)}}})
+        importlib.import_module("forge_send.stages_late")._fix_bases()
+        S.C().select_only(low)
+
+        def draw():
+            lay = _Layout()
+            fix_ui.draw(lay, st, bpy.context)
+            rows = fix_ui.rows_for_test(st, bpy.context)
+            assert all(len(r) <= 44 for r in rows), [r for r in rows if len(r) > 44]
+            return lay
+        lay = draw()
+        assert lay.pressable("Follow crease") == [False]
+        try:
+            out = bpy.ops.forge.fix(tool="crease")
+        except RuntimeError:
+            out = {"CANCELLED"}
+        assert out == {"CANCELLED"}
+        assert bpy.ops.forge.fix(tool="select") == {"FINISHED"} and low.mode == "EDIT"
+        assert draw().pressable("Follow crease") == [True]
+        bm = bmesh.from_edit_mesh(low.data)
+        bm.verts.ensure_lookup_table()
+        co = np.array([v.co[:] for v in bm.verts])
+        ends = [int(np.argmin(np.linalg.norm(co[:, :2] - np.array(p), axis=1))) for p in ((0.2, -0.1), (-0.1, 0.2))]
+        for f in bm.faces:
+            f.select_set(False)
+        bm.select_mode = {"VERT"}
+        for v in bm.verts:
+            v.select_set(v.index in ends)
+        bmesh.update_edit_mesh(low.data)
+        h0 = K.bm_hash(bmesh.from_edit_mesh(low.data))
+        assert bpy.ops.forge.fix(tool="crease") == {"FINISHED"}, st.error
+        s = fix_ui.STATE["Body"]
+        assert s["crease"] and s["crease"]["line"] is not None and s["crease"]["rows"][0].startswith("Crease found:")
+        o = bpy.data.objects.get(fix_ui.CREASE)
+        assert o is not None and o.type == "CURVE" and o.show_in_front and o.hide_select
+        assert K.bm_hash(bmesh.from_edit_mesh(low.data)) == h0 and fix_ui.fix_count(low) == 0   # (nothing yet)
+        lay = draw()
+        assert lay.pressable("Use it") == [True] and not lay.pressable("Use the other line")
+        assert bpy.ops.forge.fix(tool="crease_use") == {"FINISHED"}, st.error
+        assert K.bm_hash(bmesh.from_edit_mesh(low.data)) != h0 and K.undo_count(low) == 1 and fix_ui.fix_count(low) == 1
+        assert "crease followed" in s["rows"][0].lower(), s["rows"]
+        assert json.loads(low[fix_ui.LOG_PROP])[-1]["tool"] == "crease"
+        assert bpy.data.objects.get(fix_ui.CREASE) is None and not s["crease"]
+        s["advice"] = list(K.RED_ADVICE)
+        draw()
+        assert bpy.ops.forge.fix(tool="undo_last") == {"FINISHED"}
+        assert K.bm_hash(bmesh.from_edit_mesh(low.data)) == h0 and fix_ui.fix_count(low) == 0
+        bpy.ops.object.mode_set(mode="OBJECT")
+    finally:
+        F.unregister()

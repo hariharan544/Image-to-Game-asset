@@ -1331,9 +1331,28 @@ def needs_cut(geo: K.Geo, faces, line: Line) -> bool:
     return False
 
 
+def crease_rows(place: str, f0: float, f1: float) -> list:
+    """'The head: crease followed 85% (was 59%)' - in one row of at most 44 characters, or the
+    place on a row of its own when the two do not fit together."""
+    what = f"rease followed {round(100 * f1)}% (was {round(100 * f0)}%)"
+    if not place:
+        return ["C" + what]
+    row = f"{place[:1].upper() + place[1:]}: c{what}"
+    return [row] if len(row) <= K.PANEL_WIDTH else K.wrap(f"{place[:1].upper() + place[1:]}:")[:1] + ["C" + what]
+
+
+def changed_rows(changed: tuple) -> list:
+    """'14 faces changed, +26 triangles' in one row (the faces beyond the selection named when
+    that still fits)."""
+    n, beyond, t0, t1 = changed
+    dt = t1 - t0
+    tri = f", {dt:+d} triangles" if dt else ""
+    row = f"{n} face{'' if n == 1 else 's'} changed ({beyond} to blend in){tri}" if beyond else ""
+    return [row] if row and len(row) <= K.PANEL_WIDTH else [f"{n} face{'' if n == 1 else 's'} changed{tri}"]
+
+
 def _place_rows(place: str, m0: dict, m1: dict) -> list:
-    head = f"{place[:1].upper() + place[1:]}: crease" if place else "Crease"
-    return K.wrap(f"{head} now followed ({round(100 * m1['followed'])}%, was {round(100 * m0['followed'])}%)")
+    return crease_rows(place, m0["followed"], m1["followed"])
 
 
 def follow(ob, patch: K.Patch | None, target: K.Target, line: Line | None, base=None, place: str = "",
@@ -1393,7 +1412,7 @@ def follow(ob, patch: K.Patch | None, target: K.Target, line: Line | None, base=
         ch = T._changed(chain)
         rows = _place_rows(place, m0, m1)
         rows += K.wrap(f"{T._mm(off[1])} mm off the original (was {T._mm(off[0])} mm)")
-        rows += T._changed_row(ch)
+        rows += changed_rows(ch)
         res.rows = rows[:4]
         res.log = {"findings": [K.counts(f0), K.counts(chain.findings)], "fit_mm": [1000 * off[0], 1000 * off[1]],
                    "faces_changed": ch[0], "beyond": ch[1], "tris_delta": ch[3] - ch[2],

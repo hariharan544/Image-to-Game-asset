@@ -1018,12 +1018,17 @@ def _result_rows(res: IslandResult, before: list, after: list, off: tuple, chang
     cb, ca = K.counts(before), K.counts(after)
     gone = [(k, cb[k] - ca[k]) for k in K.KINDS if cb[k] > ca[k]]
     if crease and crease.get("accepted"):
+        from . import fixcrease as FC
         f0, f1 = crease["followed"]
-        head = f"{_cap(place)}: crease" if place else "Crease"
-        rows = K.wrap(f"{head} now followed ({round(100 * f1)}%, was {round(100 * f0)}%)")[:2]
+        rows = FC.crease_rows(place, f0, f1)
         other = [(k, n) for k, n in gone if k not in CREASE_KINDS]
         if other:
             rows += K.wrap("Also fixed " + ", ".join(_count_words(k, n) for k, n in other[:2]))[:1]
+        rows += _left_row(ca)
+        rows += K.wrap(f"{_mm(off[1])} mm off the original (was {_mm(off[0])} mm)")
+        rows += FC.changed_rows(changed)
+        res.rows = rows[:4]
+        return
     else:
         what = ", ".join(_count_words(k, n) for k, n in gone[:2]) or "the shape"
         rows = K.wrap(f"{_cap(place)}: fixed {what}" if place else f"Fixed {what}")[:2]
