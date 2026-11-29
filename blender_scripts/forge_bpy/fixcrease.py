@@ -15,9 +15,11 @@ none can. This module gives the corner its edge line:
     3-point averages) and resampled every SAMPLE x e. A sample counts as crease where the
     original's normal turns SHARP degrees or more across it (fixkit's sharp crease, 4.3) and its
     profile across dips or rises more than DEPTH x tol against the chord. A second line (the
-    first line's edges costing OTHER_COST x) is offered when it is at least OTHER_SHARP as sharp
-    and lies more than OTHER_AWAY x e away. Mirrored bodies: a click on the mirrored side is
-    traced on the kept side and the line reflected back, as Step 4 fitted it.
+    first line's edges costing OTHER_COST x) is offered as its part more than OTHER_AWAY x e
+    from the first (its crossings back to the shared clicks are no crease), when that part's
+    share of crease samples is at least OTHER_SHARP of the first's. Mirrored bodies: a click on
+    the mirrored side is traced on the kept side and the line reflected back, as Step 4 fitted
+    it.
   - Slide (L4a, move-only): the new mesh's edge path nearest the line (a shortest path, cost =
     length + PATH_DIST x the distance to the line, within PATH_REACH x e of it); each of its
     points onto the line and back onto its own original, then two rings of neighbours relaxed
@@ -32,12 +34,29 @@ none can. This module gives the corner its edge line:
     end within CUT_END of the crossing is slid onto the line instead) and each face holding two
     consecutive crease points is split between them with one straight edge - carve's own cut
     (density.cut_between), never through extra points inside a face (R5: corners of 0.0 deg);
-    then clean triangles (crease edges protected) and one more relax. All or nothing.
-  - follow(ob, target, line, ...): the manual tool through the gate, slide first, cut if the goal
-    is not met (G7: the share of the line's crease points within tol of an edge reaches
-    FOLLOWED or rises by FOLLOWED_GAIN, and no new bend in the wrong place along it).
-  - auto_line(geo, faces, target, e): the line for Auto fix's L4a / L4b: the crease run of a
-    'crease cut across' finding, extended along its crease to where it leaves the patch, traced.
+    then clean triangles (crease edges protected), one more relax round the new line, and once
+    more round faces left with a corner under SHARP_CORNER (kept only where their shape gets
+    better). The zone's edges already on the line are marked crease edges first, so every relax
+    slides their points along the crease, never off it. All or nothing.
+  - trace_selection(ob, target) -> (Line, other Line, rows): Follow crease's first press - two
+    selected points are the clicks; with faces or an edge line, the two ends of the selection's
+    strongest crease where it leaves the patch (clicks_of). Nothing changes yet; the panel shows
+    the line (and the other one) as wire lines.
+  - follow_fix(ob, target, line, base=None, words=None, both_sides=False) -> [IslandResult]:
+    [Use it] / [Use the other line]. follow() on the line's own patch (line_patch: the faces
+    within FOLLOW_REACH x e of it, + one ring), slide first, cut when the goal is not met (G7:
+    the crease points the faces cut across, and FOCUS x e round them - Line.focus - within tol of
+    an edge reach FOLLOWED or rise by FOLLOWED_GAIN, no new bend in the wrong place along it,
+    nothing else worse: G1-G6); with Both sides the line reflected (twin_line) on its own
+    transaction and gate. A refusal leaves the mesh bit for bit as it was and says why
+    (why_not).
+  - auto_lines(geo, patch, target, e) -> [Line]: the creases under the director's selection that
+    its faces cut across, judged wherever they run (crease_runs: where='all' - Step 4's plan may
+    leave the spot out of the face), each its run's own line (run_line).
+  - auto_rungs(chain, base, lines, res): Auto fix's L4a / L4b on fixtools' chain, after L0-L3:
+    for each line, its judged part traced again over the original's sharpest edges (with TRIM x e
+    of crease beyond it), the slide, then the cut where the slide leaves it under FOLLOWED.
+  - crease_rows / changed_rows / found_rows / why_not: the plain rows (at most 44 characters).
 
 Principles: sizes are ratios of the local edge (e) or tol, angles in degrees; the original is
 walked in vertex-id order and the new mesh in index order after fixkit.sort_new, ties broken by
