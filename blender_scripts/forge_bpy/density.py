@@ -927,11 +927,7 @@ def carve(low_me, src_me, tree=None, tol_rel: float = 0.0012, passes: int = 2, s
             pair = _groove_pair(f, is_new, tree)
             if pair is None:
                 continue
-            try:
-                _nf, loop = bmesh.utils.face_split(f, *pair)
-                loop.edge[crease] = True
-            except (ValueError, RuntimeError):
-                pass
+            _join(f, pair[0], pair[1], crease)
         ng = [f for f in bm.faces if len(f.verts) > 4]
         if ng:
             bmesh.ops.triangulate(bm, faces=ng)
@@ -950,6 +946,45 @@ def carve(low_me, src_me, tree=None, tol_rel: float = 0.0012, passes: int = 2, s
     bm.free()
     low_me.update()
     return {"added": int(added), "splits": int(splits)}
+
+
+def _join(f, a, b, crease) -> bool:
+    """One straight edge across face f between two of its points, marked as a crease edge (carve's
+    join, and Follow crease's: never through extra points inside the face, which would leave the
+    faces on both sides as slivers). False when the face cannot be split there."""
+    import bmesh
+    try:
+        _nf, loop = bmesh.utils.face_split(f, a, b)
+    except (ValueError, RuntimeError):
+        return False
+    loop.edge[crease] = True
+    return True
+
+
+def cut_between(bm, pairs, crease, faces=None) -> int:
+    """carve's join for crease points given in order along a line (Follow crease's cut, design
+    6.3): each pair (a, b) of points next to each other along it is joined by one straight edge
+    across the face they share (a face `faces` allows, when given - a container or a test; the
+    lowest-indexed), or, when an edge already joins them, that edge is marked. Faces of more than
+    four corners it leaves are the caller's to triangulate. Returns how many edges were laid or
+    marked."""
+    allow = faces if callable(faces) else (lambda f: True) if faces is None else (lambda f: f in faces)
+    n = 0
+    for a, b in pairs:
+        if a is b or not a.is_valid or not b.is_valid:
+            continue
+        ed = next((x for x in a.link_edges if x.other_vert(a) is b), None)
+        if ed is not None:
+            if not ed[crease]:
+                ed[crease] = True
+            n += 1
+            continue
+        bm.faces.index_update()
+        shared = sorted((f for f in a.link_faces if b in f.verts and allow(f)),
+                        key=lambda f: f.index)
+        if shared and _join(shared[0], a, b, crease):
+            n += 1
+    return n
 
 
 CREASE_RING = 6      # points round a face point, half a quad of the new mesh away, that say how deep it lies
