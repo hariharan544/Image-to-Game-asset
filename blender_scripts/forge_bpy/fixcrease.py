@@ -961,24 +961,43 @@ def _nearest_faces(tree, q, reach: float, floor: float) -> list:
     return sorted({int(h[2])} | {int(x[2]) for x in tree.find_nearest_range(v, h[3] + floor)})
 
 
-def _faces_crossed(z: _Zone, line: Line) -> dict:
-    """The zone's faces the line's crease runs go through (local index -> the tightest turn
-    radius there). A sample as near to two faces as to one (to TIE_E x e) lies on the edge they
-    share and counts for both: the float noise of the model's scale never picks one of them.
-    (Counting it for neither - only the faces the line enters - densifies less, 28 against 40
-    triangle faces on crease_corner, but Follow crease is then refused on 8 of 18 crease shapes
-    against 3, and the mesh stays farther from the original.)"""
+def _along(tree, faces_pts: list, q, reach: float, floor: float) -> tuple:
+    """Where a line sample lies on some faces (a BVH tree over them; their point index tuples):
+    ([the face it lies in], []) - or, when it is as near to two faces as to one (to `floor`: on
+    the edge they share), ([], [that edge as a sorted point pair]); at a point several faces
+    share, ([], []). The float noise of the model's scale never picks one of the faces."""
+    fs = _nearest_faces(tree, q, reach, floor)
+    if len(fs) < 2:
+        return fs, []
+    common = set.intersection(*({(min(a, b), max(a, b)) for a, b in zip(faces_pts[f], faces_pts[f][1:] + faces_pts[f][:1])}
+                                for f in fs))
+    return [], sorted(common)
+
+
+def _faces_crossed(z: _Zone, line: Line) -> tuple:
+    """Where the line's crease runs go through the zone: ({local face index: the tightest turn
+    radius of a sample inside it}, {local point pair: that of a sample on that edge}). A sample
+    on the edge two faces share (as near to both, to TIE_E x e) does not cross either: that edge
+    is what follows the line there, so the chord rule asks it, not the faces either side, to be
+    short enough. (Counting such a sample for both faces makes the slope beside crease_corner's
+    rim denser too: 40 against 28 triangle faces, a fan of slivers under the corner, worst
+    corner 22 against 25.5 deg - though the cut then passes on 15 of 18 crease shapes against
+    11.)"""
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
-    out: dict = {}
+    faces: dict = {}
+    edges: dict = {}
     if not z.faces:
-        return out
+        return faces, edges
     tree = BVHTree.FromPolygons([Vector(p) for p in z.P0.tolist()], z.faces)
     Q, rho = _dense(line, z.e / 16.0)
     for q, r in zip(Q.tolist(), rho.tolist()):
-        for f in _nearest_faces(tree, q, 0.5 * z.e, TIE_E * z.e):
-            out[f] = min(out.get(f, math.inf), r)
-    return out
+        fs, es = _along(tree, z.faces, q, 0.5 * z.e, TIE_E * z.e)
+        for f in fs:
+            faces[f] = min(faces.get(f, math.inf), r)
+        for ed in es:
+            edges[ed] = min(edges.get(ed, math.inf), r)
+    return faces, edges
 
 
 def _inside_edge(ed, zone: set) -> bool:
@@ -1012,18 +1031,18 @@ def _denser(bm, patch, target, line: Line, base, size: float, places: dict) -> i
     split = 0
     for _level in range(DENSER_LEVELS):
         z = _Zone(bm, patch, patch.e_loc or line.e, tol, size)
-        crossed = _faces_crossed(z, line)
+        crossed, along = _faces_crossed(z, line)
         zone = set(z.bmfaces)
         want = []
         seen = set()
-        for f in sorted(crossed):
-            lim = float(chord_limit(crossed[f], tol))
-            for ed in z.bmfaces[f].edges:
-                if ed in seen or not _inside_edge(ed, zone):
-                    continue
-                if ed.calc_length() > lim:
-                    seen.add(ed)
-                    want.append(ed)
+        cand = [(ed, crossed[f]) for f in sorted(crossed) for ed in z.bmfaces[f].edges]
+        cand += [(bm.edges.get((z.bmverts[a], z.bmverts[b])), along[(a, b)]) for a, b in sorted(along)]
+        for ed, r in cand:
+            if ed is None or ed in seen or not _inside_edge(ed, zone):
+                continue
+            if ed.calc_length() > float(chord_limit(r, tol)):
+                seen.add(ed)
+                want.append(ed)
         if not want:
             break
         want.sort(key=lambda ed: (min(ed.verts[0].index, ed.verts[1].index), max(ed.verts[0].index, ed.verts[1].index)))
@@ -1470,9 +1489,9 @@ def why_not(tried: list) -> list:
 
 
 def needs_cut(geo: K.Geo, faces, line: Line) -> bool:
-    """L4b's condition (design 5): a face the line crosses has a side longer than the chord rule
-    allows for the line's turn there (sqrt(8 rho tol)): straight edges that long cannot follow
-    the turn within tol, however the points slide."""
+    """L4b's condition (design 5): a face the line crosses (or the edge it runs along) has a side
+    longer than the chord rule allows for the line's turn there (sqrt(8 rho tol)): straight
+    edges that long cannot follow the turn within tol, however the points slide."""
     fs = [int(f) for f in faces]
     if not fs or len(line.pts) < 2:
         return False
@@ -1482,7 +1501,7 @@ def needs_cut(geo: K.Geo, faces, line: Line) -> bool:
     polys = []
     for f in fs:
         polys.append([ids.setdefault(int(v), len(ids)) for v in geo.faces[f]])
-    inv = sorted(ids, key=ids.get)
+    inv = np.array(sorted(ids, key=ids.get), np.int64)
     tree = BVHTree.FromPolygons([Vector(geo.co[v]) for v in inv], polys)
     Q, rho = _dense(line, line.e / 16.0)
     sides = np.maximum.reduceat(geo.sides, geo.ls) if len(geo.ls) else np.zeros(0)
@@ -1490,7 +1509,9 @@ def needs_cut(geo: K.Geo, faces, line: Line) -> bool:
         if not np.isfinite(r):
             continue
         lim = float(chord_limit(r, geo.tol))
-        if any(float(sides[fs[f]]) > lim for f in _nearest_faces(tree, q, 0.5 * line.e, TIE_E * line.e)):
+        on, along = _along(tree, polys, q, 0.5 * line.e, TIE_E * line.e)
+        if any(float(sides[fs[f]]) > lim for f in on) or \
+                any(float(np.linalg.norm(geo.co[inv[a]] - geo.co[inv[b]])) > lim for a, b in along):
             return True
     return False
 
