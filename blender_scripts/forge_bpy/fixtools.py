@@ -95,6 +95,7 @@ PLURAL = {"dent": ("a dent", "dents"), "bump": ("a bump", "bumps"), "fold": ("a 
           "density jump": ("a jump in quad size", "jumps in quad size"), "defect": ("a hole or doubled face",
                                                                                "holes or doubled faces"),
           "painted full red": ("full-red paint", "full-red paint")}
+CREASE_KINDS = ("crease cut across", "bend in the wrong place", "pole on a crease")   # (L4a / L4b's)
 SHORT = {"dent": "a dent", "bump": "a bump", "fold": "a fold", "crease cut across": "a crease cut",
          "bend in the wrong place": "a bad bend", "needle": "thin faces", "long face": "thin faces",
          "flat corner": "a flat corner", "pole on a crease": "a crease pole", "density jump": "a size jump",
@@ -871,6 +872,7 @@ class IslandResult:
         self.log: dict = {}
         self.where = ""
         self.side = ""
+        self.red = False          # thin triangles where full-red paint ends: the advice rows (design 7.4)
 
     def __repr__(self):
         return f"IslandResult(ok={self.ok}, rows={self.rows})"
@@ -1007,14 +1009,24 @@ def _changed_row(changed: tuple) -> list:
     return K.wrap(f"{n} face{'' if n == 1 else 's'} changed{blend}{tri}")
 
 
-def _result_rows(res: IslandResult, before: list, after: list, off: tuple, changed: tuple, place: str) -> None:
-    """One to four rows: what was fixed and where; what is still here, right after it, so a fix
+def _result_rows(res: IslandResult, before: list, after: list, off: tuple, changed: tuple, place: str,
+                 crease: dict | None = None) -> None:
+    """One to four rows: what was fixed and where (a crease the crease rungs gave an edge line:
+    how much of it is followed now, and before); what is still here, right after it, so a fix
     of one finding is never read as the fix of the one left; how far off the original before
     and after; how many faces changed."""
     cb, ca = K.counts(before), K.counts(after)
     gone = [(k, cb[k] - ca[k]) for k in K.KINDS if cb[k] > ca[k]]
-    what = ", ".join(_count_words(k, n) for k, n in gone[:2]) or "the shape"
-    rows = K.wrap(f"{_cap(place)}: fixed {what}" if place else f"Fixed {what}")[:2]
+    if crease and crease.get("accepted"):
+        f0, f1 = crease["followed"]
+        head = f"{_cap(place)}: crease" if place else "Crease"
+        rows = K.wrap(f"{head} now followed ({round(100 * f1)}%, was {round(100 * f0)}%)")[:2]
+        other = [(k, n) for k, n in gone if k not in CREASE_KINDS]
+        if other:
+            rows += K.wrap("Also fixed " + ", ".join(_count_words(k, n) for k, n in other[:2]))[:1]
+    else:
+        what = ", ".join(_count_words(k, n) for k, n in gone[:2]) or "the shape"
+        rows = K.wrap(f"{_cap(place)}: fixed {what}" if place else f"Fixed {what}")[:2]
     rows += _left_row(ca)
     rows += K.wrap(f"{_mm(off[1])} mm off the original (was {_mm(off[0])} mm)")
     rows += _changed_row(changed)
@@ -1068,7 +1080,13 @@ def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", u
         fb = K.patch_faces(chain.before0, patch)
         stray0 = _stray(chain.before0, fb)
         sh0 = _Mini(chain.before0.co, [chain.before0.faces[f] for f in fb], chain.before0.fit).shape()
-        if not f0:
+        res.red = bool(K.counts(f0)["painted full red"])
+        # the creases the faces cut across under the director's selection (L4a / L4b), wherever
+        # the crease runs: the director pointed at the spot (Step 4's plan may leave it out of
+        # the face - on a neckless cartoon head it leaves the mouth line out)
+        from . import fixcrease as FC
+        lines = FC.auto_lines(chain.before0, patch, target, patch.e_loc or K.e_local(chain.before0, fb))
+        if not f0 and not lines:
             off = _off(chain.before0, fb, chain.before0, fb, target)[0]
             thin = "no thin triangles" if not K._shape_faults(chain.before0, fb)["needle"] else "thin faces Forge made"
             res.rows = K.wrap(f"Nothing wrong found here ({_mm(off)} mm from the original, {thin})")
@@ -1085,6 +1103,7 @@ def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", u
             v = chain.step(tool, _smooth_goal(tool) if rung == "smooth" and joined else K.Goal("auto"))
             res.verdicts.append((rung, v.ok, list(v.failed)))
             joined = joined or (rung == "clean" and v.ok)
+        crease = FC.auto_rungs(chain, base, lines, res)
         if not chain.accepted:
             chain.abort()
             only_g7 = all(set(failed) <= {"G7"} for _r, _ok, failed in res.verdicts)
@@ -1096,7 +1115,7 @@ def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", u
         fa = K.patch_faces(chain.geo, chain.patch)
         off = _off(chain.before0, fb, chain.geo, fa, target)
         ch = _changed(chain)
-        _result_rows(res, f0, chain.findings, off, ch, place)
+        _result_rows(res, f0, chain.findings, off, ch, place, crease)
         stray1 = _stray(chain.geo, fa)
         sh1 = _Mini(chain.geo.co, [chain.geo.faces[f] for f in fa], chain.geo.fit).shape()
         res.log = {"findings": [K.counts(f0), K.counts(chain.findings)], "fit_mm": [1000 * off[0], 1000 * off[1]],
@@ -1104,7 +1123,8 @@ def auto_fix(ob, patch: K.Patch, target: K.Target, base=None, place: str = "", u
                    "put_back": sum(t.info.get("put_back", 0) for t, _v in chain.accepted),
                    "patch_faces": [int(k) - 1 for k in patch.faces],
                    "topology": any(t.topology for t, _v in chain.accepted),
-                   "stray": [stray0, stray1], "worst": [sh0["worst"], sh1["worst"]]}
+                   "stray": [stray0, stray1], "worst": [sh0["worst"], sh1["worst"]],
+                   "crease": crease}
         chain.commit(undo)
         res.ok = True
         return res

@@ -79,6 +79,7 @@ STRAIGHT = 170.0       # deg: a corner this straight (a split edge's middle) is 
 FOLLOWED = 0.8         # G7: the line's crease points within tol of an edge reach this share ...
 FOLLOWED_GAIN = 0.25   # ... or rise by this much
 MIN_POINTS = 3         # a line with fewer crease points than this is no crease
+FOCUS = 1.0            # x e: a line is judged where its faces do not follow it, and this far along it beyond
 
 
 # ----------------------------------------------------------------------------- the line
@@ -87,9 +88,9 @@ class Line:
     """A traced crease, low space: pts (n, 3) every SAMPLE x e along it; crease (n,) the samples
     that count as crease (sharp and deep enough); sharp: the path's mean sharpness (0-1); src: the
     fit source it was traced on; e: the local edge it was traced at; rho (n,): the turn radius at
-    each sample (inf on a straight part)."""
+    each sample (inf on a straight part); judge (n,): the samples a fix is judged on (focus())."""
 
-    __slots__ = ("crease", "e", "length", "pts", "rho", "sharp", "src")
+    __slots__ = ("crease", "e", "judge", "length", "pts", "rho", "sharp", "src")
 
     def __init__(self, pts, crease, sharp, src, e):
         self.pts = np.asarray(pts, np.float64).reshape(-1, 3)
@@ -100,16 +101,40 @@ class Line:
         seg = np.linalg.norm(np.diff(self.pts, axis=0), axis=1)
         self.length = float(seg.sum())
         self.rho = _turn_radius(self.pts, e)
+        self.judge = np.ones(len(self.pts), bool)
 
     @property
     def points(self) -> np.ndarray:
-        """The samples that count as crease."""
-        return self.pts[self.crease]
+        """The samples that count as crease (and are judged)."""
+        return self.pts[self.crease & self.judge]
+
+    def focus(self, geo: K.Geo, faces, margin: float | None = None) -> int:
+        """Judge the line only where the faces do not follow it yet: its crease samples farther
+        than tol from every edge of the faces, and those within `margin` x e of them along the
+        line (FOCUS) - a crease followed along most of its run but cut across at a corner is
+        judged at the corner, not diluted by the run. With every sample followed, all are
+        judged. Returns how many samples are not followed."""
+        margin = FOCUS if margin is None else margin
+        self.judge = np.ones(len(self.pts), bool)
+        E = K._patch_edges(geo, list(faces))
+        if not len(E) or not self.crease.any():
+            return 0
+        d = K._seg_dist(self.pts, geo.co[E[:, 0]], geo.co[E[:, 1]])
+        off = self.crease & (d > geo.tol)
+        if not off.any():
+            return 0
+        s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(self.pts, axis=0), axis=1))])
+        so = s[off]
+        near = np.min(np.abs(s[:, None] - so[None, :]), axis=1)
+        self.judge = near <= margin * self.e * (1.0 + 1e-9)
+        return int(off.sum())
 
     def reflected(self, target: K.Target) -> Line:
         """The same line on the other side of the mirror plane (Both sides)."""
         P = target.to_low(target.reflect(target.to_high(self.pts)))
-        return Line(P, self.crease.copy(), self.sharp, self.src, self.e)
+        out = Line(P, self.crease.copy(), self.sharp, self.src, self.e)
+        out.judge = self.judge.copy()
+        return out
 
     def as_dict(self) -> dict:
         return {"pts": np.round(self.pts, 9).tolist(), "crease": self.crease.astype(int).tolist(),
@@ -978,3 +1003,441 @@ def _zone_patch(bm, patch: K.Patch) -> K.Patch:
     """The patch with its inner points as they are now in the work copy: its own inner ids, and
     (for fixtools' tools, which take ids) nothing new - a made point carries id 0."""
     return patch
+
+
+# ----------------------------------------------------------------------------- where the line runs: clicks, selections, findings
+
+FOLLOW_REACH = 1.0      # x e: Follow crease's patch: the faces whose middle lies within this of the line (+ one ring)
+LINE_SAME = 0.5         # x e: two traced lines whose points lie this near each other on average are one line
+
+
+def _run_graph(edge_pairs: np.ndarray, idx) -> dict:
+    """Crease points (indices idx) joined where their edges of the original share a vertex."""
+    by_vert: dict = {}
+    for i in idx:
+        for v in edge_pairs[i].tolist():
+            by_vert.setdefault(int(v), []).append(int(i))
+    adj: dict = {int(i): set() for i in idx}
+    for group in by_vert.values():
+        for a in group:
+            for b in group:
+                if a != b:
+                    adj[a].add(b)
+    return adj
+
+
+def _walk(co: np.ndarray, adj: dict, s: int) -> tuple:
+    """Shortest paths along a run from point s: (distance, previous point) per point reached."""
+    dist = {s: 0.0}
+    prev = {s: -1}
+    heap = [(0.0, s)]
+    while heap:
+        d, u = heapq.heappop(heap)
+        if d > dist[u]:
+            continue
+        for w in sorted(adj[u]):
+            nd = d + float(np.linalg.norm(co[u] - co[w]))
+            if nd < dist.get(w, math.inf) - 1e-300 or (nd == dist.get(w) and u < prev[w]):
+                dist[w] = nd
+                prev[w] = u
+                heapq.heappush(heap, (nd, w))
+    return dist, prev
+
+
+def _ends(co: np.ndarray, edge_pairs: np.ndarray, idx) -> tuple:
+    """The two ends of a run of crease points (indices idx into co; points next to each other
+    share a vertex of the original, edge_pairs): the two points farthest apart along the run (a
+    shortest-path diameter, ties to the lower index), so a crease that turns (a corner, a U)
+    still gives its own two ends."""
+    idx = [int(i) for i in idx]
+    if len(idx) < 2:
+        return (idx[0], idx[0]) if idx else (None, None)
+    adj = _run_graph(edge_pairs, idx)
+
+    def far(s):
+        dist, _prev = _walk(co, adj, s)
+        return max(sorted(dist), key=lambda i: (dist[i], -i))
+    a = far(min(idx))
+    b = far(a)
+    return (a, b) if a <= b else (b, a)
+
+
+def run_line(target: K.Target, cp: dict, idx, e: float, src: int, tol: float) -> Line | None:
+    """A crease run's own line (Auto fix's: the run is known point by point, so it is not traced
+    again between its far ends - a corner can lie outside the trace's ellipse): its points in
+    order along the run between its two ends (the shortest path along it), smoothed and
+    resampled as a traced line is, its samples judged as crease by the same test."""
+    idx = [int(i) for i in idx]
+    a, b = _ends(cp["co"], cp["edge"], idx)
+    if a is None or a == b:
+        return None
+    _dist, prev = _walk(cp["co"], _run_graph(cp["edge"], idx), a)
+    if b not in prev:
+        return None
+    path = [b]
+    while prev[path[-1]] != -1:
+        path.append(prev[path[-1]])
+    P = _smooth_resample(cp["co"][path[::-1]], SAMPLE * e, END_DROP * e)
+    if len(P) < 2:
+        return None
+    return Line(P, _crease_samples(target, P, src, e, tol), 1.0, src, e)
+
+
+def crease_runs(geo: K.Geo, faces, target: K.Target, e: float) -> tuple:
+    """The original's sharp creases under some faces, wherever they run (not only where Step 4's
+    plan holds the original strictly: Follow crease works where the director points): (crease
+    points, fixkit._crease_lines of them). Made faces and points with no fit record are left
+    out, as everywhere."""
+    fs = [int(f) for f in faces if K.judged(geo, f)]
+    cp = K._patch_creases(geo, fs, target, e, where="all")
+    return cp, K._crease_lines(geo, fs, cp, geo.tol, e)
+
+
+def _line_chain(cp: dict, lines: dict, chain) -> list:
+    """The whole run of crease points (a 'line' chain: it runs at least one e) holding a cut run."""
+    full = K._chains(cp["edge"], np.flatnonzero(lines["line"]))
+    first = int(chain[0])
+    return next((c for c in full if first in c), list(chain))
+
+
+def clicks_of(geo: K.Geo, patch: K.Patch, target: K.Target, e: float):
+    """Follow crease's two ends for a selection (design 6.3, 1): two selected points are the start
+    and the end; with faces or an edge line, the two ends of the selection's strongest crease
+    where it leaves the patch (the run with the most points the faces cut across, then the
+    longest). (a, b) in low space, or None when the selection holds no crease."""
+    if patch.points and len(patch.points) == 2:
+        by = geo.vert_by_id()
+        a, b = (by.get(int(k)) for k in patch.points)
+        if a is not None and b is not None:
+            return geo.co[a].copy(), geo.co[b].copy()
+    cp, lines = crease_runs(geo, K.patch_faces(geo, patch), target, e)
+    full = K._chains(cp["edge"], np.flatnonzero(lines["line"]))
+    if not full:
+        return None
+    best = max(full, key=lambda c: (int(lines["off"][c].sum()), K._extent(cp["co"][c]), -min(c)))
+    i, j = _ends(cp["co"], cp["edge"], best)
+    if i is None or i == j:
+        return None
+    return cp["co"][i].copy(), cp["co"][j].copy()
+
+
+def auto_lines(geo: K.Geo, patch: K.Patch, target: K.Target, e: float) -> list:
+    """The lines for Auto fix's crease rungs (L4a / L4b): each crease under the patch that its
+    faces cut across (a 'crease cut across' run, judged wherever the crease runs: the director
+    selected the spot), traced between the two ends of its whole run in the patch. Lines that
+    come out the same are kept once. [Line], in the order of their runs."""
+    cp, lines = crease_runs(geo, K.patch_faces(geo, patch), target, e)
+    out: list = []
+    done: set = set()
+    for chain in lines["chains"]:
+        whole = _line_chain(cp, lines, chain)
+        key = tuple(sorted(whole))
+        if key in done:
+            continue
+        done.add(key)
+        src = _src_of(geo, cp, whole)
+        line = run_line(target, cp, whole, e, src, geo.tol)
+        if line is None or int(line.crease.sum()) < MIN_POINTS:
+            continue
+        if any(_same(line, x, e) for x in out):
+            continue
+        out.append(line)
+    return out
+
+
+def _src_of(geo: K.Geo, cp: dict, idx) -> int:
+    """The fit source most of a run's faces were fitted to."""
+    vals = [K.face_source(geo, int(cp["face"][i])) for i in idx]
+    return max(sorted(set(vals)), key=lambda s: vals.count(s)) if vals else density.FIT_WHOLE
+
+
+def _same(a: Line, b: Line, e: float) -> bool:
+    if len(a.pts) < 2 or len(b.pts) < 2:
+        return False
+    d = K._seg_dist(a.pts, b.pts[:-1], b.pts[1:])
+    return float(d.mean()) <= LINE_SAME * e
+
+
+def line_patch(geo: K.Geo, line: Line, e: float, part_word: str = "the body") -> K.Patch | None:
+    """Follow crease's patch for a line: the faces whose middle lies within FOLLOW_REACH x e of
+    it, grown by one ring (fixkit.patches: made, kept and unrecorded faces left out; the size
+    cap). The island holding most of them; None when the line runs over no face."""
+    if len(line.pts) < 2 or not len(geo.faces):
+        return None
+    d = K._seg_dist(geo.centres, line.pts[:-1], line.pts[1:])
+    seeds = np.flatnonzero(d <= FOLLOW_REACH * e).tolist()
+    if not seeds:
+        return None
+    ps = K.patches(geo, seeds=seeds, part_word=part_word)
+    if not ps:
+        return None
+    if len(ps) == 1:
+        return ps[0]
+    sset = set(int(geo.fid[f]) for f in seeds)
+    return max(ps, key=lambda p: (len(sset & set(p.faces)), -min(p.faces) if p.faces else 0))
+
+
+def local_edge(geo: K.Geo, pts: np.ndarray) -> float:
+    """The local edge round some points of the new mesh (the faces whose middle lies within two
+    of the median edge of the part: fixkit.e_local)."""
+    pts = np.asarray(pts, np.float64).reshape(-1, 3)
+    if not len(geo.faces):
+        return 0.0
+    med = float(np.median(geo.sides)) if len(geo.sides) else 0.0
+    d = np.min(np.linalg.norm(geo.centres[:, None, :] - pts[None, :, :], axis=2), axis=1)
+    near = np.flatnonzero(d <= 2.0 * med)
+    if not len(near):
+        near = np.array([int(np.argmin(d))])
+    return K.e_local(geo, near.tolist())
+
+
+# ----------------------------------------------------------------------------- measures and rows
+
+def line_measures(geo: K.Geo, faces, line: Line) -> dict:
+    """A line against some faces of the new mesh: the share of its crease points within tol of
+    an edge (followed), and how far they lie from the nearest edge on average (model units)."""
+    pts = line.points
+    E = K._patch_edges(geo, list(faces))
+    if not len(pts) or not len(E):
+        return {"followed": 0.0 if len(pts) else 1.0, "mean": 0.0, "n": int(len(pts))}
+    d = K._seg_dist(pts, geo.co[E[:, 0]], geo.co[E[:, 1]])
+    return {"followed": float((d <= geo.tol).mean()), "mean": float(d.mean()), "n": int(len(pts))}
+
+
+def found_rows(line: Line | None, other: Line | None) -> list:
+    """The rows under Follow crease once a line is traced (each at most 44 characters)."""
+    if line is None:
+        return K.wrap("No crease found between those points.") + K.wrap("Click closer to it, or select across it.")
+    rows = K.wrap(f"Crease found: {_mm_len(line.length)} long (orange).")
+    if other is not None:
+        rows += K.wrap(f"Another one: {_mm_len(other.length)} long (blue).")
+    return rows
+
+
+def _mm_len(x: float) -> str:
+    v = 1000.0 * float(x)
+    return f"{v:.1f} mm" if v < 100 else f"{v:.0f} mm"
+
+
+# ----------------------------------------------------------------------------- the manual tool and Auto fix's rungs
+
+def needs_cut(geo: K.Geo, faces, line: Line) -> bool:
+    """L4b's condition (design 5): a face the line crosses has a side longer than the chord rule
+    allows for the line's turn there (sqrt(8 rho tol)): straight edges that long cannot follow
+    the turn within tol, however the points slide."""
+    fs = [int(f) for f in faces]
+    if not fs or len(line.pts) < 2:
+        return False
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    ids: dict = {}
+    polys = []
+    for f in fs:
+        polys.append([ids.setdefault(int(v), len(ids)) for v in geo.faces[f]])
+    inv = sorted(ids, key=ids.get)
+    tree = BVHTree.FromPolygons([Vector(geo.co[v]) for v in inv], polys)
+    Q, rho = _dense(line, line.e / 16.0)
+    sides = np.maximum.reduceat(geo.sides, geo.ls) if len(geo.ls) else np.zeros(0)
+    for q, r in zip(Q.tolist(), rho.tolist()):
+        h = tree.find_nearest(Vector(q), 0.5 * line.e)
+        if h[0] is None or not np.isfinite(r):
+            continue
+        if float(sides[fs[int(h[2])]]) > float(chord_limit(r, geo.tol)):
+            return True
+    return False
+
+
+def _place_rows(place: str, m0: dict, m1: dict) -> list:
+    head = f"{place[:1].upper() + place[1:]}: crease" if place else "Crease"
+    return K.wrap(f"{head} now followed ({round(100 * m1['followed'])}%, was {round(100 * m0['followed'])}%)")
+
+
+def follow(ob, patch: K.Patch | None, target: K.Target, line: Line | None, base=None, place: str = "",
+           undo: bool = True) -> T.IslandResult:
+    """Follow crease on one island (design 6.3): slide mode first (move-only, no triangles); cut
+    mode when the slide does not reach the goal (the line's crease points within tol of an edge
+    reach FOLLOWED, or rise by FOLLOWED_GAIN, with no new bend in the wrong place along it, and
+    nothing else made worse: G1-G6). Each through the gate on a copy; a refused fix leaves the
+    mesh bit for bit as it was. Rows: how much of the crease is followed now and before, how far
+    off the original, how many faces changed and the triangles added."""
+    res = T.IslandResult()
+    res.where = place
+    if line is None or patch is None:
+        res.rows = found_rows(None, None)
+        return res
+    if patch.refused:
+        res.rows = list(patch.rows)
+        return res
+    base = base if base is not None else K.base_geo(ob)
+    chain = T._Chain(ob, patch, target, base)
+    try:
+        f0 = K.diagnose(chain.before0, patch, target)
+        chain.findings = f0
+        fb = K.patch_faces(chain.before0, patch)
+        if not line.focus(chain.before0, fb):
+            chain.abort()
+            res.rows = K.wrap(f"{place[:1].upper() + place[1:]}: crease" if place else "This crease") + \
+                K.wrap("is followed already: nothing to do.")
+            res.rows = K.wrap(" ".join(res.rows))
+            res.log = {"followed": [1.0, 1.0], "line": line.as_dict()}
+            return res
+        m0 = line_measures(chain.before0, fb, line)
+        last = None
+        for mode, cls in (("slide", Slide), ("cut", Cut)):
+            tool = cls(base, line)
+            v = chain.step(tool, tool.goal())
+            res.verdicts.append((mode, v.ok, list(v.failed)))
+            last = v
+            if v.ok:
+                break
+        if not chain.accepted:
+            chain.abort()
+            res.rows = T._refusal_rows(place, last)
+            res.log = {"failed": [list(x[2]) for x in res.verdicts], "followed": [m0["followed"], m0["followed"]],
+                       "line": line.as_dict()}
+            return res
+        tool, _v = chain.accepted[-1]
+        fa = K.patch_faces(chain.geo, chain.patch)
+        m1 = line_measures(chain.geo, fa, line)
+        off = T._off(chain.before0, fb, chain.geo, fa, target)
+        ch = T._changed(chain)
+        rows = _place_rows(place, m0, m1)
+        rows += K.wrap(f"{T._mm(off[1])} mm off the original (was {T._mm(off[0])} mm)")
+        rows += T._changed_row(ch)
+        res.rows = rows[:4]
+        res.log = {"findings": [K.counts(f0), K.counts(chain.findings)], "fit_mm": [1000 * off[0], 1000 * off[1]],
+                   "faces_changed": ch[0], "beyond": ch[1], "tris_delta": ch[3] - ch[2],
+                   "put_back": tool.info.get("put_back", 0) if tool.name == "crease slide" else
+                   tool.info.get("slide", {}).get("put_back", 0),
+                   "patch_faces": [int(k) - 1 for k in patch.faces], "topology": bool(tool.topology),
+                   "mode": "cut" if tool.topology else "slide", "followed": [m0["followed"], m1["followed"]],
+                   "mean": [m0["mean"], m1["mean"]], "line": line.as_dict()}
+        chain.commit(undo)
+        res.ok = True
+        return res
+    finally:
+        if not chain.tx.done:
+            chain.abort()
+
+
+def _geo_now(ob) -> K.Geo:
+    return T._geo_of(ob)
+
+
+def twin_line(target: K.Target, line: Line) -> Line | None:
+    """Both sides: the line reflected across the mirror plane (the two clicks reflected, traced
+    on the same kept side: the same line, mirrored), or None when the body is not mirrored or the
+    line lies on the middle (its reflection within one e of itself)."""
+    if not target.mirrored or line is None or len(line.pts) < 2:
+        return None
+    tw = line.reflected(target)
+    if _same(tw, line, 2.0 * line.e) or float(K._seg_dist(tw.pts, line.pts[:-1], line.pts[1:]).min()) <= line.e:
+        return None
+    return tw
+
+
+def follow_fix(ob, target: K.Target, line: Line, base=None, words=None, both_sides: bool = False) -> list:
+    """The operator's call for [Use it]: Follow crease along `line` on its own patch, then, with
+    both_sides on a mirrored body, along the reflected line on the other side (its own
+    transaction and gate: one side failing does not undo the other). One undo copy for the
+    call. Returns [IslandResult] (.side 'left' / 'right' / '')."""
+    jobs = [line]
+    if both_sides:
+        tw = twin_line(target, line)
+        if tw is not None:
+            jobs.append(tw)
+    base = base if base is not None else K.base_geo(ob)
+    out = []
+    undo = True
+    for ln in jobs:
+        geo = _geo_now(ob)
+        p = line_patch(geo, ln, ln.e, part_word=words.part if words else "the body")
+        place = words.place(geo, K.patch_faces(geo, p)) if words and p is not None and not p.refused else ""
+        side = words.side(geo, K.patch_faces(geo, p)) if words and p is not None and not p.refused else ""
+        loc_t = target.local(geo.co[K.patch_verts(geo, p.verts)], K.CROP * (p.e_loc or ln.e)) \
+            if p is not None and p.verts else target
+        r = follow(ob, p, loc_t, ln, base=base, place=place, undo=undo)
+        r.side = side
+        if out and out[-1].ok and out[-1].log.get("topology"):
+            r.log.pop("patch_faces", None)
+        undo = undo and not r.ok
+        out.append(r)
+    return out
+
+
+def trace_selection(ob, target: K.Target) -> tuple:
+    """Follow crease's first press: the selection's two ends (clicks_of) and the line between
+    them on the original, plus the other line. (Line or None, other Line or None, rows)."""
+    geo = _geo_now(ob)
+    ps = K.patches(geo)
+    if not ps or ps[0].refused == "nothing selected":
+        return None, None, K.wrap("Select the two points where the crease starts and ends.")
+    p = ps[0]
+    pts = []
+    if p.points and len(p.points) == 2:
+        by = geo.vert_by_id()
+        pts = [geo.co[by[int(k)]] for k in p.points if int(k) in by]
+    e = local_edge(geo, np.array(pts)) if pts else (p.e_loc or K.e_local(geo, K.patch_faces(geo, p)))
+    ends = clicks_of(geo, p, target, e)
+    if ends is None:
+        return None, None, K.wrap("No crease found here: select its two ends.")
+    a, b = ends
+    src = _src_near(geo, np.vstack([a, b]))
+    line, other = trace(target, a, b, e, src, geo.tol)
+    if line is None or int(line.crease.sum()) < MIN_POINTS:
+        return None, None, found_rows(None, None)
+    return line, other, found_rows(line, other)
+
+
+def _src_near(geo: K.Geo, P: np.ndarray) -> int:
+    """The fit source of the points of the new mesh nearest some points (the clicks)."""
+    vals = []
+    for p in np.asarray(P, np.float64).reshape(-1, 3):
+        j = int(np.argmin(np.linalg.norm(geo.co - p, axis=1)))
+        if geo.fit[j] != density.FIT_NONE:
+            vals.append(int(geo.fit[j]))
+    return max(sorted(set(vals)), key=lambda s: vals.count(s)) if vals else density.FIT_WHOLE
+
+
+def auto_rungs(chain, base, lines: list, res) -> dict:
+    """Auto fix's crease rungs (design 5) on a fixtools._Chain, after L0-L3, for each line
+    (auto_lines) its faces do not follow yet (under FOLLOWED of its crease points within tol of
+    an edge): L4a, the slide (move-only, no triangles); then L4b, the cut, where the crease is
+    still under FOLLOWED followed and the faces it crosses are longer than the chord rule allows
+    for its turn (needs_cut). Each through the gate with Auto's goal (a finding resolved, none
+    added) or the line's own (crease_goal). Returns {'accepted', 'followed': (before, after)
+    over all the lines' crease points, 'modes': the rungs accepted}."""
+    out = {"accepted": False, "followed": (1.0, 1.0), "modes": [], "lines": len(lines)}
+    if not lines:
+        return out
+    pts_b = pts_a = n = 0
+    fb = K.patch_faces(chain.before0, chain.patch0)
+    for line in lines:
+        if not line.focus(chain.before0, fb):
+            continue
+        m_first = line_measures(chain.before0, fb, line)
+        fa = K.patch_faces(chain.geo, chain.patch)
+        m0 = line_measures(chain.geo, fa, line)
+        if m0["followed"] < FOLLOWED:
+            tool = Slide(base, line, auto=True)
+            v = chain.step(tool, tool.goal())
+            res.verdicts.append(("crease slide", v.ok, list(v.failed)))
+            if v.ok:
+                out["modes"].append("slide")
+            fa = K.patch_faces(chain.geo, chain.patch)
+            m1 = line_measures(chain.geo, fa, line)
+            if m1["followed"] < FOLLOWED and needs_cut(chain.geo, fa, line):
+                tool = Cut(base, line, auto=True)
+                v = chain.step(tool, tool.goal())
+                res.verdicts.append(("crease cut", v.ok, list(v.failed)))
+                if v.ok:
+                    out["modes"].append("cut")
+        fa = K.patch_faces(chain.geo, chain.patch)
+        m_last = line_measures(chain.geo, fa, line)
+        k = max(1, m_first["n"])
+        pts_b += m_first["followed"] * k
+        pts_a += m_last["followed"] * k
+        n += k
+    out["accepted"] = bool(out["modes"])
+    out["followed"] = (pts_b / n, pts_a / n) if n else (1.0, 1.0)
+    return out
