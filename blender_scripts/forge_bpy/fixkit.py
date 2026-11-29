@@ -1352,28 +1352,36 @@ class Target:
             out.append([(best[k][0], best[k][1], k) for k in sorted(best)])
         return out
 
-    def nearest_ties_many(self, P, S, D, eps: float) -> list:
+    def nearest_ties_many(self, P, S, D, eps: float) -> tuple:
         """Per point (low space; D: its distance to its nearest original point): every polygon of
-        its own original as near as that one, within eps, as [(co, no, polygon)] in polygon
-        order, low space. A nearest-point lookup picks one of them by the last bits of the
-        coordinates - over the original's sharp crease, between the two sides of a thin sheet -
-        and so by the model's scale; a test that looks at all of them does not."""
+        its own original as near as that one, within eps. A nearest-point lookup picks one of
+        them by the last bits of the coordinates - over the original's sharp crease, between the
+        two sides of a thin sheet - and so by the model's scale; a test that looks at all of them
+        does not. Returns flat arrays (point, co, no, polygon), ordered by point then polygon,
+        low space (few objects: a whole part's samples are kept)."""
         Ph, flip = self._query_points(P, S)
         D = np.broadcast_to(np.asarray(D, np.float64), (len(Ph),)) / self._scale
-        out: list = [[] for _ in range(len(Ph))]
+        owner, cos, nos, polys = [], [], [], []
         for key, idx in self._groups(S, len(Ph)).items():
             res = self._ties_h(key, Ph[idx], D[idx], eps / self._scale)
             for i, row in zip(idx, res):
-                if not row:
-                    continue
-                co = np.array([h[0][:] for h in row], np.float64)
-                no = np.array([h[1][:] for h in row], np.float64)
-                if flip[i]:
-                    co = self.reflect(co)
-                    no[:, 0] *= -1.0
-                co, no = self.to_low(co), self.dir_to_low(no)
-                out[i] = [(co[j], no[j], row[j][2]) for j in range(len(row))]
-        return out
+                for h in row:
+                    owner.append(i)
+                    cos.append(h[0][:])
+                    nos.append(h[1][:])
+                    polys.append(h[2])
+        if not owner:
+            return np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, np.int64)
+        own = np.asarray(owner, np.int64)
+        co, no = np.asarray(cos, np.float64), np.asarray(nos, np.float64)
+        poly = np.asarray(polys, np.int64)
+        fl = flip[own]
+        if fl.any():
+            co[fl] = self.reflect(co[fl])
+            no[fl, 0] *= -1.0
+        co, no = self.to_low(co), self.dir_to_low(no)
+        order = np.lexsort((poly, own))
+        return own[order], co[order], no[order], poly[order]
 
     def _ray_h(self, key, Ph, Dh, reach) -> list:
         """Per point: (co, no, polygon, dist) of the first original surface along the direction
@@ -1443,11 +1451,12 @@ class Target:
 
     # -- lookups (low space in and out)
     def _groups(self, S, n: int) -> dict:
+        """The points by the tree their fit source looks in: key -> their indices, ascending."""
         S = np.broadcast_to(np.asarray(S, np.int64), (n,))
         groups: dict = {}
-        for i, s in enumerate(S.tolist()):
-            groups.setdefault(self._key(s), []).append(i)
-        return groups
+        for s in np.unique(S).tolist():
+            groups.setdefault(self._key(s), []).append(np.flatnonzero(S == s))
+        return {k: np.sort(np.concatenate(v)).tolist() for k, v in groups.items()}
 
     def _query_points(self, P, S) -> tuple:
         """(high-space points, on the kept side where mirrored, flip mask, source per point)."""
@@ -1848,18 +1857,24 @@ def _face_looks(geo: Geo, faces, target: Target) -> dict:
 
 def _face_ties(looks: dict, faces, target: Target, eps: float) -> None:
     """The tied polygons (Target.nearest_ties_many) of every sample of the faces' lookups that
-    has none yet, in one pass; kept on the lookups."""
+    has none yet, in one pass; kept on each lookup as (first row of each sample, co, no) arrays,
+    rows by sample then polygon."""
     todo = [looks[f] for f in faces if f in looks and looks[f].ties is None]
     if not todo:
         return
     P = np.vstack([r.pts for r in todo])
     S = np.concatenate([np.full(len(r.pts), r.src, np.int64) for r in todo])
     D = np.concatenate([np.where(r.near[3], r.near[2], 0.0) for r in todo])
-    ties = target.nearest_ties_many(P, S, D, eps)
+    found = np.concatenate([r.near[3] for r in todo])
+    own, co, no, _poly = target.nearest_ties_many(P, S, D, eps)
+    keep = found[own] if len(own) else np.zeros(0, bool)
+    own, co, no = own[keep], co[keep], no[keep]
     a = 0
     for r in todo:
         n = len(r.pts)
-        r.ties = [ties[a + k] if r.near[3][k] else [] for k in range(n)]
+        lo, hi = np.searchsorted(own, [a, a + n])
+        k = own[lo:hi] - a
+        r.ties = (np.searchsorted(k, np.arange(n + 1)), co[lo:hi], no[lo:hi])
         a += n
 
 
@@ -1890,16 +1905,18 @@ def face_gaps(geo: Geo, faces, target: Target, tol: float | None = None) -> dict
         if r is None or not nok[int(fi)]:
             continue
         _co, _no, _dist, ok = r.near
+        start, tco, tno = r.ties
+        tface = tno @ r.nv > 0.0 if len(tno) else np.zeros(0, bool)
         ns, under, worst = [], [], 0.0
         for k in range(len(r.pts)):
             # every polygon as near as the nearest that faces the face (not the one a lookup
             # happens to pick: over a crease or between a thin sheet's sides that is float noise),
             # the foot on the lowest of them
-            facing = [t for t in r.ties[k] if float(t[1] @ r.nv) > 0.0] if ok[k] else []
-            if not facing:
+            rows = [j for j in range(start[k], start[k + 1]) if tface[j]] if ok[k] else []
+            if not rows:
                 continue
-            ns += [t[1] for t in facing]
-            c, n = facing[0][0], facing[0][1]
+            ns += [tno[j] for j in rows]
+            c, n = tco[rows[0]], tno[rows[0]]
             if k < r.k:
                 under.append(c)
                 continue

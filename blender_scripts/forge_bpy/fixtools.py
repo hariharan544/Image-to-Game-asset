@@ -24,11 +24,14 @@ passes, so a refused fix leaves the mesh bit for bit as it was).
   - Tidy (L0): the patch's own doubled points, zero-length edges, faces lying on each other,
     openings and turned faces, on the patch only (never the whole mesh); all or nothing.
   - Auto fix (5): per island, diagnose, then the rungs L0 tidy, L1 snap, L2 clean triangles,
-    L3 smooth, each on the result of the last one the gate accepted, each verified; the ladder
-    stops when nothing is left. Nothing found: nothing changes.
+    L3 smooth (LADDER: the findings each is tried for; L3 also takes the dent or bump L1 left),
+    each on the result of the last one the gate accepted, each verified with design G7 (a
+    finding resolved, none added); the ladder stops when nothing is left. Nothing found, or no
+    rung accepted: nothing changes (stray triangles alone are the tidy-up pass's, F9).
   - Find problems (7): a generator over the whole part (yields its progress, about every
     CHUNK_SECONDS of work, so Blender stays responsive and Stop works), skipping made and kept
-    faces; spots ranked by what shows, the top TOP shown.
+    faces; spots ranked by what shows, the top TOP shown, the worst finding of each kind among
+    them.
   - Place words (5, item 4): only words Forge has: a mark's own name where the face kit has
     marked the spot, a cut-off part by its name ("the tail", "the tail root" where it meets the
     body), a body region (density.region_labels) with its side, else the part's name.
@@ -73,7 +76,8 @@ DEGENERATE = 1e-3        # x e_loc: L2's zero-length edge
 TWIN_REACH = 1.0         # x e_loc: a face's twin has its middle within one local edge of the face's mirror image
 SIDE_SHARE = 0.02        # a spot this share of the part's size (or 2 e_loc) off the middle has a side
 CHUNK_SECONDS = 0.1      # Find problems yields after about this much work
-BLOCK_FACES = 80         # Find problems judges the part in blocks of about this many faces
+BLOCK_FACES = 240        # Find problems judges the part in blocks of about this many faces
+GAP_FACES = 60           # ... and looks for dents in a block this many faces at a time
 TOP = 10                 # spots listed and walked by Next / Previous
 LADDER = {                 # Auto fix's rungs, in order, and the findings each one is tried for (design 5)
     "tidy": ("defect", "fold"),          # (a fold may be a face turned over: the winding flood)
@@ -1384,7 +1388,7 @@ class Spot:
     findings on it by kind, its score (what shows: the worst severity times the spot's area in
     local quads), where (place words), rows."""
 
-    __slots__ = ("counts", "faces", "ids", "score", "where", "words", "worst")
+    __slots__ = ("counts", "faces", "ids", "score", "severity", "where", "words", "worst")
 
     def as_dict(self) -> dict:
         return {"faces": list(self.faces), "counts": dict(self.counts), "score": round(self.score, 4),
@@ -1406,30 +1410,47 @@ class Report:
                 "seconds": round(self.seconds, 2), "fingerprint": self.fingerprint, "red": self.red}
 
 
+def _morton(q: np.ndarray) -> np.ndarray:
+    """Each cell's place along a Z-order curve (its three cell numbers' bits interleaved): cells
+    next on the curve are next to each other in space."""
+    out = np.zeros(len(q), np.int64)
+    for bit in range(11):
+        for axis in range(3):
+            out |= ((q[:, axis] >> bit) & 1) << (3 * bit + axis)
+    return out
+
+
 def _blocks(geo: K.Geo, faces: list, size: int) -> list:
-    """The faces in blocks of about `size` neighbours (a grid on the part's box, cells taken in
-    order): each block is one compact piece of surface, so its lookups stay local."""
+    """The faces in blocks of about `size` neighbours: a grid on the part's box, made fine
+    enough that no cell holds more than a quarter of `size` faces, its cells taken along a
+    Z-order curve and gathered until a block has `size` faces. Each block is one compact piece
+    of surface, so its lookups stay local, and about the same work (a block is the work done
+    between two yields: a surface fills few of a box's cells, so a grid of n / size cells in all
+    would leave blocks of hundreds of faces on a dense mesh)."""
     if not faces:
         return []
     C = geo.centres[faces]
     lo, hi = C.min(axis=0), C.max(axis=0)
     span = np.maximum(hi - lo, 1e-30)
-    vol_cells = max(1, len(faces) // size)
-    side = max(1, int(round(vol_cells ** (1.0 / 3.0))))
-    q = np.minimum(((C - lo) / span * side).astype(np.int64), side - 1)
-    key = (q[:, 0] * side + q[:, 1]) * side + q[:, 2]
-    order = np.lexsort((np.asarray(faces), key))
-    out, cur, last = [], [], None
-    for i in order.tolist():
-        k = int(key[i])
-        if last is not None and k != last and len(cur) >= size // 2:
-            out.append(sorted(cur))
-            cur = []
-        cur.append(int(faces[i]))
-        last = k
-    if cur:
-        out.append(sorted(cur))
-    return out
+    side = 1
+    while True:
+        q = np.minimum(((C - lo) / span * side).astype(np.int64), side - 1)
+        key = _morton(q)
+        if side >= 1024 or np.unique(key, return_counts=True)[1].max() <= max(1, size // 4):
+            break
+        side *= 2
+    fa = np.asarray(faces, np.int64)
+    order = np.lexsort((fa, key))
+    _cells, counts = np.unique(key[order], return_counts=True)
+    # (cells gathered along the curve until a block has `size` faces: a loop over cells, not faces)
+    cuts, n = [], 0
+    for c in counts.tolist():
+        if n >= size:
+            cuts.append(n)
+            n = 0
+        n += c
+    ends = np.cumsum(cuts)
+    return [np.sort(part).tolist() for part in np.split(fa[order], ends) if len(part)]
 
 
 def find_problems(ob, target: K.Target, words: Words | None = None, chunk: float = CHUNK_SECONDS,
@@ -1443,7 +1464,9 @@ def find_problems(ob, target: K.Target, words: Words | None = None, chunk: float
     put together, and the crease runs cut across are found over the whole part. Spots: the
     findings' faces in islands (sharing a corner), ranked by what shows - the worst severity
     times the spot's area in local quads (a large dent before a single thin face), ties by the
-    number of findings, then the lowest id - the top `top` listed."""
+    number of findings, then the lowest id - the top `top` listed, the worst spot of each kind
+    among them (_each_kind_shown). The work yields between blocks, and inside a block between
+    its crease points and every GAP_FACES faces of its dent test."""
     t_start = time.process_time()
     rep = Report()
     bm = K.edit_bmesh(ob)
@@ -1453,13 +1476,14 @@ def find_problems(ob, target: K.Target, words: Words | None = None, chunk: float
         bm.from_mesh(ob.data)
     try:
         geo = K.Geo(bm)
-        rep.fingerprint = K.bm_hash(bm)
     finally:
         if own:
             bm.free()
-    rep.faces = len(geo.faces)
     yield 0.0
     tick = time.process_time()
+    # (the fingerprint of what was read, from the read itself: bm_hash's layout, no second read)
+    rep.fingerprint = density.hash_arrays(geo.co, geo.edges, geo.lt, geo.lv)
+    rep.faces = len(geo.faces)
     fit_none = geo.fit == density.FIT_NONE
     bad = np.maximum.reduceat(fit_none[geo.lv].astype(np.int8), geo.ls) > 0 if len(geo.ls) else np.zeros(0, bool)
     judged = np.flatnonzero(~geo.made & ~geo.keep & ~bad).tolist()
@@ -1474,8 +1498,14 @@ def find_problems(ob, target: K.Target, words: Words | None = None, chunk: float
             yield 0.05
             tick = time.process_time()
     blocks = _blocks(geo, judged, BLOCK_FACES)
+    if due():
+        yield 0.07
+        tick = time.process_time()
     jset = set(judged)
     by_id = geo.face_by_id()
+    if due():
+        yield 0.09
+        tick = time.process_time()
     flags: dict = {k: {} for k in K.KINDS}
     crease_pts: dict = {}
     keys_cp = ("co", "no", "dir", "edge", "face", "surf")
@@ -1490,7 +1520,17 @@ def find_problems(ob, target: K.Target, words: Words | None = None, chunk: float
                 key = tuple(int(x) for x in cp["edge"][i])
                 if key not in crease_pts:
                     crease_pts[key] = ({k: cp[k][i] for k in keys_cp}, e_b)
-        gaps = K.face_gaps(geo, block, target)
+        if due():
+            yield 0.1 + 0.7 * (b + 0.3) / max(1, len(blocks))
+            tick = time.process_time()
+        gaps = {}
+        for i in range(0, len(block), GAP_FACES):
+            # (the dent test looks up every sample of a face three ways: the block's faces a few
+            # at a time, a yield between them when due)
+            gaps.update(K.face_gaps(geo, block[i:i + GAP_FACES], target))
+            if due():
+                yield 0.1 + 0.7 * (b + 0.3 + 0.4 * (i + GAP_FACES) / len(block)) / max(1, len(blocks))
+                tick = time.process_time()
         found = K.diagnose(geo, None, target, kinds=local, faces=ctx, e=e_b, crease=cp, gaps=gaps)
         for fd in found:
             for k in fd.faces:
@@ -1548,6 +1588,7 @@ def find_problems(ob, target: K.Target, words: Words | None = None, chunk: float
                     flags["crease cut across"][fi] = (fd.size_mm, fd.severity, fd.extra)
     yield 0.97
     rep.spots, rep.red = _rank(geo, flags, words)
+    rep.spots = _each_kind_shown(rep.spots, top)
     rep.rows = _report_rows(rep, top)
     rep.seconds = time.process_time() - t_start
     return rep
@@ -1617,10 +1658,13 @@ def _rank(geo: K.Geo, flags: dict, words: Words | None) -> tuple:
         sp.ids = [int(geo.fid[f]) for f in faces]
         e = float(np.median(sides[faces])) or 1e-30
         sp.counts, worst, hole = {}, 0.0, False
+        sp.severity = {}
         for gi in members:
             k, isl = groups[gi]
             sp.counts[k] = sp.counts.get(k, 0) + 1
-            worst = max(worst, _visible(k, max(flags[k][f][1] for f in isl), e, geo.tol))
+            sev = max(flags[k][f][1] for f in isl)
+            sp.severity[k] = max(sp.severity.get(k, 0.0), sev)
+            worst = max(worst, _visible(k, sev, e, geo.tol))
             hole = hole or k == "defect"
         sp.counts = {k: sp.counts[k] for k in K.KINDS if k in sp.counts}
         area = float(geo.areas[faces].sum()) / (e * e)
@@ -1634,6 +1678,25 @@ def _rank(geo: K.Geo, flags: dict, words: Words | None) -> tuple:
     spots.sort(key=lambda hs: (hs[0], -float(f"{hs[1].score:.{SCORE_DIGITS}g}"), -sum(hs[1].counts.values()),
                                min(hs[1].ids)))
     return [sp for _h, sp in spots], red
+
+
+def _each_kind_shown(spots: list, top: int) -> list:
+    """The ranked spots, but the worst finding of each kind the part has (its own severity: the
+    thinnest needle, the flattest corner, the largest jump) is in a spot among the `top` shown:
+    a thin face or a flat corner is no deeper than a tol, so by size alone a part with many
+    dents would never show its worst needle. Those spots and the best of the rest make up the
+    top, in rank order; the rest follow in rank order. Ties go to the higher-ranked spot."""
+    best: dict = {}
+    for i, sp in enumerate(spots):
+        for k, v in (getattr(sp, "severity", None) or {}).items():
+            if k not in best or float(f"{v:.{SCORE_DIGITS}g}") > best[k][0]:
+                best[k] = (float(f"{v:.{SCORE_DIGITS}g}"), i)
+    keep = set(sorted({i for _v, i in best.values()})[:top])
+    for i in range(len(spots)):
+        if len(keep) >= top:
+            break
+        keep.add(i)
+    return [spots[i] for i in sorted(keep)] + [spots[i] for i in range(len(spots)) if i not in keep]
 
 
 def _report_rows(rep: Report, top: int) -> list:

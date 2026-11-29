@@ -1655,12 +1655,15 @@ def test_find_problems_on_step4_output(mouth):
     gaps, t = [], time.process_time()
     try:
         while True:
-            next(gen)
-            gaps.append(time.process_time() - t)
+            p = next(gen)
+            gaps.append((time.process_time() - t, p))
             t = time.process_time()
     except StopIteration as stop:
         rep = stop.value
-    assert len(gaps) >= 5 and max(gaps) < 0.5, gaps
+    # (about every 0.1 s; the one longer step is building the original's lookup, one call in C:
+    # its yield reports 0.05)
+    assert len(gaps) >= 5 and max(g for g, _p in gaps) < 0.5, gaps
+    assert max(g for g, p in gaps if p != 0.05) < 0.25, [x for x in gaps if x[0] >= 0.25]
     assert len(rep.spots) and len(rep.rows) <= 4 + len(F.RED_ADVICE) and all(len(r) <= 44 for r in rep.rows)
     geo = _geo(low)
     for c in _mouth_corners(high):
@@ -1755,6 +1758,12 @@ def test_find_problems_ranks_injected_defects_and_skips_kept_and_made_faces(bull
     # thin streak: it ranks with Step 4's own spots of the same size, about tenth here)
     assert all(r is not None for r in ranks.values()), (ranks, [s.words for s in rep.spots[:12]])
     assert ranks["defect"] == 0 and ranks["dent"] < T.TOP and ranks["fold"] < T.TOP, ranks
+    # the worst finding of every kind the part has is among the ten shown (by its own measure:
+    # the thinnest needle, the flattest corner - by size alone they would rank behind every dent)
+    shown = rep.spots[:T.TOP]
+    for k in {k for sp in rep.spots for k in sp.counts}:
+        worst = max(sp.severity.get(k, 0.0) for sp in rep.spots)
+        assert any(sp.severity.get(k, 0.0) >= worst * (1 - 1e-3) for sp in shown), (k, worst)
     # keep the dent's spot, mark the fold's faces made: neither is listed again
     me = low.data
     keep = np.zeros(len(me.polygons), np.int32)
