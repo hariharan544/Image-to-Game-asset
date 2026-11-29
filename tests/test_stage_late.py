@@ -701,7 +701,8 @@ def test_fix_box_in_edit_mode():
         except RuntimeError:
             pass                                              # (the operator reports the error)
         assert st.retopo == "review" and "4 open edges since your edits" in st.error, st.error
-        assert json.loads(st.retopo_rep)["parts"]["Body"]["open_edges"] == 4
+        r = json.loads(st.retopo_rep)["parts"]["Body"]
+        assert r["now"]["open_edges"] == 4 and r["open_edges"] == 0     # (Step 4's own count is kept)
         assert s["block"] and all(len(r) <= 44 for r in s["block"])
         draw()
         TF._edit(low)
@@ -709,6 +710,75 @@ def test_fix_box_in_edit_mode():
         assert K.mesh_hash(low) == K.bm_hash(_base_bm(K.base_mesh(low)))
         assert bpy.ops.forge.step(action="retopo_approve") == {"FINISHED"} and st.retopo == "approved"
         assert st.error == "" and np.isfinite(len(low.data.polygons))
+    finally:
+        F.unregister()
+
+
+def test_approve_blocks_every_press_and_rows_follow_undo():
+    """Design 4.8: Approve compares every press with Step 4's own counts, so a hole or a doubled
+    face made since the run blocks it each time it is pressed, until it is gone - a re-check
+    never moves the yardstick. The Step 4 rows show the counts measured again; Undo all fixes
+    measures again, and once the mesh is Step 4's own the rows say it is clean, the block is gone
+    and Approve goes through."""
+    import bmesh
+    sys.path.insert(0, str(ROOT / "tests"))
+    import test_fixkit as TF
+
+    F = importlib.import_module("forge_send")
+    F.register()
+    try:
+        from forge_bpy import rescue
+        from forge_send import fix_ui
+        from forge_send import stages_late as L
+        from forge_send import steps as S
+
+        def approve():
+            try:
+                return bpy.ops.forge.step(action="retopo_approve")
+            except RuntimeError:
+                return {"CANCELLED"}                         # (the operator reports the error)
+
+        def not_clean(st):
+            return [str(x) for x in L._retopo_rows(json.loads(st.retopo_rep)) if "not clean" in str(x)]
+
+        for case in ("delete", "duplicate", "object mode"):
+            bpy.ops.wm.read_homefile(use_empty=True)
+            low, high, st = _fix_scene()
+            S.C().select_only(low)
+            if case == "object mode":                          # (no fix logged: the fingerprint differs)
+                bm = bmesh.new()
+                bm.from_mesh(low.data)
+                bm.faces.ensure_lookup_table()
+                bmesh.ops.delete(bm, geom=[bm.faces[5]], context="FACES_ONLY")
+                bm.to_mesh(low.data)
+                bm.free()
+            else:
+                assert bpy.ops.forge.fix(tool="select") == {"FINISHED"}
+                bm = bmesh.from_edit_mesh(low.data)
+                bm.faces.ensure_lookup_table()
+                if case == "delete":
+                    bmesh.ops.delete(bm, geom=[bm.faces[5]], context="FACES_ONLY")
+                else:
+                    bmesh.ops.duplicate(bm, geom=[bm.faces[5]])
+                bmesh.update_edit_mesh(low.data)
+            assert not not_clean(st)
+            for press in range(3):
+                assert approve() == {"CANCELLED"}, (case, press)
+                assert st.retopo == "review" and "4 open edges since your edits" in st.error, (case, press, st.error)
+                r = json.loads(st.retopo_rep)["parts"]["Body"]
+                assert r["open_edges"] == 0 and r["stacked"] == 0 and r["now"]["open_edges"] == 4, (case, r)
+                assert not_clean(st) and "4 open" in not_clean(st)[0], not_clean(st)
+            if case == "duplicate":
+                assert r["now"]["stacked"] > 0 and "doubled" in st.error
+            TF._edit(low)
+            assert bpy.ops.forge.fix(tool="undo_all") == {"FINISHED"}
+            importlib.import_module("forge_bpy.fixkit").sync(low)
+            assert int(rescue.mesh_defects(low.data)[0]) == 0
+            assert not not_clean(st), not_clean(st)
+            assert "now" not in json.loads(st.retopo_rep)["parts"]["Body"]
+            s = fix_ui.state("Body")
+            assert not s["block"] and st.error == "", (s["block"], st.error)
+            assert approve() == {"FINISHED"} and st.retopo == "approved", case
     finally:
         F.unregister()
 

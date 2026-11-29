@@ -328,8 +328,8 @@ class FORGE_OT_step(bpy.types.Operator):
     def do_retopo_show_defects(self, context, st):
         """Select and frame the open / broken edges of the new meshes that are not clean."""
         rep = json.loads(st.retopo_rep or "{}").get("parts", {})
-        bad = [o for o in S.lows() if any(rep.get(o.get("forge_part"), {}).get(k) for k in
-                                          ("open_edges", "bad_edges", "loose", "stacked"))]
+        bad = [o for o in S.lows() if any(fix_ui.shown(rep.get(o.get("forge_part"), {})).get(k) for k in
+                                          fix_ui.DEFECT_KEYS)]
         if not bad:
             self.report({"INFO"}, "No open or broken edges")
             return
@@ -735,6 +735,7 @@ def _joint_rows(r):
 def _retopo_rows(rep):
     out = []
     for part, r in rep.get("parts", {}).items():
+        r = fix_ui.shown(r)                 # (counts measured again since the director's edits)
         m = str(r.get("method", ""))
         icon = GOOD if m.startswith("quadremesher") and "failed" not in m else (BAD if m.startswith("failed") else WARN)
         sh = r.get("shape")
@@ -804,7 +805,10 @@ def _retopo_rows(rep):
     for name in rep.get("missing", []):
         out += _wrapped(WARN, f"{name}: no new mesh yet - select it, Run for selected parts", rest="    ")
     if rep.get("total_tris"):
-        out.append(("INFO", f"total {rep['total_tris']:,} triangles"))
+        parts = rep.get("parts", {}).values()
+        total = (sum(int(fix_ui.shown(r).get("tris_after", 0)) for r in parts)
+                 if any("now" in r for r in parts) else rep["total_tris"])
+        out.append(("INFO", f"total {total:,} triangles"))
     reg = rep.get("regions") or {}
     if reg:
         tot = max(sum(reg.values()), 1)
@@ -1394,7 +1398,8 @@ def _draw_retopo(col, st):
             "retopo_run_selected"
     if st.retopo == "review" and rep:
         _rows(col.column(align=True), _retopo_rows(rep))
-        if any(r.get("open_edges") or r.get("bad_edges") or r.get("loose") for r in rep.get("parts", {}).values()):
+        if any(fix_ui.shown(r).get(k) for r in rep.get("parts", {}).values()
+               for k in ("open_edges", "bad_edges", "loose")):
             col.operator("forge.step", text="Show the problem edges", icon="ZOOM_SELECTED").action = \
                 "retopo_show_defects"
         row = col.row(align=True)

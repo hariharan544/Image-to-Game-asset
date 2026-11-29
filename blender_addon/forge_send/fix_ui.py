@@ -402,7 +402,8 @@ class FORGE_OT_fix(bpy.types.Operator):
             s["rows"] = ["The last fix is undone."]
         else:
             s["rows"] = ["There is no fix to undo."]
-        s["report"], s["index"], s["block"] = None, -1, []
+        s["report"], s["index"] = None, -1
+        _recheck_after_undo(st)
 
     def do_undo_all(self, context, st, low):
         fk = _fk()
@@ -416,7 +417,8 @@ class FORGE_OT_fix(bpy.types.Operator):
             s["kept_rows"] = []
         else:
             s["rows"] = ["There is no fix to undo."]
-        s["report"], s["index"], s["block"] = None, -1, []
+        s["report"], s["index"] = None, -1
+        _recheck_after_undo(st)
 
     def do_show_before(self, context, st, low):
         if bpy.data.objects.get(BEFORE) is not None:
@@ -480,12 +482,25 @@ def _walk(context, low, s, step) -> None:
 
 # ----------------------------------------------------------------------------- Approve re-checks the mesh
 
+DEFECT_KEYS = ("open_edges", "bad_edges", "loose", "stacked")
+
+
+def shown(r: dict) -> dict:
+    """A part's Step 4 report as its rows show it: the counts measured again since the director's
+    edits (under 'now') over the run's own. The run's counts are never overwritten - they are
+    what Approve measures every later edit against."""
+    now = r.get("now")
+    return dict(r, **now) if isinstance(now, dict) else r
+
+
 def recheck(st) -> list:
     """Design 4.8: each new mesh with a fix logged, or whose fingerprint is not the one Step 4
     reported, is checked again (open and broken edges, loose points, faces lying on each other
-    and doubled points, triangles); the Step 4 rows get the new counts. Returns the rows that
-    block Approve (a count that grew since the run) - [] when it may go on. Object Mode (Approve
-    runs through forge.step, which leaves Edit Mode, so the Mesh is current)."""
+    and doubled points, triangles). The counts go under the part's 'now', which the Step 4 rows
+    show; Step 4's own counts stay as the run left them, so every press of Approve compares with
+    the run, not with the last check. A mesh as Step 4 left it again (no fix, the run's
+    fingerprint) drops 'now'. Returns the rows that block Approve (a count above the run's) - []
+    when it may go on. Edit Mode is read through fixkit.sync."""
     dens, rescue = S._mod("density"), S._mod("rescue")
     rep = _rep(st)
     parts = rep.get("parts", {})
@@ -496,23 +511,39 @@ def recheck(st) -> list:
         r = parts.get(part)
         if r is None:
             continue
+        if o.mode == "EDIT":
+            _fk().sync(o)
         if not (fix_count(o) or (r.get("low_fp") and dens.low_fp(o.data) != r.get("low_fp"))):
+            changed |= r.pop("now", None) is not None
             continue
         d = rescue.mesh_defects(o.data)
         stacked = int(rescue.stacked_faces(o.data).sum()) + int(rescue.doubled_points(o.data).sum())
-        now = {"open_edges": int(d[0]), "bad_edges": int(d[1]), "loose": int(d[2]), "stacked": stacked}
-        grew = {k: v - int(r.get(k, 0) or 0) for k, v in now.items() if v > int(r.get(k, 0) or 0)}
-        r.update(now)
-        r["tris_after"] = int(S.C().tri_count(o))
-        changed = True
+        now = {"open_edges": int(d[0]), "bad_edges": int(d[1]), "loose": int(d[2]), "stacked": stacked,
+               "tris_after": int(S.C().tri_count(o))}
+        if r.get("now") != now:
+            r["now"] = now
+            changed = True
+        grew = {k: now[k] - int(r.get(k, 0) or 0) for k in DEFECT_KEYS if now[k] > int(r.get(k, 0) or 0)}
         words = {"open_edges": "open edge", "bad_edges": "broken edge", "loose": "loose point",
                  "stacked": "doubled face or point"}
         for k, n in grew.items():
             rows += _fk().wrap(f"{part}: {n} {words[k]}{'s' if n != 1 else ''} since your edits.")
     if changed:
-        rep["total_tris"] = sum(int(v.get("tris_after", 0)) for v in parts.values())
         st.retopo_rep = json.dumps(rep, default=str)
     return rows
+
+
+def _recheck_after_undo(st) -> None:
+    """After Undo last / Undo all: the counts are measured again, and a block shown since a
+    refused Approve is redrawn from them (gone, with its error, once the mesh is clean)."""
+    body = S.body_low()
+    s = state(part_of(body)) if body is not None else {}
+    old = " ".join(s.get("block") or [])
+    rows = recheck(st)
+    if old:
+        s["block"] = rows
+        if st.error == old:
+            st.error = " ".join(rows)
 
 
 # ----------------------------------------------------------------------------- the panel
