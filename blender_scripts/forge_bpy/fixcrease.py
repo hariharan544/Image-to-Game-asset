@@ -594,16 +594,17 @@ def followed(P: np.ndarray, faces: list, pts: np.ndarray, tol: float) -> float:
     return float((d <= tol).mean())
 
 
-def _nearest_on_line(Q: np.ndarray, line_pts: np.ndarray) -> tuple:
+def _nearest_on_line(Q: np.ndarray, line_pts: np.ndarray, e: float | None = None) -> tuple:
     """Per point: (its nearest point on the line, the distance along the line there). A point as
-    near to two places of the line (to float noise: a point on a symmetric line's axis) takes
-    the first along the line, so the last bits of a float (the model's scale) never choose."""
+    near to two places of the line (to TIE_E x e, or TIE x the line's length with no e: a point
+    on a symmetric line's axis, or inside a tight turn, as near to both its legs) takes the
+    first along the line, so the last bits of a float (the model's scale) never choose."""
     A, B = _segments(line_pts)
     AB = B - A
     L2 = np.maximum((AB * AB).sum(axis=1), 1e-300)
     seg = np.sqrt(L2)
     s0 = np.concatenate([[0.0], np.cumsum(seg)])[:-1]
-    floor = TIE * float(seg.sum())
+    floor = TIE_E * e if e else TIE * float(seg.sum())
     out = np.zeros_like(Q)
     s = np.zeros(len(Q))
     for i, q in enumerate(Q):
@@ -763,6 +764,14 @@ def _relax_some(z: _Zone, target: K.Target, P: np.ndarray, which: np.ndarray, ro
     return P
 
 
+def _put_back(z: _Zone, target: K.Target, P0: np.ndarray, P1: np.ndarray, rule) -> tuple:
+    """fixtools._put_back on the moves longer than TIE_E x e: a point a relax left where it was
+    but for float noise has not moved (judged as moved at one scale and not at another, it would
+    change the order and the outcome of the judging, and so the mesh)."""
+    still = np.linalg.norm(P1 - P0, axis=1) <= TIE_E * z.e
+    return T._put_back(z, target, P0, np.where(still[:, None], P0, P1), rule)
+
+
 def _rings(z: _Zone, seeds, n: int) -> np.ndarray:
     m = np.zeros(len(z.P0), bool)
     cur = set(int(j) for j in seeds)
@@ -842,12 +851,12 @@ def slide(bm, patch: K.Patch, target: K.Target, line: Line, base=None, size=None
     for path, R in paths:
         mov = [j for j in path if z.inner[j]]
         if mov:
-            Q, _s = _nearest_on_line(P0[mov], R)
+            Q, _s = _nearest_on_line(P0[mov], R, z.e)
             P1[mov] = _onto(target, z, Q, mov)
         on += path
     ring = _rings(z, on, 2) & ~np.isin(np.arange(len(P0)), on)
     P1 = _relax_some(z, target, P1, ring, RING_ROUNDS, line)
-    cur, back = T._put_back(z, target, P0, P1, _rule_follow)
+    cur, back = _put_back(z, target, P0, P1, _rule_follow)
     cur, back2 = T._bound(z, target, P0, cur, base)
     info["moved"] = z.write(cur)
     info["put_back"] = back + back2
@@ -1030,7 +1039,7 @@ def _denser(bm, patch, target, line: Line, base, size: float, places: dict) -> i
         _write_fit(bm, z)
         P0, P1 = _project_made(bm, z, target, line)
         # (the made points' own place is the flat middle of an edge: judged from there)
-        cur, _back = T._put_back(z, target, P0, P1, _rule_follow)
+        cur, _back = _put_back(z, target, P0, P1, _rule_follow)
         z.write(cur)
     return split
 
@@ -1040,7 +1049,7 @@ def _sides(z: _Zone, P: np.ndarray, line_pts: np.ndarray, N: np.ndarray | None =
     distance along the line, whether its nearest line point is inside the line, not at an end).
     N: the surface normal at each point (the zone's own point normals when None: P is then the
     zone's points)."""
-    Q, s = _nearest_on_line(P, line_pts)
+    Q, s = _nearest_on_line(P, line_pts, z.e)
     A, B = _segments(line_pts)
     L = float(np.linalg.norm(B - A, axis=1).sum())
     Tn = np.zeros_like(P)
@@ -1102,7 +1111,7 @@ def _cut(bm, patch, target, R: np.ndarray, base, size: float, places: dict, e: f
         for v, tt in ((a, t), (b, 1.0 - t)):
             if tt < CUT_END and z.inner[v] and v not in ends:
                 Q = P.copy()
-                q, _sv = _nearest_on_line(P[[v]], R)
+                q, _sv = _nearest_on_line(P[[v]], R, e)
                 Q[v] = _onto(target, z, q, [v])[0]
                 if T._shape_ok(z, Q, z.vfaces[v], orig):
                     P = Q
@@ -1118,7 +1127,7 @@ def _cut(bm, patch, target, R: np.ndarray, base, size: float, places: dict, e: f
         if ed is None:
             continue
         q = P[a] + (P[b] - P[a]) * t
-        qq, _sq = _nearest_on_line(q[None], R)
+        qq, _sq = _nearest_on_line(q[None], R, e)
         todo.append((ed, z.bmverts[a], t, qq[0], int(z.fit[a])))
     lay_fit = bm.verts.layers.int.get(K.FIT_ATTR)
     made = []
@@ -1141,7 +1150,7 @@ def _cut(bm, patch, target, R: np.ndarray, base, size: float, places: dict, e: f
     if not pts:
         return {"split": 0, "slid": slid, "joined": 0}
     Pc = np.array([v.co[:] for v in pts], np.float64)
-    _q, sc = _nearest_on_line(Pc, R)
+    _q, sc = _nearest_on_line(Pc, R, e)
     order = np.lexsort((Pc[:, 2], Pc[:, 1], Pc[:, 0], sc))
     pairs = [(pts[order[i]], pts[order[i + 1]]) for i in range(len(order) - 1)]
     fl = _fid(bm)
@@ -1202,7 +1211,7 @@ class Cut(T.Tool):
         wl = bm.verts.layers.int.get(K.WAS_LAYER)
         seeds = [j for j, v in enumerate(z.bmverts) if z.crease_nb[j] or (wl is not None and v[wl] == 0)]
         P1 = _relax_some(z, target, z.P0.copy(), _rings(z, seeds, 2) if seeds else z.inner, RING_ROUNDS, line)
-        cur, _back = T._put_back(z, target, z.P0, P1, _rule_follow)
+        cur, _back = _put_back(z, target, z.P0, P1, _rule_follow)
         z.write(cur)
         # the faces the cut left with a sharp corner (under SHARP_CORNER): their points and the
         # ring round them relaxed again, each move kept only if their faces get a better shape
@@ -1213,7 +1222,7 @@ class Cut(T.Tool):
         sharp = sorted({v for j in np.flatnonzero(lo < SHARP_CORNER).tolist() for v in z.faces[j]})
         if sharp:
             P2 = _relax_some(z, target, z.P0.copy(), _rings(z, sharp, 1), RING_ROUNDS, line)
-            cur, _back = T._put_back(z, target, z.P0, P2, T._rule_slack)
+            cur, _back = _put_back(z, target, z.P0, P2, T._rule_slack)
             z.write(cur)
         g1 = K.Geo(bm)
         z = _Zone(bm, patch, e, tol, size)

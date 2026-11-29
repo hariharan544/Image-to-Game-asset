@@ -479,7 +479,8 @@ def crease_plate(scale: float = 1.0, theta: float = 30.0, phi: float = 60.0, n_l
 
 
 def crease_corner(scale: float = 1.0, n_lo: int = 20, radius: float = 1.2, phi: float = 56.0, step: float = 1.0 / 12.0,
-                  both: bool = False, valley: bool = False, plan: bool = True, shift=(0.0, 0.0), ledge: float = 0.0):
+                  both: bool = False, valley: bool = False, plan: bool = True, shift=(0.0, 0.0), ledge: float = 0.0,
+                  fade: float = 0.0):
     """The director's mouth-corner notch, made plain (design R5): a plateau whose sharp rim runs
     straight along two lines of the new mesh's quads and turns between them round a corner of
     `radius` local edges (the rim turns inside one or two quads at the coarse size). Along the
@@ -493,7 +494,9 @@ def crease_corner(scale: float = 1.0, n_lo: int = 20, radius: float = 1.2, phi: 
     degrees (R5's slope, 56 deg, by default), so the original's normal turns `phi` degrees
     across the rim. With `ledge` > 0 the slope ends `ledge` local edges beyond the rim on a
     second, parallel rim and the surface runs flat again below it: a step with two sharp
-    creases (the upper lip's edge and the slit's floor), for the trace's second line. The rim's
+    creases (the upper lip's edge and the slit's floor), for the trace's second line. With
+    `fade` > 0 the slope fades to nothing over `fade` local edges along the second leg, from the
+    corner's end: the crease dies out where it turns (single corner only). The rim's
     legs lie on the grid lines x = X0 and y = Y0 (moved by `shift` local edges). The original is
     a constrained triangulation of a grid `step` x e fine with the rims laid in as edges, so each
     rim is sharp at its own resolution (a crease the original's facets cut across would be
@@ -523,7 +526,12 @@ def crease_corner(scale: float = 1.0, n_lo: int = 20, radius: float = 1.2, phi: 
         return np.where(corner, np.hypot(qx, qy) - rho, np.maximum(x - x0, y - y0))
 
     def height(xy):
-        return k * np.minimum(np.maximum(dist(xy), 0.0), band)
+        h = k * np.minimum(np.maximum(dist(xy), 0.0), band)
+        if fade > 0 and not both:
+            # (along the second leg, x < cx: the slope's factor falls from 1 at the corner's end
+            # to 0 at fade local edges beyond it)
+            h = h * np.clip(1.0 - (cx - xy[:, 0]) / (fade * e), 0.0, 1.0)
+        return h
     lim = 1.25
     h = step * e
     g = np.arange(-lim, lim + 0.5 * h, h)
