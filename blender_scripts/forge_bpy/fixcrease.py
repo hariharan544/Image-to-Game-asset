@@ -16,8 +16,10 @@ none can. This module gives the corner its edge line:
     original's normal turns SHARP degrees or more across it (fixkit's sharp crease, 4.3) and its
     profile across dips or rises more than DEPTH x tol against the chord. The line runs from its
     first crease sample to its last (Line.cropped): a click that lay off the crease (no sharp
-    point within SNAP x e) starts the path on the flat beside it, and that stretch is dropped; a
-    run of fewer than MIN_POINTS crease samples counts as none. Where two crease samples in a
+    point within SNAP x e) starts the path on the flat beside it; that stretch is dropped and the
+    crease traced again between its own two ends, so the line neither keeps the hook where the
+    path turned onto the crease nor depends on how far off the click was. A run of fewer than
+    MIN_POINTS crease samples counts as none. Where two crease samples in a
     row lie more than GAP x e apart along the line (the crease fades out between), the stretch
     between is no crease: the line is shown, measured and followed as its crease runs
     (Line.runs), and the tools leave the stretch alone. A second line (the

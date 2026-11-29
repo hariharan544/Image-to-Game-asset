@@ -1630,6 +1630,7 @@ def test_auto_fix_on_the_mouth_corners_of_step4_output(mouth):
             sel = [f for f in range(len(geo.faces)) if np.linalg.norm(geo.centres[f] - c) < 0.02]
             _select(low, sel)
             h0 = F.bm_hash(bmesh.from_edit_mesh(low.data))
+            u0 = F.undo_count(low)                  # (a fix taken at the other corner keeps its undo copy)
             t = time.process_time()
             res = T.tool_fix(low, "auto", tg)
             dt = time.process_time() - t
@@ -1640,7 +1641,7 @@ def test_auto_fix_on_the_mouth_corners_of_step4_output(mouth):
                 f0, f1 = r.log["crease"]["followed"]
                 assert f1 >= min(0.8, f0 + 0.25) - 1e-9, (f0, f1)
             else:
-                assert not changed and F.undo_count(low) == 0, r.rows
+                assert not changed and F.undo_count(low) == u0, r.rows
                 if which == "low" and not any(v[0].startswith("crease") for v in r.verdicts):
                     assert r.rows[0].startswith("Nothing wrong found here"), r.rows
             if which == "standin":
