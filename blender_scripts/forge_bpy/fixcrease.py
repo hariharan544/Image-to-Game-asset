@@ -80,6 +80,8 @@ FOLLOWED = 0.8         # G7: the line's crease points within tol of an edge reac
 FOLLOWED_GAIN = 0.25   # ... or rise by this much
 MIN_POINTS = 3         # a line with fewer crease points than this is no crease
 FOCUS = 1.0            # x e: a line is judged where its faces do not follow it, and this far along it beyond
+TIE = 1e-6             # x the line's length: two places on a line this near in distance are a tie (float noise
+                       # of float32 coordinates is about 1e-7 of them)
 
 
 # ----------------------------------------------------------------------------- the line
@@ -420,19 +422,22 @@ def followed(P: np.ndarray, faces: list, pts: np.ndarray, tol: float) -> float:
 
 
 def _nearest_on_line(Q: np.ndarray, line_pts: np.ndarray) -> tuple:
-    """Per point: (its nearest point on the line, the distance along the line there)."""
+    """Per point: (its nearest point on the line, the distance along the line there). A point as
+    near to two places of the line (to float noise: a point on a symmetric line's axis) takes
+    the first along the line, so the last bits of a float (the model's scale) never choose."""
     A, B = _segments(line_pts)
     AB = B - A
     L2 = np.maximum((AB * AB).sum(axis=1), 1e-300)
     seg = np.sqrt(L2)
     s0 = np.concatenate([[0.0], np.cumsum(seg)])[:-1]
+    floor = TIE * float(seg.sum())
     out = np.zeros_like(Q)
     s = np.zeros(len(Q))
     for i, q in enumerate(Q):
         t = np.clip(((q - A) * AB).sum(axis=1) / L2, 0.0, 1.0)
         C = A + t[:, None] * AB
-        d = ((C - q) ** 2).sum(axis=1)
-        j = int(np.argmin(d))
+        d = np.sqrt(((C - q) ** 2).sum(axis=1))
+        j = int(np.flatnonzero(d <= d.min() + floor)[0])
         out[i] = C[j]
         s[i] = s0[j] + t[j] * seg[j]
     return out, s
@@ -550,7 +555,8 @@ def _rule_follow(loc, target, A, B, faces_idx, j) -> bool:
     than before). Its shape is judged by fixtools._shape_ok (worst and flattest corner, area)."""
     oa, ba, da, ob, bb, db = T._both_ways(loc, target, A, B, faces_idx, j)
     slack = K.FIT_SLACK * loc.e
-    return oa <= max(ob, slack) and ba <= max(bb, slack) and da <= max(db, loc.tol)
+    floor = K.FIT_FLOOR * loc.tol          # (two gaps that agree to float noise are the same gap)
+    return oa <= max(ob, slack) + floor and ba <= max(bb, slack) + floor and da <= max(db, loc.tol) + floor
 
 
 def _onto(target: K.Target, z: _Zone, Q: np.ndarray, idx) -> np.ndarray:
@@ -841,9 +847,11 @@ def _denser(bm, patch, target, line: Line, base, size: float, places: dict) -> i
     return split
 
 
-def _sides(z: _Zone, P: np.ndarray, line_pts: np.ndarray) -> tuple:
+def _sides(z: _Zone, P: np.ndarray, line_pts: np.ndarray, N: np.ndarray | None = None) -> tuple:
     """Per point: (signed distance across the line in the surface - which side it lies on -, its
-    distance along the line, whether its nearest line point is inside the line, not at an end)."""
+    distance along the line, whether its nearest line point is inside the line, not at an end).
+    N: the surface normal at each point (the zone's own point normals when None: P is then the
+    zone's points)."""
     Q, s = _nearest_on_line(P, line_pts)
     A, B = _segments(line_pts)
     L = float(np.linalg.norm(B - A, axis=1).sum())
@@ -853,7 +861,7 @@ def _sides(z: _Zone, P: np.ndarray, line_pts: np.ndarray) -> tuple:
     cum = np.concatenate([[0.0], np.cumsum(segl)])
     j = np.clip(np.searchsorted(cum, s, side="right") - 1, 0, len(seg) - 1)
     Tn = seg[j] / np.maximum(segl[j], 1e-300)[:, None]
-    N = z.normals(P)
+    N = z.normals(P) if N is None else N
     side = ((P - Q) * np.cross(Tn, N)).sum(axis=1)
     inside = (s > 1e-9 * L) & (s < L * (1.0 - 1e-9))
     return side, s, inside
@@ -870,7 +878,8 @@ def _cut(bm, patch, target, line: Line, base, size: float, places: dict) -> dict
     P = z.P0.copy()
     A, B = _segments(line.pts)
     dist = K._seg_dist(P, A, B)
-    side, s, inside = _sides(z, P, line.pts)
+    NZ = z.normals(P)
+    side, s, inside = _sides(z, P, line.pts, NZ)
     on = dist <= tol
     zone = set(z.bmfaces)
     near = dist <= 1.5 * z.e
@@ -882,11 +891,17 @@ def _cut(bm, patch, target, line: Line, base, size: float, places: dict) -> dict
         if ed is None or not _inside_edge(ed, zone):
             continue
         lo, hi = 0.0, 1.0
-        ga = side[a]
+        # (one normal for the whole edge, so its two ends and every point between are judged alike)
+        nab = NZ[a] + NZ[b]
+        nab = (nab / max(float(np.linalg.norm(nab)), 1e-300))[None]
+        ga = _sides(z, P[[a]], line.pts, nab)[0][0]
+        gb = _sides(z, P[[b]], line.pts, nab)[0][0]
+        if ga * gb >= 0:
+            continue
         for _i in range(40):
             mid = 0.5 * (lo + hi)
             q = P[a] + (P[b] - P[a]) * mid
-            sm = _sides(z, q[None], line.pts)[0][0]
+            sm = _sides(z, q[None], line.pts, nab)[0][0]
             if (sm < 0) == (ga < 0):
                 lo = mid
             else:
@@ -1403,8 +1418,9 @@ def auto_rungs(chain, base, lines: list, res) -> dict:
     """Auto fix's crease rungs (design 5) on a fixtools._Chain, after L0-L3, for each line
     (auto_lines) its faces do not follow yet (under FOLLOWED of its crease points within tol of
     an edge): L4a, the slide (move-only, no triangles); then L4b, the cut, where the crease is
-    still under FOLLOWED followed and the faces it crosses are longer than the chord rule allows
-    for its turn (needs_cut). Each through the gate with Auto's goal (a finding resolved, none
+    still under FOLLOWED followed (the design also asks that the faces it crosses be longer than
+    the chord rule allows for its turn: here that rule decides where the cut makes them denser
+    first, and needs_cut is logged as 'chord'). Each through the gate with Auto's goal (a finding resolved, none
     added) or the line's own (crease_goal). Returns {'accepted', 'followed': (before, after)
     over all the lines' crease points, 'modes': the rungs accepted}."""
     out = {"accepted": False, "followed": (1.0, 1.0), "modes": [], "lines": len(lines)}
@@ -1426,7 +1442,12 @@ def auto_rungs(chain, base, lines: list, res) -> dict:
                 out["modes"].append("slide")
             fa = K.patch_faces(chain.geo, chain.patch)
             m1 = line_measures(chain.geo, fa, line)
-            if m1["followed"] < FOLLOWED and needs_cut(chain.geo, fa, line):
+            out.setdefault("chord", []).append(bool(needs_cut(chain.geo, fa, line)))
+            # (L4b whenever the slide leaves the crease under FOLLOWED, as the manual tool's cut
+            # mode: the chord rule says where it makes the faces denser first; a crease the
+            # faces could follow but that runs in a groove narrower than them cannot be slid
+            # onto without digging the skin beside it - it needs its own cut edges)
+            if m1["followed"] < FOLLOWED:
                 tool = Cut(base, line, auto=True)
                 v = chain.step(tool, tool.goal())
                 res.verdicts.append(("crease cut", v.ok, list(v.failed)))
