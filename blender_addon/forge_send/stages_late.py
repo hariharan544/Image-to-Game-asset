@@ -444,6 +444,7 @@ class FORGE_OT_step(bpy.types.Operator):
             self.report({"ERROR"}, st.error)
             return
         fix_ui.clear_before()
+        fix_ui.clear_lines()
         st.error = ""
         logs = {fix_ui.part_of(o): json.loads(o.get(fix_ui.LOG_PROP) or "[]") for o in S.lows()
                 if o.get(fix_ui.LOG_PROP)}

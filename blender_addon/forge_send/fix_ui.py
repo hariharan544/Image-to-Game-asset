@@ -3,7 +3,10 @@ docs/plan/DESIGN_fix_tools.md, sections 6.6, 6.7, 7 and 11; package F3).
 
 The director selects faces, an edge line or points on the new mesh in Edit Mode, then presses
 Auto fix or a tool; Find problems looks over the whole part in the background (the Step runner,
-with Stop) and Next / Previous walk its ten worst spots. Every fix runs on a copy of the edit
+with Stop) and Next / Previous walk its ten worst spots. Follow crease (design 6.3) takes two
+selected points (or an area across a crease), finds the crease between them on the original and
+shows it as an orange wire line (another one it could be in blue) before anything changes; [Use
+it] or [Use the other line] then makes the new mesh follow it. Every fix runs on a copy of the edit
 mesh through fixkit's gate (forge_bpy.fixtools), so a refused fix leaves the mesh bit for bit as
 it was; every fix can be undone (Undo last fix, Undo all fixes, and Ctrl+Z: the operator pushes
 one undo step and never leaves Edit Mode).
@@ -24,6 +27,9 @@ from . import steps as S
 FIND_JOB = "looking for problems"          # (the Step runner's label: Stop ends it, leaves nothing)
 LOG_PROP = "forge_fix_log"                 # the low's fix log (JSON list), for the approve log
 BEFORE = "FORGE_fix_before"                # Show before: the old patch as an orange wire
+CREASE = "FORGE_fix_crease"                # Follow crease: the line found, drawn before any change (orange)
+CREASE_OTHER = "FORGE_fix_crease_other"    # ... and the other line it could be (blue)
+CREASE_COLOURS = {CREASE: (1.0, 0.45, 0.0, 1.0), CREASE_OTHER: (0.15, 0.45, 1.0, 1.0)}
 STATE: dict = {}                           # per part: rows, the last Find problems report, where Next is
 
 TIPS = {
@@ -46,8 +52,13 @@ TIPS = {
     "show_before": "Show / hide the last fixed spot as it was, as an orange wire",
     "fix_kept": "Fix the kept faces in the selection too",
     "leave_kept": "Leave the kept faces in the selection as they are",
+    "crease": "Select the two points where the crease starts and ends (or an area across it). Forge finds "
+              "the crease between them on the original and shows it as a line; nothing changes yet",
+    "crease_use": "Make an edge line of the new mesh follow the orange line. Kept only if it gets closer to "
+                  "the original and the faces keep a good shape",
+    "crease_other": "Use the blue line instead: make an edge line of the new mesh follow it",
 }
-NEEDS_SELECTION = ("auto", "smooth", "snap", "keep")
+NEEDS_SELECTION = ("auto", "smooth", "snap", "keep", "crease", "crease_use", "crease_other")
 
 
 def _fk():
@@ -88,7 +99,7 @@ def high_of(low):
 
 def state(part: str) -> dict:
     return STATE.setdefault(part, {"rows": [], "report": None, "index": -1, "question": None,
-                                   "kept_rows": [], "block": []})
+                                   "kept_rows": [], "block": [], "crease": None, "advice": []})
 
 
 def _mirrored(st, low) -> bool:
@@ -152,9 +163,45 @@ def clear_before() -> None:
             bpy.data.meshes.remove(me)
 
 
+def clear_lines() -> None:
+    """Remove Follow crease's wire lines."""
+    for name in (CREASE, CREASE_OTHER):
+        o = bpy.data.objects.get(name)
+        if o is not None:
+            cu = o.data
+            bpy.data.objects.remove(o)
+            if cu is not None and cu.users == 0:
+                bpy.data.curves.remove(cu)
+
+
+def show_line(low, pts, name: str):
+    """A traced crease as a wire line in front of the new mesh (low space points), not
+    selectable: Follow crease shows it before anything changes."""
+    o = bpy.data.objects.get(name)
+    if o is not None:
+        cu = o.data
+        bpy.data.objects.remove(o)
+        if cu is not None and cu.users == 0:
+            bpy.data.curves.remove(cu)
+    cu = bpy.data.curves.new(name, "CURVE")
+    cu.dimensions = "3D"
+    sp = cu.splines.new("POLY")
+    sp.points.add(max(0, len(pts) - 1))
+    for q, p in zip(sp.points, pts):
+        q.co = (float(p[0]), float(p[1]), float(p[2]), 1.0)
+    o = bpy.data.objects.new(name, cu)
+    o.matrix_world = low.matrix_world.copy()
+    o.show_in_front = True
+    o.hide_select = True
+    o.color = CREASE_COLOURS.get(name, (1.0, 0.45, 0.0, 1.0))
+    bpy.context.scene.collection.objects.link(o)
+    return o
+
+
 def clear(part: str | None = None) -> None:
     """Forget the panel's state (a new Step 4 run, Undo retopology, a file load)."""
     clear_before()
+    clear_lines()
     if part is None:
         STATE.clear()
     else:
@@ -306,6 +353,66 @@ class FORGE_OT_fix(bpy.types.Operator):
     def do_snap(self, context, st, low):
         self._fix(context, st, low, "snap")
 
+    def do_crease(self, context, st, low):
+        """Follow crease, first press: the crease between the two selected points (or across the
+        selected area) found on the original and shown as a wire line; nothing changes yet."""
+        s = state(part_of(low))
+        s["question"], s["advice"] = None, []
+        clear_lines()
+        target = _target(st, low)
+        line, other, rows = S._mod("fixcrease").trace_selection(low, target)
+        s["crease"] = {"line": line, "other": other, "rows": rows} if line is not None else None
+        s["rows"] = [] if line is not None else rows
+        if line is not None:
+            show_line(low, line.pts, CREASE)
+            if other is not None:
+                show_line(low, other.pts, CREASE_OTHER)
+
+    def do_crease_use(self, context, st, low):
+        self._follow(context, st, low, "line")
+
+    def do_crease_other(self, context, st, low):
+        self._follow(context, st, low, "other")
+
+    def _follow(self, context, st, low, which):
+        fk = _fk()
+        s = state(part_of(low))
+        found = s.get("crease") or {}
+        line = found.get(which)
+        if line is None:
+            s["rows"] = fk.wrap("Press Follow crease first.")
+            return
+        target = _target(st, low)
+        words = _words(st, low, target)
+        h0 = fk.bm_hash(fk.edit_bmesh(low))
+        fk.make_base(low)
+        both = bool(st.fix_both_sides) and target.mirrored
+        res = S._mod("fixcrease").follow_fix(low, target, line, words=words, both_sides=both)
+        s["crease"] = None
+        clear_lines()
+        self._rows(s, res, both, [])
+        if any(r.ok for r in res):
+            clear_before()
+            _log(low, {"tool": "crease", "sides": [r.side for r in res], "where": [r.where for r in res],
+                       "ok": [r.ok for r in res], "rows": s["rows"], "islands": [r.log for r in res],
+                       "fp_before": h0, "fp_after": fk.bm_hash(fk.edit_bmesh(low)),
+                       "before_faces": _changed_faces(res)})
+            s["report"] = None
+            s["index"] = -1
+
+    @staticmethod
+    def _rows(s, res, both, extra) -> None:
+        """The result rows of a fix (per side with Both sides), and the painted-red advice once
+        when a spot had thin triangles where full-red paint ends (design 7.4)."""
+        fk = _fk()
+        rows = []
+        sides = [r for r in res if r.side]
+        for r in res:
+            head = f"{r.side.capitalize()}: " if both and len(sides) > 1 and r.side else ""
+            rows += fk.wrap(head + r.rows[0]) + r.rows[1:] if r.rows else []
+        s["rows"] = (rows + list(extra))[:6]
+        s["advice"] = list(fk.RED_ADVICE) if any(getattr(r, "red", False) for r in res) else []
+
     def do_fix_kept(self, context, st, low):
         q = state(part_of(low)).get("question") or {}
         self._fix(context, st, low, q.get("tool", "auto"), kept="fix")
@@ -336,15 +443,14 @@ class FORGE_OT_fix(bpy.types.Operator):
         h0 = fk.bm_hash(fk.edit_bmesh(low))
         fk.make_base(low)
         both = bool(st.fix_both_sides) and target.mirrored
+        s["crease"] = None
+        clear_lines()
         res = ft.tool_fix(low, tool, target, words=words, both_sides=both, include_kept=kept == "fix")
-        rows = []
-        sides = [r for r in res if r.side]
-        for r in res:
-            head = f"{r.side.capitalize()}: " if both and len(sides) > 1 and r.side else ""
-            rows += fk.wrap(head + r.rows[0]) + r.rows[1:] if r.rows else []
+        extra = []
         if tool == "auto" and n_kept and kept != "fix" and not all(r.rows == list(ps[0].rows) for r in res):
-            rows += fk.wrap(f"{n_kept} kept face{'s' if n_kept != 1 else ''} left alone")
-        s["rows"] = rows[:6]
+            extra = fk.wrap(f"{n_kept} kept face{'s' if n_kept != 1 else ''} left alone")
+        self._rows(s, res, both, extra)
+        rows = s["rows"]
         if any(r.ok for r in res):
             clear_before()
             h1 = fk.bm_hash(fk.edit_bmesh(low))
@@ -575,7 +681,7 @@ def draw(col, st, context) -> None:
     r.operator("forge.fix", text="Find problems", icon="VIEWZOOM").tool = "find"
     rep = s.get("report")
     if rep is not None:
-        for line in rep.rows[:5]:
+        for line in rep.rows:                   # (at most 4, and the painted-red advice when it applies)
             c.label(text=line, icon="BLANK1")   # (indent by an empty icon: the row keeps its 44 characters)
         if rep.spots:
             r = c.row(align=True)
@@ -596,6 +702,18 @@ def draw(col, st, context) -> None:
     r.operator("forge.fix", text="Smooth on surface", icon="MOD_SMOOTH").tool = "smooth"
     r.operator("forge.fix", text="Snap to original", icon="SNAP_ON").tool = "snap"
     r = c.row(align=True)
+    r.enabled = in_edit
+    r.operator("forge.fix", text="Follow crease", icon="IPO_EASE_IN_OUT").tool = "crease"
+    found = s.get("crease")
+    if found:
+        for line in found.get("rows") or []:
+            c.label(text=line, icon="BLANK1")   # (indent by an empty icon: the row keeps its 44 characters)
+        r = c.row(align=True)
+        r.enabled = in_edit
+        r.operator("forge.fix", text="Use it", icon="CHECKMARK").tool = "crease_use"
+        if found.get("other") is not None:
+            r.operator("forge.fix", text="Use the other line", icon="FORWARD").tool = "crease_other"
+    r = c.row(align=True)
     sub = r.row(align=True)
     sub.enabled = in_edit
     sub.operator("forge.fix", text="Keep as is", icon="LOCKED").tool = "keep"
@@ -609,6 +727,8 @@ def draw(col, st, context) -> None:
         _btn(r, "leave_kept", "Leave them", "X")
     for line in s.get("rows") or []:
         c.label(text=line, icon="BLANK1")   # (indent by an empty icon: the row keeps its 44 characters)
+    for line in s.get("advice") or []:
+        c.label(text=line, icon="BLANK1")
     for line in s.get("block") or []:
         c.label(text=line, icon="ERROR")
     if s.get("block"):
@@ -637,14 +757,19 @@ def rows_for_test(st, context) -> list:
     out = ["Fix part of the new mesh", "Select the area", "Find problems", "Auto fix selected",
            "Tools for the selected area:", "Smooth on surface", "Snap to original", "Keep as is",
            "Undo last fix", "Show before", "Compare with original", "Undo all fixes",
-           "Both sides (this body is mirrored)", "Fix them too", "Leave them"]
+           "Both sides (this body is mirrored)", "Fix them too", "Leave them", "Follow crease", "Use it",
+           "Use the other line"]
     rep = s.get("report")
     if rep is not None:
-        out += list(rep.rows[:5])
+        out += list(rep.rows)
     q = s.get("question")
     if q:
         out += q["rows"]
+    found = s.get("crease")
+    if found:
+        out += list(found.get("rows") or [])
     out += list(s.get("rows") or [])
+    out += list(s.get("advice") or [])
     out += list(s.get("block") or [])
     out += list(s.get("kept_rows") or [])
     return out

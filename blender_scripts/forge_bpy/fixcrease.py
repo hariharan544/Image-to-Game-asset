@@ -66,8 +66,8 @@ SNAP = 0.5             # x e: a click snaps to the sharpest point of the origina
 SAMPLE = 0.25          # x e: the line is resampled every this
 END_DROP = 0.5         # x e: a traced end lying farther than this from the next smoothed point is dropped
 OTHER_COST = 10.0      # the second line: the first line's edges cost this many times more
-OTHER_SHARP = 0.7      # ... offered when at least this sharp as the first
-OTHER_AWAY = 1.0       # ... and more than this x e away from it on average
+OTHER_SHARP = 0.7      # ... offered when at least this sharp as the first (the share of its samples that are crease)
+OTHER_AWAY = 1.0       # ... and more than this x e away from it on average (its part that far from the first)
 DEPTH = 0.25           # x tol: a sample counts where the original's profile across it (+- e/2) dips or rises this much
 PROFILE = 0.5          # x e: the half width of that profile
 PATH_DIST = 4.0        # the slide's edge path: cost = length + this x the distance to the line
@@ -387,11 +387,20 @@ def trace(target: K.Target, a, b, e: float, src: int, tol: float) -> tuple:
     line = Line(P, _crease_samples(target, P, src, e, tol), sharp, src, e)
     other = None
     second = _trace_one(target, np.asarray(a, np.float64), np.asarray(b, np.float64), e, src, avoid=np.asarray(es))
-    if second is not None:
-        P2, sharp2, _g2, _es2 = second
-        away = float(np.mean(K._seg_dist(P2, P[:-1], P[1:]))) if len(P) > 1 else 0.0
-        if sharp2 >= OTHER_SHARP * sharp and away > OTHER_AWAY * e:
-            other = Line(P2, _crease_samples(target, P2, src, e, tol), sharp2, src, e)
+    if second is not None and len(P) > 1:
+        # (the second path leaves the clicks with the first and crosses over to its own crease:
+        # the other line is its part more than OTHER_AWAY x e from the first, from its first
+        # crease sample there to its last - the crossings to the shared clicks are no crease)
+        P2 = second[0]
+        c2 = _crease_samples(target, P2, src, e, tol)
+        apart = K._seg_dist(P2, P[:-1], P[1:]) > OTHER_AWAY * e
+        own = np.flatnonzero(c2 & apart)
+        if len(own) >= MIN_POINTS:
+            Q, cq = P2[own[0]:own[-1] + 1], c2[own[0]:own[-1] + 1]
+            share0 = float(line.crease.mean()) if len(line.crease) else 0.0
+            away = float(np.mean(K._seg_dist(Q, P[:-1], P[1:])))
+            if float(cq.mean()) >= OTHER_SHARP * share0 and away > OTHER_AWAY * e:
+                other = Line(Q, cq, float(cq.mean()), src, e)
     return line, other
 
 
@@ -998,9 +1007,12 @@ class Cut(T.Tool):
         # clean triangles (crease edges protected), on the zone as it is now
         T.CleanTriangles(self.base)(bm, _zone_patch(bm, patch), target)
         K.sort_new(bm, places)
-        # one more relax: crease points slide along their crease only
+        # one more relax, on the points an op made and those of the new line, and two rings round
+        # them (crease points slide along their crease only; the rest of the patch stays)
         z = _Zone(bm, patch, e, tol, size)
-        P1 = _relax_some(z, target, z.P0.copy(), z.inner, RING_ROUNDS)
+        wl = bm.verts.layers.int.get(K.WAS_LAYER)
+        seeds = [j for j, v in enumerate(z.bmverts) if z.crease_nb[j] or (wl is not None and v[wl] == 0)]
+        P1 = _relax_some(z, target, z.P0.copy(), _rings(z, seeds, 2) if seeds else z.inner, RING_ROUNDS)
         cur, _back = T._put_back(z, target, z.P0, P1, _rule_follow)
         z.write(cur)
         g1 = K.Geo(bm)
