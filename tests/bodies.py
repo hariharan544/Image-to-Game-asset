@@ -426,13 +426,14 @@ def sphere_pair(scale: float = 1.0, cuts: int = 16, subdivisions: int = 6):
 
 
 def crease_plate(scale: float = 1.0, theta: float = 30.0, phi: float = 60.0, n_lo: int = 12, n_hi: int = 240,
-                 offset=(0.03, -0.02)):
+                 offset=(0.03, -0.02), plan: bool = True):
     """A plate with a sharp crease (the original's surface turns `phi` degrees across a straight
     line at `theta` degrees to the new mesh's quads), and a quad grid of n_lo x n_lo on it, every
     point on the original. The original's own grid runs along the crease, so the crease is
     sharp at its resolution. At theta 0 with offset (0, 0) the crease lies on a grid line of the
-    new mesh (followed); at any other angle big faces cut across it (the stepped notch).
-    Returns (low, high)."""
+    new mesh (followed); at any other angle big faces cut across it (the stepped notch). With
+    `plan`, the original is held strictly all over, as Step 4's plan holds a face (the fix kit
+    judges creases only there). Returns (low, high)."""
     import math
     bpy.ops.wm.read_homefile(use_empty=True)
     t = math.radians(theta)
@@ -461,6 +462,9 @@ def crease_plate(scale: float = 1.0, theta: float = 30.0, phi: float = 60.0, n_l
     hi = bpy.data.meshes.new("plate_high")
     hi.from_pydata((co[used] * scale).tolist(), [], [tuple(int(remap[x]) for x in f) for f in faces])
     hi.update()
+    if plan:
+        hi.attributes.new("forge_strict", "FLOAT", "POINT").data.foreach_set(
+            "value", np.full(len(hi.vertices), 0.35, np.float32))
     g = np.linspace(-1.0, 1.0, n_lo + 1)
     X, Y = np.meshgrid(g, g, indexing="ij")
     XY = np.column_stack([X.ravel(), Y.ravel()])

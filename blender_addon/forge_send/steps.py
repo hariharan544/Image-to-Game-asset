@@ -673,7 +673,7 @@ def run_retopo(budget: int, use_qr: bool = True, detail: float = 0.8, symmetry: 
 # not, also on Stop: Stop must not show a part the director hid.
 UV_JOB = "UV unwrap + pack"
 UV_COMPARE_JOB = "comparing UV engines"
-KEEPS_VISIBILITY = (UV_COMPARE_JOB,)
+KEEPS_VISIBILITY = (UV_COMPARE_JOB, "looking for problems")     # (Find problems changes nothing)
 
 
 def stop_cleanup(label: str = "") -> None:
@@ -681,6 +681,9 @@ def stop_cleanup(label: str = "") -> None:
     job that puts visibility back itself: a part the director hid stays hidden)."""
     if "retopo" in label:
         undo_retopo()                     # a half-done retopology is of no use: start clean
+    o = bpy.data.objects.get("FORGE_fix_before")   # (the fix box's Show before goes too)
+    if o is not None:
+        bpy.data.objects.remove(o)
     try:
         _mod("retopo").cleanup_jobs()     # first: retires the jobs of removed results
     except Exception:                     # noqa: BLE001

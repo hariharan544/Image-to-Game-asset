@@ -592,3 +592,230 @@ def test_step4_report_says_how_each_cut_off_part_was_joined():
                          "kept with the body", "not mirrored: the cut for the tail sits to one side of the "
                                                "middle, mirroring would copy it to the other side"],
           "shape": {"lost_pct": 3.2, "max_gap_pct": 4.1, "detail_only": True, "refined": 2, "rescued": 1}})
+
+
+def _fix_scene():
+    """A Step 4 result as the panel sees it: the quad sphere on its original (the body), its
+    report, Step 4 in review; the fix base taken as Step 4's Done takes it."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    import bodies
+    from forge_bpy import density
+    low, high = bodies.sphere_pair()
+    low["forge_kind"] = high["forge_kind"] = "body"
+    col = bpy.data.collections.new("Forge Parts")
+    bpy.context.scene.collection.children.link(col)
+    col.objects.link(high)
+    st = bpy.context.scene.forge_stage
+    st.repair, st.retopo = "approved", "review"
+    st.retopo_rep = json.dumps({"parts": {"Body": {
+        "tris_after": 3000, "open_edges": 0, "bad_edges": 0, "loose": 0, "stacked": 0,
+        "fit_target": {"mirror": "", "x0": 0.0, "side": ""}, "low_fp": density.low_fp(low.data)}}})
+    importlib.import_module("forge_send.stages_late")._fix_bases()
+    return low, high, st
+
+
+def test_fix_box_in_edit_mode():
+    """The Step 4 box 'Fix part of the new mesh', clicked through headless (design 11, F3): the
+    operator is UNDO only with a hidden tool property; Select the area puts the new mesh in Edit
+    Mode; Auto fix on the spot's faces writes the fix in Edit Mode (one undo copy, a log entry,
+    rows of at most 44 characters); Show before toggles the orange wire; Undo last fix puts the
+    mesh back bit for bit; Find problems runs as the Step runner's job and selects its worst
+    spot; Next walks the list; Keep as is keeps the selection, Auto fix leaves it alone and a
+    manual tool asks first; Undo all fixes is Step 4's result again. The panel draws all along
+    without reading the mesh. Approve: a face deleted by hand blocks it with the open edges
+    counted again; after Undo all fixes it goes through."""
+    from unittest import mock
+
+    import bmesh
+    import numpy as np
+    sys.path.insert(0, str(ROOT / "tests"))
+    import test_fixkit as TF
+
+    F = importlib.import_module("forge_send")
+    F.register()
+    try:
+        from forge_bpy import fixkit as K
+        from forge_send import fix_ui
+        from forge_send import steps as S
+        assert fix_ui.FORGE_OT_fix.bl_options == {"UNDO"}
+        props = bpy.ops.forge.fix.get_rna_type().properties["tool"]
+        assert props.is_hidden and props.is_skip_save
+        low, high, st = _fix_scene()
+        assert K.base_mesh(low) is not None                  # (taken when Step 4 is done)
+        AT = (-0.35, -0.85, 0.35)
+        TF.inject(low, "dent", AT)
+
+        def draw():
+            with mock.patch.object(K, "Geo", side_effect=AssertionError("the panel read the mesh")), \
+                    mock.patch.object(K, "_Written", side_effect=AssertionError("the panel read the mesh")):
+                F.stages_ui.FORGE_PT_stages.draw(mock.MagicMock(), bpy.context)
+            rows = fix_ui.rows_for_test(st, bpy.context)
+            assert all(len(r) <= 44 for r in rows), [r for r in rows if len(r) > 44]
+        S.C().select_only(low)
+        draw()
+        assert bpy.ops.forge.fix(tool="select") == {"FINISHED"} and low.mode == "EDIT"
+        bm = bmesh.from_edit_mesh(low.data)
+        geo = K.Geo(bm)
+        tg = K.Target.for_low(low, high)
+        TF._select(low, TF._findings_faces(geo, TF._nearest_face(geo, AT), tg))
+        h0 = K.bm_hash(bmesh.from_edit_mesh(low.data))
+        assert bpy.ops.forge.fix(tool="auto") == {"FINISHED"}, st.error
+        s = fix_ui.STATE["Body"]
+        assert low.mode == "EDIT" and "fixed a dent" in s["rows"][0].lower(), s["rows"]
+        assert K.bm_hash(bmesh.from_edit_mesh(low.data)) != h0 and K.undo_count(low) == 1 and fix_ui.fix_count(low) == 1
+        log = json.loads(low[fix_ui.LOG_PROP])
+        assert log[0]["tool"] == "auto" and log[0]["fp_before"] == h0
+        draw()
+        assert bpy.ops.forge.fix(tool="show_before") == {"FINISHED"} and bpy.data.objects.get(fix_ui.BEFORE)
+        o = bpy.data.objects[fix_ui.BEFORE]
+        assert o.display_type == "WIRE" and o.show_in_front and o.hide_select and len(o.data.polygons)
+        draw()
+        assert bpy.ops.forge.fix(tool="undo_last") == {"FINISHED"} and low.mode == "EDIT"
+        assert K.bm_hash(bmesh.from_edit_mesh(low.data)) == h0 and fix_ui.fix_count(low) == 0
+        assert bpy.data.objects.get(fix_ui.BEFORE) is None
+        # Find problems: the Step runner's job (driven at once headless), its worst spot selected
+        assert bpy.ops.forge.fix(tool="find") == {"FINISHED"}, st.error
+        rep = s["report"]
+        assert rep.spots and "dent" in rep.spots[0].counts and s["index"] == 0, (rep.rows, s)
+        assert all(len(r) <= 44 for r in rep.rows) and rep.rows[0].startswith("1 spot found")
+        sel = [f.index for f in bmesh.from_edit_mesh(low.data).faces if f.select]
+        assert sel == sorted(rep.spots[0].faces)
+        assert bpy.ops.forge.fix(tool="next") == {"FINISHED"} and s["index"] == 0      # (one spot: it wraps)
+        draw()
+        # Keep as is, then Auto fix leaves the kept faces, a manual tool asks first
+        assert bpy.ops.forge.fix(tool="keep") == {"FINISHED"} and s["kept_rows"], s
+        h1 = K.bm_hash(bmesh.from_edit_mesh(low.data))
+        assert bpy.ops.forge.fix(tool="auto") == {"FINISHED"}
+        assert K.bm_hash(bmesh.from_edit_mesh(low.data)) == h1 and "kept" in " ".join(s["rows"]), s["rows"]
+        assert bpy.ops.forge.fix(tool="smooth") == {"FINISHED"} and s["question"], s
+        draw()
+        assert bpy.ops.forge.fix(tool="leave_kept") == {"FINISHED"} and not s["question"]
+        assert K.bm_hash(bmesh.from_edit_mesh(low.data)) == h1
+        # a face deleted by hand blocks Approve, the counts refreshed
+        bm = bmesh.from_edit_mesh(low.data)
+        bm.faces.ensure_lookup_table()
+        bmesh.ops.delete(bm, geom=[bm.faces[5]], context="FACES_ONLY")
+        bmesh.update_edit_mesh(low.data)
+        try:
+            bpy.ops.forge.step(action="retopo_approve")
+        except RuntimeError:
+            pass                                              # (the operator reports the error)
+        assert st.retopo == "review" and "4 open edges since your edits" in st.error, st.error
+        r = json.loads(st.retopo_rep)["parts"]["Body"]
+        assert r["now"]["open_edges"] == 4 and r["open_edges"] == 0     # (Step 4's own count is kept)
+        assert s["block"] and all(len(r) <= 44 for r in s["block"])
+        draw()
+        TF._edit(low)
+        assert bpy.ops.forge.fix(tool="undo_all") == {"FINISHED"}
+        assert K.mesh_hash(low) == K.bm_hash(_base_bm(K.base_mesh(low)))
+        assert bpy.ops.forge.step(action="retopo_approve") == {"FINISHED"} and st.retopo == "approved"
+        assert st.error == "" and np.isfinite(len(low.data.polygons))
+    finally:
+        F.unregister()
+
+
+def test_approve_blocks_every_press_and_rows_follow_undo():
+    """Design 4.8: Approve compares every press with Step 4's own counts, so a hole or a doubled
+    face made since the run blocks it each time it is pressed, until it is gone - a re-check
+    never moves the yardstick. The Step 4 rows show the counts measured again; Undo all fixes
+    measures again, and once the mesh is Step 4's own the rows say it is clean, the block is gone
+    and Approve goes through."""
+    import bmesh
+    sys.path.insert(0, str(ROOT / "tests"))
+    import test_fixkit as TF
+
+    F = importlib.import_module("forge_send")
+    F.register()
+    try:
+        from forge_bpy import rescue
+        from forge_send import fix_ui
+        from forge_send import stages_late as L
+        from forge_send import steps as S
+
+        def approve():
+            try:
+                return bpy.ops.forge.step(action="retopo_approve")
+            except RuntimeError:
+                return {"CANCELLED"}                         # (the operator reports the error)
+
+        def not_clean(st):
+            return [str(x) for x in L._retopo_rows(json.loads(st.retopo_rep)) if "not clean" in str(x)]
+
+        for case in ("delete", "duplicate", "object mode"):
+            bpy.ops.wm.read_homefile(use_empty=True)
+            low, high, st = _fix_scene()
+            S.C().select_only(low)
+            if case == "object mode":                          # (no fix logged: the fingerprint differs)
+                bm = bmesh.new()
+                bm.from_mesh(low.data)
+                bm.faces.ensure_lookup_table()
+                bmesh.ops.delete(bm, geom=[bm.faces[5]], context="FACES_ONLY")
+                bm.to_mesh(low.data)
+                bm.free()
+            else:
+                assert bpy.ops.forge.fix(tool="select") == {"FINISHED"}
+                bm = bmesh.from_edit_mesh(low.data)
+                bm.faces.ensure_lookup_table()
+                if case == "delete":
+                    bmesh.ops.delete(bm, geom=[bm.faces[5]], context="FACES_ONLY")
+                else:
+                    bmesh.ops.duplicate(bm, geom=[bm.faces[5]])
+                bmesh.update_edit_mesh(low.data)
+            assert not not_clean(st)
+            for press in range(3):
+                assert approve() == {"CANCELLED"}, (case, press)
+                assert st.retopo == "review" and "4 open edges since your edits" in st.error, (case, press, st.error)
+                r = json.loads(st.retopo_rep)["parts"]["Body"]
+                assert r["open_edges"] == 0 and r["stacked"] == 0 and r["now"]["open_edges"] == 4, (case, r)
+                assert not_clean(st) and "4 open" in not_clean(st)[0], not_clean(st)
+            if case == "duplicate":
+                assert r["now"]["stacked"] > 0 and "doubled" in st.error
+            TF._edit(low)
+            assert bpy.ops.forge.fix(tool="undo_all") == {"FINISHED"}
+            importlib.import_module("forge_bpy.fixkit").sync(low)
+            assert int(rescue.mesh_defects(low.data)[0]) == 0
+            assert not not_clean(st), not_clean(st)
+            assert "now" not in json.loads(st.retopo_rep)["parts"]["Body"]
+            s = fix_ui.state("Body")
+            assert not s["block"] and st.error == "", (s["block"], st.error)
+            assert approve() == {"FINISHED"} and st.retopo == "approved", case
+    finally:
+        F.unregister()
+
+
+def _base_bm(me):
+    import bmesh
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    return bm
+
+
+def test_fix_box_both_sides_only_on_a_mirrored_body_and_find_stops():
+    """The Both sides checkbox shows only when Step 4 mirrored the part (from the report: the
+    panel reads no mesh); Find problems' job stops on Stop and leaves the mesh as it was."""
+    from unittest import mock
+
+    F = importlib.import_module("forge_send")
+    F.register()
+    try:
+        from forge_bpy import fixkit as K
+        from forge_send import fix_ui
+        from forge_send import stages_late as L
+        low, high, st = _fix_scene()
+        assert not fix_ui._mirrored(st, low)
+        rep = json.loads(st.retopo_rep)
+        rep["parts"]["Body"]["fit_target"] = {"mirror": "left", "x0": 0.0, "side": "left"}
+        st.retopo_rep = json.dumps(rep)
+        assert fix_ui._mirrored(st, low)
+        layout = mock.MagicMock()
+        F.stages_ui.FORGE_PT_stages.draw(mock.MagicMock(layout=layout), bpy.context)
+        h0 = K.mesh_hash(low)
+        # Stop: the job is stopped after its first step (in Blender a timer drives it)
+        target = fix_ui._target(st, low)
+        gen = fix_ui._find_job(low, target, None, "Body")
+        L._JOB.update({"gen": gen, "on_done": lambda *a: None, "label": fix_ui.FIND_JOB, "started": 0})
+        next(gen)
+        assert bpy.ops.forge.stop_job() == {"FINISHED"} and not L.job_running()
+        assert K.mesh_hash(low) == h0 and "Stopped" in st.error
+    finally:
+        F.unregister()

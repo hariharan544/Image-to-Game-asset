@@ -12,6 +12,7 @@ import traceback
 import bpy
 from bpy.props import StringProperty
 
+from . import fix_ui
 from . import steps as S
 
 ORDER = ["brief", "assemble", "repair", "retopo", "uv", "bake", "colour", "rig", "export"]
@@ -157,6 +158,16 @@ def _approve(st, stage: str, context, op) -> None:
     _save(op)
 
 
+def _fix_bases() -> None:
+    """Step 4 is done: the fix tools' base (FORGE_fixbase_<part>: the new mesh exactly as Step 4
+    left it) is taken now, so an edit made before the first fix is not mistaken for Step 4's;
+    the fix box forgets what it showed for the old meshes."""
+    fix_ui.clear()
+    fk = S._mod("fixkit")
+    for o in S.lows():
+        fk.make_base(o)
+
+
 def _shading(context, kind: str) -> None:
     for area in context.screen.areas:
         if area.type == "VIEW_3D":
@@ -273,6 +284,7 @@ class FORGE_OT_step(bpy.types.Operator):
             S.clay_lows()
             _clean_view(bpy.context)
             _save_rep(st, "retopo_rep", rep)
+            _fix_bases()
             st.retopo = "review"
         run(st, "retopology (Quad Remesher)" if qr else "retopology",
             lambda: S.run_retopo(st.budget, qr, st.detail, st.symmetry), done)
@@ -308,6 +320,7 @@ class FORGE_OT_step(bpy.types.Operator):
             S.clay_lows()
             _clean_view(bpy.context)
             _save_rep(st, "retopo_rep", merged)
+            _fix_bases()
             st.retopo = "review"
         run(st, f"retopology of {len(only)} part(s)", lambda: S.run_retopo(st.budget, qr, st.detail,
                                                                           st.symmetry, only=only), done)
@@ -315,8 +328,8 @@ class FORGE_OT_step(bpy.types.Operator):
     def do_retopo_show_defects(self, context, st):
         """Select and frame the open / broken edges of the new meshes that are not clean."""
         rep = json.loads(st.retopo_rep or "{}").get("parts", {})
-        bad = [o for o in S.lows() if any(rep.get(o.get("forge_part"), {}).get(k) for k in
-                                          ("open_edges", "bad_edges", "loose", "stacked"))]
+        bad = [o for o in S.lows() if any(fix_ui.shown(rep.get(o.get("forge_part"), {})).get(k) for k in
+                                          fix_ui.DEFECT_KEYS)]
         if not bad:
             self.report({"INFO"}, "No open or broken edges")
             return
@@ -394,6 +407,7 @@ class FORGE_OT_step(bpy.types.Operator):
 
     def do_retopo_undo(self, context, st):
         S.undo_retopo()
+        fix_ui.clear()
         st.retopo = "todo"
         st.retopo_rep = "{}"
         _start_step(st, "retopo")
@@ -418,6 +432,24 @@ class FORGE_OT_step(bpy.types.Operator):
             self.report({"ERROR"}, f"No new mesh yet for {', '.join(missing)}: select it and "
                                    "Run for selected parts")
             return
+        # (design 4.8: a new mesh changed since the run - a fix, an edit with Blender's own tools -
+        # is checked again; a hole or a doubled face made since then blocks Approve)
+        block = fix_ui.recheck(st)
+        body = S.body_low()
+        s = fix_ui.state(fix_ui.part_of(body)) if body is not None else {}
+        if body is not None:
+            s["block"] = block
+        if block:
+            st.error = " ".join(block)
+            self.report({"ERROR"}, st.error)
+            return
+        fix_ui.clear_before()
+        st.error = ""
+        logs = {fix_ui.part_of(o): json.loads(o.get(fix_ui.LOG_PROP) or "[]") for o in S.lows()
+                if o.get(fix_ui.LOG_PROP)}
+        if logs:
+            from .stages_ui import _log
+            _log(context, "retopo", "fixes", {"fixes": logs})     # (training data with the approval)
         for o in S.parts():
             o.location.x = 0.0
             o.hide_set(True)
@@ -703,6 +735,7 @@ def _joint_rows(r):
 def _retopo_rows(rep):
     out = []
     for part, r in rep.get("parts", {}).items():
+        r = fix_ui.shown(r)                 # (counts measured again since the director's edits)
         m = str(r.get("method", ""))
         icon = GOOD if m.startswith("quadremesher") and "failed" not in m else (BAD if m.startswith("failed") else WARN)
         sh = r.get("shape")
@@ -772,7 +805,10 @@ def _retopo_rows(rep):
     for name in rep.get("missing", []):
         out += _wrapped(WARN, f"{name}: no new mesh yet - select it, Run for selected parts", rest="    ")
     if rep.get("total_tris"):
-        out.append(("INFO", f"total {rep['total_tris']:,} triangles"))
+        parts = rep.get("parts", {}).values()
+        total = (sum(int(fix_ui.shown(r).get("tris_after", 0)) for r in parts)
+                 if any("now" in r for r in parts) else rep["total_tris"])
+        out.append(("INFO", f"total {total:,} triangles"))
     reg = rep.get("regions") or {}
     if reg:
         tot = max(sum(reg.values()), 1)
@@ -1362,12 +1398,14 @@ def _draw_retopo(col, st):
             "retopo_run_selected"
     if st.retopo == "review" and rep:
         _rows(col.column(align=True), _retopo_rows(rep))
-        if any(r.get("open_edges") or r.get("bad_edges") or r.get("loose") for r in rep.get("parts", {}).values()):
+        if any(fix_ui.shown(r).get(k) for r in rep.get("parts", {}).values()
+               for k in ("open_edges", "bad_edges", "loose")):
             col.operator("forge.step", text="Show the problem edges", icon="ZOOM_SELECTED").action = \
                 "retopo_show_defects"
         row = col.row(align=True)
         row.operator("forge.step", text="Compare with original", icon="MOD_MIRROR").action = "retopo_compare"
         col.label(text="Press Z > Wireframe to see the quads.", icon="INFO")
+        fix_ui.draw(col, st, bpy.context)
         _approve_btn(col, "retopo")
         _btn(col, "retopo_undo", "Undo retopology", "CANCEL", alert=True)
 
@@ -1599,6 +1637,7 @@ def _on_load(*_args):
         S._mod("fixkit").clear_cache()
     except Exception:                     # noqa: BLE001
         pass
+    fix_ui.STATE.clear()
 
 
 def register_handlers():
@@ -1695,4 +1734,4 @@ class FORGE_OT_stop_job(bpy.types.Operator):
         return {"FINISHED"}
 
 
-CLASSES = (FORGE_OT_step, FORGE_OT_import_retexture, FORGE_OT_uv_compare, FORGE_OT_stop_job)
+CLASSES = (FORGE_OT_step, FORGE_OT_import_retexture, FORGE_OT_uv_compare, FORGE_OT_stop_job) + fix_ui.CLASSES
