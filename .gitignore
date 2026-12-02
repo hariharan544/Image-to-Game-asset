@@ -16,3 +16,5 @@ venv/
 .pytest_cache/
 # blender
 *.blend1
+# reference books (copyrighted, never committed)
+books/
