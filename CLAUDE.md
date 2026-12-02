@@ -7,6 +7,8 @@ by logic it can explain, and ask the director only for decisions (what the asset
 moves, which option looks right), never for hand work.
 
 - Improve the tools, never hand-fix one model's bug. Fix the mechanism by principle.
+- Topology follows docs/plan/PRINCIPLES.md (the director's four topology books, merged by
+  topic, each rule with its mobile-game fit, how Forge applies it and a measurable check).
 - Build universal tools: no constants tuned to one body; sizes as ratios of the local edge or
   the model size; the same result at any scale and in any run.
 - Ask first, then build: an asset's type and intended use (hero, story NPC, pedestrian,
