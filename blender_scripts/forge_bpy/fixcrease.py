@@ -73,7 +73,7 @@ walked in vertex-id order and the new mesh in index order after fixkit.sort_new,
 id. Two path costs or distances within TIE_E x e of each other are a tie (the float noise of the
 model's scale, never its last bits, would choose otherwise): a shortest path takes, from its end
 back, the lowest-index neighbour within that of the cheapest; a line sample as near to two faces
-(on the edge they share) belongs to both. So the same clicks give the same line and the same
+lies on the edge they share and belongs to that edge, not to either face. So the same clicks give the same line and the same
 mesh at x0.01, x1 and x100 and under any PYTHONHASHSEED.
 """
 
@@ -951,8 +951,8 @@ def _dense(line: Line, step: float) -> tuple:
 
 def _nearest_faces(tree, q, reach: float, floor: float) -> list:
     """Every face of a BVH tree as near to q as the nearest one (to `floor`), within reach: a
-    point on the edge two faces share belongs to both - the float noise of the model's scale
-    never picks one of them."""
+    point on the edge two faces share is as near to both - the float noise of the model's scale
+    never picks one of them (_along then gives it to that edge)."""
     from mathutils import Vector
     v = Vector(q)
     h = tree.find_nearest(v, reach)
