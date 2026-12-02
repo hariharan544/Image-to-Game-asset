@@ -28,7 +28,7 @@ def main() -> int:
     for pdf in pdfs:
         reader = PdfReader(str(pdf))
         n = len(reader.pages)
-        for old in out.glob(f"{pdf.stem}_part*.pdf"):      # (parts from an earlier run)
+        for old in out.glob(f"{pdf.stem}_p*.pdf"):      # (parts from an earlier run)
             old.unlink()
         mb = pdf.stat().st_size / 1e6
         per = max(1, math.floor(n * LIMIT_MB / max(mb, 1e-6)))
