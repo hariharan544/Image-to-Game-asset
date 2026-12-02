@@ -85,11 +85,18 @@ def part_of(o) -> str:
 
 
 def the_low(context):
-    """The new mesh being fixed: the one in Edit Mode, else the active new mesh, else the body's."""
+    """The new mesh being fixed: the one in Edit Mode, else the active new mesh, else the body's,
+    else (a model whose parts were never marked body or prop, as a Tripo multi-part model can be)
+    the new mesh with the most faces, ties by name. The box is never hidden while Step 4 has a
+    new mesh to fix."""
     ob = context.edit_object or context.active_object
     if ob is not None and ob.type == "MESH" and ob.get(S.C().ROLE_PROP) == "low":
         return ob
-    return S.body_low()
+    body = S.body_low()
+    if body is not None:
+        return body
+    lows = [o for o in S.lows() if o.type == "MESH"]
+    return max(lows, key=lambda o: (len(o.data.polygons), o.name)) if lows else None
 
 
 def high_of(low):
@@ -644,7 +651,7 @@ def recheck(st) -> list:
 def _recheck_after_undo(st) -> None:
     """After Undo last / Undo all: the counts are measured again, and a block shown since a
     refused Approve is redrawn from them (gone, with its error, once the mesh is clean)."""
-    body = S.body_low()
+    body = the_low(bpy.context)
     s = state(part_of(body)) if body is not None else {}
     old = " ".join(s.get("block") or [])
     rows = recheck(st)

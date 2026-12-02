@@ -614,6 +614,24 @@ def _fix_scene():
     return low, high, st
 
 
+def test_fix_box_shows_when_no_part_is_marked_body():
+    """A Tripo multi-part model whose parts were never marked body or prop (the director's bull:
+    tripo_node_* parts): the box 'Fix part of the new mesh' still shows, on the largest new mesh,
+    while another object is active."""
+    F = importlib.import_module("forge_send")
+    F.register()
+    try:
+        from forge_send import fix_ui
+        low, high, st = _fix_scene()
+        del low["forge_kind"], high["forge_kind"]
+        bpy.context.view_layer.objects.active = high
+        assert fix_ui.the_low(bpy.context) is low
+        rows = fix_ui.rows_for_test(st, bpy.context)
+        assert "Select the area" in rows and "Follow crease" in rows, rows
+    finally:
+        F.unregister()
+
+
 def test_fix_box_in_edit_mode():
     """The Step 4 box 'Fix part of the new mesh', clicked through headless (design 11, F3): the
     operator is UNDO only with a hidden tool property; Select the area puts the new mesh in Edit

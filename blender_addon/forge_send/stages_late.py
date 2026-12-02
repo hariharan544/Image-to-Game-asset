@@ -435,7 +435,7 @@ class FORGE_OT_step(bpy.types.Operator):
         # (design 4.8: a new mesh changed since the run - a fix, an edit with Blender's own tools -
         # is checked again; a hole or a doubled face made since then blocks Approve)
         block = fix_ui.recheck(st)
-        body = S.body_low()
+        body = fix_ui.the_low(bpy.context)
         s = fix_ui.state(fix_ui.part_of(body)) if body is not None else {}
         if body is not None:
             s["block"] = block
