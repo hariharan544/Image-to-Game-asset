@@ -28,16 +28,29 @@ def main() -> int:
     for pdf in pdfs:
         reader = PdfReader(str(pdf))
         n = len(reader.pages)
+        for old in out.glob(f"{pdf.stem}_part*.pdf"):      # (parts from an earlier run)
+            old.unlink()
         mb = pdf.stat().st_size / 1e6
         per = max(1, math.floor(n * LIMIT_MB / max(mb, 1e-6)))
-        for k, start in enumerate(range(0, n, per), 1):
+        spans = [(s, min(s + per, n)) for s in range(0, n, per)]
+        written = []
+        while spans:
+            a, b = spans.pop(0)
             w = PdfWriter()
-            for i in range(start, min(start + per, n)):
+            for i in range(a, b):
                 w.add_page(reader.pages[i])
-            name = out / f"{pdf.stem}_part{k}_p{start + 1}-{min(start + per, n)}.pdf"
+            name = out / f"{pdf.stem}_p{a + 1:03d}-{b:03d}.pdf"
             with open(name, "wb") as fh:
                 w.write(fh)
-            print(f"{name.name}: {name.stat().st_size / 1e6:.1f} MB")
+            size = name.stat().st_size / 1e6
+            if size > LIMIT_MB and b - a > 1:     # pages differ in size: halve a part that is too big
+                name.unlink()
+                mid = (a + b) // 2
+                spans[:0] = [(a, mid), (mid, b)]
+                continue
+            written.append((name.name, size))
+        for nm, size in sorted(written):
+            print(f"{nm}: {size:.1f} MB")
     print(f"Done. Upload the files in {out}.")
     return 0
 
