@@ -1595,7 +1595,7 @@ class Target:
         return ph, flip
 
     # -- the original's creases
-    def crease_points(self, centres_low: np.ndarray, radius: float, e: float, src: int) -> dict:
+    def crease_points(self, centres_low: np.ndarray, radius: float, e: float, src: int, where: str | None = None) -> dict:
         """Points of the original's sharp creases within `radius` of the points (low space), for
         fit source `src`: the midpoints of the original's edges whose faces meet at SHARP degrees
         or more, kept where the original's normal turns SHARP degrees or more across
@@ -1603,8 +1603,11 @@ class Target:
         averaged over its facets within SMOOTH x the half width, so the test moves smoothly with
         the model's last float bits) - a crease at the low's own scale, not a fold of the
         original's finer facets. The original's polygons are taken by their extent (any polygon
-        whose box comes within radius), not by their corners. Returns {'co', 'no', 'dir' (along
-        the crease), 'edge' (the original's two vertex ids, for chaining)}, low space."""
+        whose box comes within radius), not by their corners. where: 'strict' (only where Step
+        4's plan holds the original strictly, none without a plan) or 'all' (everywhere: Follow
+        crease, and Auto fix's crease rungs on the director's own selection); CREASE_WHERE when
+        None. Returns {'co', 'no', 'dir' (along the crease), 'edge' (the original's two vertex
+        ids, for chaining)}, low space."""
         from mathutils.kdtree import KDTree
         centres_low = np.asarray(centres_low, np.float64).reshape(-1, 3)
         empty = {"co": np.zeros((0, 3)), "no": np.zeros((0, 3)), "dir": np.zeros((0, 3)),
@@ -1641,7 +1644,7 @@ class Target:
         na, nb = PN[fa], PN[fb]
         dots = np.clip((na * nb).sum(axis=1), -1.0, 1.0)
         sharp = np.flatnonzero(np.degrees(np.arccos(dots)) >= SHARP)
-        if CREASE_WHERE == "strict":
+        if (CREASE_WHERE if where is None else where) == "strict":
             # where Step 4's plan holds the original strictly (the face: carve cuts its creases
             # in, its rows measure how many it keeps); elsewhere a crease the remesher bridges
             # goes into the detail bake's normal map, as Step 4 says. With no plan (a prop, a
@@ -2298,9 +2301,9 @@ def _folds(geo: Geo, faces, target: Target, e: float) -> list:
                   f"a fold ({len(i)} faces turned over)", lambda v: 0.0, lambda v: max(v) / 90.0)
 
 
-def _patch_creases(geo: Geo, faces, target: Target, e: float) -> dict:
+def _patch_creases(geo: Geo, faces, target: Target, e: float, where: str | None = None) -> dict:
     """Crease points of the original under the patch faces, per fit source, with the patch
-    face each lies on (the nearest low face within e)."""
+    face each lies on (the nearest low face within e). where: as Target.crease_points."""
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
     out = {"co": [], "no": [], "dir": [], "edge": [], "face": [], "surf": []}
@@ -2323,7 +2326,7 @@ def _patch_creases(geo: Geo, faces, target: Target, e: float) -> dict:
         fl = by_src[src]
         C = geo.centres[fl]
         radius = float(np.maximum.reduceat(geo.sides, geo.ls)[fl].max())
-        cp = target.crease_points(C, radius, e, src)
+        cp = target.crease_points(C, radius, e, src, where)
         for i in range(len(cp["co"])):
             p = Vector(cp["co"][i])
             h = low.find_nearest(p, e)

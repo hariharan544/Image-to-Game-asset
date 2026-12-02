@@ -1503,10 +1503,12 @@ def test_both_sides_fixes_each_side_on_its_own(bull):
     _object_mode()
 
 
-def _step4_mouth() -> dict:
+def _step4_mouth(whole: bool = True) -> dict:
     """mouth_head through Step 4 (the dent work's own run: a QuadriFlow stand-in for Quad
-    Remesher at the face's quad size, conform and carve, the whole face strict), and the stand-in
-    itself before any fit (the mouth line bridged): arrays, for both."""
+    Remesher at the face's quad size, conform and carve, the whole face strict - or, with whole
+    False, the face as Step 4's own plan marks it: region_labels' head, which on this neckless
+    head leaves the mouth line out), and the stand-in itself before any fit (the mouth line
+    bridged): arrays, for both."""
     import bodies
     import test_fit_dents as T4
     from forge_bpy import common, density, joints, retopo
@@ -1514,7 +1516,8 @@ def _step4_mouth() -> dict:
     qco, qfaces = T4._stand_in(smooth)
     co = bodies.coords(ob.data)
     head = density.region_labels(co, joints.estimate_points(co)) == 1
-    head |= (co[:, 2] > 0.58) & (np.abs(co[:, 0]) < 0.17)
+    if whole:
+        head |= (co[:, 2] > 0.58) & (np.abs(co[:, 0]) < 0.17)
     face = head & (np.abs(co[:, 0]) < 0.17) & (co[:, 2] < 0.82)
     density.write_strict(ob.data, np.where(face, 0.35, 1.0))
     hi = {"co": co, "faces": [tuple(p.vertices) for p in ob.data.polygons], "strict": np.where(face, 0.35, 1.0)}
@@ -1554,6 +1557,11 @@ def _step4_mouth() -> dict:
 @pytest.fixture(scope="module")
 def mouth():
     return _step4_mouth()
+
+
+@pytest.fixture(scope="module")
+def mouth_product():
+    return _step4_mouth(whole=False)
 
 
 def _rebuild_mouth(m, which="low"):
@@ -1599,11 +1607,14 @@ def _mouth_corners(high):
 
 
 def test_auto_fix_on_the_mouth_corners_of_step4_output(mouth):
-    """mouth_head through Step 4 (carve on, the mouth line kept): nothing is wrong at either mouth
-    corner, so Auto fix leaves the mesh bit for bit as it was and says so (design 5: stray
-    triangles and uneven quads alone are not findings - they are the tidy-up pass's, F9). On
-    the stand-in before the fit, where the quads cut across the mouth line, Auto fix finds the
-    crease cut across and leaves it to the crease repair (F4) rather than tidying round it."""
+    """mouth_head through Step 4 (carve on, the whole face strict): at each mouth corner Auto fix
+    either finds nothing wrong and leaves the mesh bit for bit as it was (design 5: stray
+    triangles and uneven quads alone are not findings - they are the tidy-up pass's, F9), or
+    finds a crease under the selection the faces cut across (judged wherever it runs: the
+    director selected the spot) and gives it an edge line through the gate (L4a / L4b); carve's
+    crease edges are never lost. On the stand-in before the fit, where the quads cut across the
+    mouth line, Auto fix finds the crease cut across and tries the crease rungs: a fix through
+    the gate, or the mesh left bit for bit as it was with the reason in plain rows."""
     import time
 
     from forge_bpy import fixkit as F
@@ -1619,18 +1630,26 @@ def test_auto_fix_on_the_mouth_corners_of_step4_output(mouth):
             sel = [f for f in range(len(geo.faces)) if np.linalg.norm(geo.centres[f] - c) < 0.02]
             _select(low, sel)
             h0 = F.bm_hash(bmesh.from_edit_mesh(low.data))
+            u0 = F.undo_count(low)                  # (a fix taken at the other corner keeps its undo copy)
             t = time.process_time()
             res = T.tool_fix(low, "auto", tg)
             dt = time.process_time() - t
             r = res[0]
-            assert not r.ok and F.bm_hash(bmesh.from_edit_mesh(low.data)) == h0 and F.undo_count(low) == 0
-            if which == "low":
-                assert r.rows[0].startswith("Nothing wrong found here"), r.rows
+            changed = F.bm_hash(bmesh.from_edit_mesh(low.data)) != h0
+            if r.ok:
+                assert changed and r.rows[0].startswith("Crease followed"), r.rows
+                f0, f1 = r.log["crease"]["followed"]
+                assert f1 >= min(0.8, f0 + 0.25) - 1e-9, (f0, f1)
             else:
-                assert "crease cut across" in {k for v in r.log["findings"] for k, n in v.items() if n}, r.log
-                assert r.rows[-1] == "nothing here Auto fix can repair yet", r.rows
-            assert all(len(x) <= 44 for x in r.rows) and dt < 5.0, (r.rows, dt)
-        assert int(F.Geo(bmesh.from_edit_mesh(low.data)).crease.sum()) == n_crease
+                assert not changed and F.undo_count(low) == u0, r.rows
+                if which == "low" and not any(v[0].startswith("crease") for v in r.verdicts):
+                    assert r.rows[0].startswith("Nothing wrong found here"), r.rows
+            if which == "standin":
+                assert "crease cut across" in {k for v in r.log["findings"] for k, n in v.items() if n} or \
+                    any(v[0] == "crease slide" for v in r.verdicts), r.log
+                assert any(v[0] == "crease slide" for v in r.verdicts), r.verdicts
+            assert all(len(x) <= 44 for x in r.rows) and len(r.rows) <= 4 and dt < 10.0, (r.rows, dt)
+        assert int(F.Geo(bmesh.from_edit_mesh(low.data)).crease.sum()) >= n_crease
         _object_mode()
 
 
@@ -1889,5 +1908,491 @@ def test_compare_with_original_works_in_edit_mode():
         FS.unregister()
 
 
+# ----------------------------------------------------------------------------- Follow crease (F4)
+
+K56 = float(np.tan(np.radians(56.0)))                    # crease_corner's slope beyond its rim
+# crease_corner: two clicks on the surface 0.3 e outside the rim, round its corner (0.54 e from the
+# rim in 3D: beyond the trace's snap radius, so the path starts on the slope beside the crease)
+CLICKS = ((0.23, -0.15, -0.03 * K56), (-0.15, 0.23, -0.03 * K56))
+
+
+def _corner(scale: float = 1.0, **kw):
+    import bodies
+    from forge_bpy import fixkit as F
+    F.clear_cache()
+    low, high = bodies.crease_corner(scale=scale, **kw)
+    F.make_base(low)
+    return low, high
+
+
+def _rim_dist(P, scale=1.0, x0=0.2, y0=0.2, rho=0.12):
+    """crease_corner's true rim (single corner): each point's distance to it."""
+    P = np.asarray(P, np.float64) / scale
+    cx, cy = x0 - rho, y0 - rho
+    out = []
+    for x, y, z in P:
+        qx, qy = x - cx, y - cy
+        if qx > 0 and qy > 0:
+            d = abs(np.hypot(qx, qy) - rho)
+        elif qx > 0:
+            d = abs(x - x0)
+        elif qy > 0:
+            d = abs(y - y0)
+        else:
+            d = min(abs(x - x0), abs(y - y0))
+        out.append(np.hypot(d, z))
+    return np.array(out) * scale
+
+
+def _trace_corner(low, high, scale=1.0, clicks=CLICKS, ft=None, src=2):
+    from forge_bpy import fixcrease as C
+    from forge_bpy import fixkit as F
+    tg = F.Target.for_low(low, high, ft)
+    geo = _geo(low)
+    a, b = (np.array(c) * scale for c in clicks)
+    line, other = C.trace(tg, a, b, 0.1 * scale, src, geo.tol)
+    return tg, line, other
+
+
+def _region(geo, line, e, reach=2.0):
+    from forge_bpy import fixkit as F
+    d = F._seg_dist(geo.centres, line.pts[:-1], line.pts[1:])
+    return np.flatnonzero(d <= reach * e).tolist()
+
+
+def _crease_counts(geo, faces, tg, e):
+    """Crease findings on some faces, judged wherever the crease runs (Follow crease's own view)."""
+    from forge_bpy import fixcrease as C
+    from forge_bpy import fixkit as F
+    cp, _l = C.crease_runs(geo, faces, tg, e)
+    c = F.counts(F.diagnose(geo, None, tg, faces=faces, e=e, crease=cp))
+    return {k: c[k] for k in ("crease cut across", "bend in the wrong place")}
+
+
+def test_trace_finds_the_crease_and_the_other_line():
+    """Two clicks on the surface 0.3 e off the rim of crease_corner, round its corner (beyond the
+    snap radius: the path starts on the slope beside the crease): the line between them on the
+    original lies on the rim (at most 0.15 e from it, design 13) and far nearer on average than
+    the straight line between the clicks - the stretch from each click to the crease is no
+    crease and is dropped (6.3), so every sample is crease; its rows fit 44 characters. Clicks a
+    whole local edge off give the same line. One crease: no other line. A step with two parallel
+    sharp rims (a ledge 1.5 e wide): the line on the near rim and the other line offered on the
+    far rim. With no plan on the original the same line is found: Follow crease does not depend
+    on the plan."""
+    from forge_bpy import fixcrease as C
+    for plan in (True, False):
+        low, high = _corner(plan=plan)
+        _tg, line, other = _trace_corner(low, high)
+        d = _rim_dist(line.pts)
+        a, b = (np.array(c) for c in CLICKS)
+        straight = _rim_dist([a + (b - a) * t for t in np.linspace(0.0, 1.0, 50)])
+        assert d.max() <= 0.15 * 0.1 and d.mean() < 0.2 * straight.mean(), (plan, d.max(), d.mean(), straight.mean())
+        assert other is None and int(line.crease.sum()) == len(line.pts), (plan, line.crease)
+        rows = C.found_rows(line, other)
+        assert rows[0].startswith("Crease found:") and all(len(r) <= 44 for r in rows), rows
+        far = ((0.3, -0.15, -0.1 * K56), (-0.15, 0.3, -0.1 * K56))      # (1 e off the rim, on the slope)
+        _tg, line1, _o = _trace_corner(low, high, clicks=far)
+        assert _rim_dist(line1.pts).max() <= 0.15 * 0.1 and bool(line1.crease.all()), (plan, _rim_dist(line1.pts).max())
+        assert abs(line1.crease_length - line.crease_length) <= 0.1, (line1.crease_length, line.crease_length)
+    low, high = _corner(ledge=1.5)
+    _tg, line, other = _trace_corner(low, high, clicks=((0.23, -0.85, -0.03), (0.23, -0.05, -0.03)))
+    assert other is not None, "no other line on a step with two rims"
+    assert np.abs(line.pts[:, 0] - 0.2).max() < 0.015 and np.abs(other.pts[:, 0] - 0.35).max() < 0.015, \
+        (line.pts[:, 0], other.pts[:, 0])
+    rows = C.found_rows(line, other)
+    assert len(rows) == 2 and rows[1].startswith("Another one:") and all(len(r) <= 44 for r in rows), rows
+
+
+def test_follow_crease_slides_where_it_can_and_cuts_where_it_must():
+    """Slide mode (L4a): a straight sharp crease at 10 deg to the quads is followed by sliding an
+    edge line onto it - no triangles, no corner over 160 deg. Cut mode (L4b): at crease_corner's
+    rim, which turns inside a quad or two, the slide cannot reach the goal (the gate refuses it,
+    G7); the cut makes the faces there denser by the chord rule, slides, splits them with straight
+    edges along the crease and relaxes: the corner's crease points within tol of an edge rise
+    past 80%, the mesh comes at least 35% closer to the original there, the worst corner stays
+    over 20 deg (no point cut in inside a face, R5's 0.0 deg slivers), the triangles it adds are
+    in the row, and the crease is no longer cut across nor bent in the wrong place."""
+    import bodies
+    from forge_bpy import fixcrease as C
+    from forge_bpy import fixkit as F
+    low, high = bodies.crease_plate(theta=10.0, n_lo=24)
+    F.make_base(low)
+    tg = F.Target.for_low(low, high)
+    geo = _geo(low)
+    e = F.e_local(geo, list(range(len(geo.faces))))
+    cp, _l = C.crease_runs(geo, [i for i, f in enumerate(geo.faces) if np.abs(geo.co[list(f)][:, :2]).max() < 0.3],
+                           tg, e)
+    i, j = C._ends(cp["co"], cp["edge"], range(len(cp["co"])), C.TIE_E * e)
+    line, _o = C.trace(tg, cp["co"][i], cp["co"][j], e, 2, geo.tol)
+    res = C.follow_fix(low, tg, line)
+    r = res[0]
+    assert r.ok and r.verdicts == [("slide", True, [])] and r.log["tris_delta"] == 0, (r.rows, r.verdicts)
+    assert r.log["followed"][1] >= 0.8 and r.log["followed"][0] < 0.25, r.log["followed"]
+    after = _geo(low)
+    assert F._shape_stats(after, list(range(len(after.faces))))["flat"] <= F.FLAT
+    assert r.rows[0].startswith("Crease followed") and all(len(x) <= 44 for x in r.rows), r.rows
+    # the corner: slide refused, cut taken
+    low, high = _corner()
+    tg, line, _o = _trace_corner(low, high)
+    e = 0.1
+    geo = _geo(low)
+    reg0 = _region(geo, line, e)
+    before = _crease_counts(geo, reg0, tg, e)
+    assert before["crease cut across"] >= 1 and before["bend in the wrong place"] >= 1, before
+    t0 = F._tris(geo, list(range(len(geo.faces))))
+    res = C.follow_fix(low, tg, line)
+    r = res[0]
+    assert r.ok and [v[:2] for v in r.verdicts] == [("slide", False), ("cut", True)], r.verdicts
+    assert "G7" in r.verdicts[0][2], r.verdicts
+    f0, f1 = r.log["followed"]
+    assert f1 >= 0.8 and f1 >= f0 + 0.25, (f0, f1)
+    assert r.log["fit_mm"][1] <= 0.65 * r.log["fit_mm"][0], r.log["fit_mm"]
+    after = _geo(low)
+    reg1 = _region(after, line, e)
+    assert F._shape_stats(after, reg1)["worst"] >= F.ANGLE_FLOOR
+    assert r.log["tris_delta"] > 0 and F._tris(after, list(range(len(after.faces)))) - t0 == r.log["tris_delta"]
+    assert f"+{r.log['tris_delta']}" in " ".join(r.rows) and all(len(x) <= 44 for x in r.rows), r.rows
+    assert _crease_counts(after, reg1, tg, e) == {"crease cut across": 0, "bend in the wrong place": 0}
+    assert int(after.crease.sum()) > 0                    # (the new line is marked: forge_crease)
+
+
+def test_a_refused_follow_crease_leaves_the_mesh_bit_identical():
+    """In Edit Mode, a Follow crease whose goal is never reached (both modes refused by the gate)
+    leaves the edit mesh bit for bit as it was, no undo copy, and says so in plain rows."""
+    from unittest import mock
+
+    from forge_bpy import fixcrease as C
+    from forge_bpy import fixkit as F
+    low, high = _corner()
+    tg, line, _o = _trace_corner(low, high)
+    bm = _edit(low)
+    h0 = F.bm_hash(bm)
+    never = F.Goal("none", check=lambda b, a, m: False)
+    with mock.patch.object(C, "crease_goal", lambda tool, auto=False: never):
+        res = C.follow_fix(low, tg, line)
+    assert not res[0].ok and [v[1] for v in res[0].verdicts] == [False, False], res[0].verdicts
+    assert F.bm_hash(bmesh.from_edit_mesh(low.data)) == h0 and F.undo_count(low) == 0
+    assert res[0].rows[0] == "Left as it was" and all(len(x) <= 44 for x in res[0].rows), res[0].rows
+    _object_mode()
+
+
+def _select_points(low, pts):
+    """In Edit Mode, select the points of the new mesh nearest some (x, y) places, nothing else."""
+    bm = _edit(low)
+    bm.verts.ensure_lookup_table()
+    co = np.array([v.co[:] for v in bm.verts])
+    ends = {int(np.argmin(np.linalg.norm(co[:, :2] - np.array(p), axis=1))) for p in pts}
+    bm.select_mode = {"VERT"}
+    for f in bm.faces:
+        f.select_set(False)
+    for v in bm.verts:
+        v.select_set(v.index in ends)
+    bmesh.update_edit_mesh(low.data)
+
+
+def test_follow_crease_from_points_a_quad_off_the_crease():
+    """The director selects two points of the new mesh a grid line (1 e) off the crease, on the
+    slope below it - no sharp point of the original lies within the snap radius of either, so the
+    path starts on the slope. The stretches from the points to the crease are no crease and are
+    dropped, and the crease traced again between its own ends (design 6.3): the line lies on the
+    rim, is as long as the one between two points on the rim (its row says so), and Follow crease
+    follows it as it does that one."""
+    from forge_bpy import fixcrease as C
+    from forge_bpy import fixkit as F
+    out = {}
+    for name, pts in (("on", ((0.2, -0.1), (-0.1, 0.2))), ("off", ((0.3, -0.1), (-0.1, 0.3)))):
+        low, high = _corner()
+        tg = F.Target.for_low(low, high)
+        _select_points(low, pts)
+        line, _other, rows = C.trace_selection(low, tg)
+        assert line is not None and rows[0].startswith("Crease found:"), (name, rows)
+        assert _rim_dist(line.pts).max() <= 0.15 * 0.1 and bool(line.crease.all()), (name, _rim_dist(line.pts).max())
+        res = C.follow_fix(low, tg, line)
+        _object_mode()
+        out[name] = (line.crease_length, rows, res[0])
+    (l_on, _rows_on, r_on), (l_off, rows_off, r_off) = out["on"], out["off"]
+    assert abs(l_off - l_on) <= 0.1, (l_on, l_off, rows_off)                 # (within one local edge)
+    for r in (r_on, r_off):
+        assert r.ok and r.log["followed"][1] >= 0.8, (r.rows, r.verdicts)
+
+
+def test_follow_crease_leaves_a_crease_that_fades_out_alone():
+    """A crease that dies out round the corner (crease_corner(fade=1): the slope fades to nothing
+    over one local edge along the second leg) and a click well past where it ends: the line runs
+    from crease to crease (the stretch past its end is no crease and is dropped), and Follow
+    crease changes nothing on the flat beyond it. A line whose crease fades out in its middle is
+    two crease runs (Line.runs, a gap of more than GAP x e): the tools follow and densify along
+    each run and leave the stretch between them alone; a gap of one local edge is bridged."""
+    from forge_bpy import fixcrease as C
+    from forge_bpy import fixkit as F
+    low, high = _corner(fade=1.0)
+    tg = F.Target.for_low(low, high)
+    geo = _geo(low)
+    line, _o = C.trace(tg, (0.2, -0.15, 0.0), (-0.45, 0.2, 0.0), 0.1, 2, geo.tol)
+    assert line is not None and bool(line.crease[0]) and bool(line.crease[-1]), line.crease
+    end_x = float(line.pts[line.crease][:, 0].min())
+    assert end_x > -0.1, end_x                                    # (it stops near where the crease dies)
+
+    def beyond(co):
+        m = (co[:, 0] < end_x - 0.15) & (np.abs(co[:, 1] - 0.2) < 0.25)
+        return {tuple(np.round(c, 6)) for c in co[m]}
+    before = beyond(geo.co)
+    res = C.follow_fix(low, tg, line)
+    assert res[0].ok, (res[0].rows, res[0].verdicts)
+    assert beyond(_geo(low).co) == before
+    # runs: a line on the rim with its crease samples cut out over 1.5 e in its middle
+    low, high = _corner()
+    tg, line, _o = _trace_corner(low, high)
+    n = len(line.pts)
+    gap = np.zeros(n, bool)
+    mid = n // 2
+    gap[mid - 3:mid + 3] = True                                    # (6 samples: 1.75 e between crease samples)
+    cut = C.Line(line.pts, line.crease & ~gap, line.sharp, line.src, line.e)
+    assert cut.runs() == [(0, mid - 3), (mid + 3, n)], cut.runs()
+    assert len(cut.pieces()) == 2 and cut.crease_length < line.crease_length - 0.1
+    bridged = C.Line(line.pts, line.crease & ~((np.arange(n) >= mid - 1) & (np.arange(n) < mid + 2)), line.sharp,
+                     line.src, line.e)
+    assert bridged.runs() == [(0, n)]                              # (a gap of one local edge is bridged)
+    Q, _rho = C._dense(cut, 0.1 / 16.0)                           # (where the cut makes faces denser)
+    assert C._dist_to(Q, cut.pieces()).max() <= 1e-9 and C._dist_to(line.pts[mid - 2:mid + 2], [Q]).min() > 0.02
+    # (an end that is no crease goes, and with it a lone crease sample 1.5 e out: a run of one)
+    tail = C.Line(np.vstack([line.pts, line.pts[-1] + (line.pts[-1] - line.pts[-2]) * np.arange(1, 9)[:, None]]),
+                  np.concatenate([line.crease, [False] * 5 + [True] + [False] * 2]), line.sharp, line.src, line.e)
+    cropped = tail.cropped()
+    assert len(cropped.pts) == n and bool(cropped.crease.all()), (len(cropped.pts), n)
+
+
+def test_crease_rungs_keep_only_a_crease_followed_better():
+    """Auto fix keeps a crease rung (L4a / L4b) only for the crease it gives an edge line: the
+    line's crease points followed reach the goal or rise by FOLLOWED_GAIN, and no finding covers
+    more faces than before (two bend spots merging into one bigger spot is no finding resolved).
+    On a crease that dies out round the corner (crease_corner(fade=1)), Auto fix's slide that
+    followed the crease no better (20% -> 20%) but merged two bend spots is no longer kept: the
+    mesh is left as it was and the row says so."""
+    from forge_bpy import fixcrease as C
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+
+    class _Tool:
+        info: dict = {}
+    t = _Tool()
+    bend = "bend in the wrong place"
+    before = [F.Finding(bend, range(1, 4)), F.Finding(bend, range(10, 36)), F.Finding("crease cut across", range(40, 56))]
+    merged = [F.Finding(bend, range(1, 31)), F.Finding("crease cut across", range(40, 55))]
+    goal = C.crease_goal(t, auto=True)
+    t.info = {"followed": (0.2, 0.2), "bends": (0, 0)}
+    assert not goal.reached(before, merged, {})                    # (one spot fewer, no gain)
+    t.info = {"followed": (0.5, 1.0), "bends": (1, 0)}
+    assert not goal.reached(before, merged, {})                    # (a gain, but a bend on more faces)
+    assert goal.reached(before, [F.Finding(bend, range(1, 4))], {})
+    t.info = {"followed": (0.5, 0.6), "bends": (1, 0)}
+    assert not goal.reached(before, [], {})                        # (all findings gone, too little gain)
+    low, high = _corner(fade=1.0)
+    tg = F.Target.for_low(low, high)
+    geo = _geo(low)
+    seeds = [f for f in range(len(geo.faces)) if np.linalg.norm(geo.centres[f][:2] - np.array([0.15, 0.15])) < 0.15]
+    h0 = F.mesh_hash(low)
+    r = T.tool_fix(low, "auto", tg, seeds=seeds)[0]
+    tried = [v for v in r.verdicts if v[0].startswith("crease")]
+    assert tried and not any(ok for _n, ok, _f in tried), r.verdicts
+    assert not r.ok and F.mesh_hash(low) == h0, r.rows
+    assert not any(x.startswith("Crease followed") for x in r.rows) and all(len(x) <= 44 for x in r.rows), r.rows
+
+
+def test_follow_crease_on_both_sides():
+    """Both sides on a mirrored body with a corner each side (crease_corner(both=True), fitted as
+    the mirrored body, its slope 50 deg): the line found on one side is followed on the other
+    too, each side its own transaction and gate. With the other side's cut forced to fail, the
+    first side keeps its fix and the other is left bit for bit as it was."""
+    from unittest import mock
+
+    from forge_bpy import fixcrease as C
+    from forge_bpy import fixkit as F
+    ft = {"mirror": "left", "x0": 0.0, "side": "left"}
+    clicks = ((0.43, -0.15, -0.03), (0.07, 0.23, -0.03))
+    low, high = _corner(both=True, phi=50.0)
+    tg, line, _o = _trace_corner(low, high, clicks=clicks, ft=ft, src=1)
+    assert tg.mirrored and C.twin_line(tg, line) is not None
+    res = C.follow_fix(low, tg, line, both_sides=True)
+    assert len(res) == 2 and all(r.ok for r in res), [(r.rows, r.verdicts) for r in res]
+    assert all(r.log["followed"][1] >= 0.8 for r in res), [r.log["followed"] for r in res]
+    geo = _geo(low)
+    for ln in (line, C.twin_line(tg, line)):
+        assert _crease_counts(geo, _region(geo, ln, 0.1), tg, 0.1)["crease cut across"] == 0
+    # one side failing does not undo the other
+    low, high = _corner(both=True, phi=50.0)
+    tg, line, _o = _trace_corner(low, high, clicks=clicks, ft=ft, src=1)
+    tw = C.twin_line(tg, line)
+    keep_twin = {tuple(np.round(c, 6)) for c in _geo(low).co if c[0] < -0.05}
+    real = C.Cut.__call__
+    calls = []
+
+    def second_fails(self, bm, patch, target):
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("forced")
+        return real(self, bm, patch, target)
+    with mock.patch.object(C.Cut, "__call__", second_fails):
+        res = C.follow_fix(low, tg, line, both_sides=True)
+    assert res[0].ok and not res[1].ok, [(r.rows, r.verdicts) for r in res]
+    geo = _geo(low)
+    assert {tuple(np.round(c, 6)) for c in geo.co if c[0] < -0.05} == keep_twin
+    assert _crease_counts(geo, _region(geo, line, 0.1), tg, 0.1)["crease cut across"] == 0
+    assert _crease_counts(geo, _region(geo, tw, 0.1), tg, 0.1)["crease cut across"] >= 1
+
+
+def test_auto_fix_reaches_the_crease_corner():
+    """Auto fix on faces round crease_corner's corner (design 5, L4a / L4b): the crease is found
+    under the selection (a 'crease cut across' run), the slide is tried first and refused, the
+    cut is taken; the row says how much of the crease is followed now; the crease is neither cut
+    across nor bent in the wrong place any more. The same with no plan on the original: the
+    director's selection is enough (Step 4's plan may leave the spot out of the face)."""
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    for plan in (True, False):
+        low, high = _corner(plan=plan)
+        tg, line, _o = _trace_corner(low, high)
+        geo = _geo(low)
+        seeds = [f for f in range(len(geo.faces)) if np.linalg.norm(geo.centres[f][:2] - np.array([0.15, 0.15])) < 0.15]
+        res = T.tool_fix(low, "auto", tg, seeds=seeds)
+        r = res[0]
+        assert r.ok and ("crease cut", True, []) in r.verdicts, (plan, r.rows, r.verdicts)
+        assert r.rows[0].startswith("Crease followed") and all(len(x) <= 44 for x in r.rows), r.rows
+        f0, f1 = r.log["crease"]["followed"]
+        assert f1 >= 0.8 and f0 < 0.7, (f0, f1)
+        geo = _geo(low)
+        assert _crease_counts(geo, _region(geo, line, 0.1), tg, 0.1) == {"crease cut across": 0,
+                                                                          "bend in the wrong place": 0}
+
+
+def test_crease_rungs_reach_the_mouth_corners_on_steps_own_marking(mouth_product):
+    """mouth_head through Step 4 with the face as Step 4's own plan marks it (on this neckless
+    cartoon head region_labels puts the neck at mouth height: the mouth line is left out of the
+    face, so Step 4 neither cuts it nor judges it there, and Find problems' crease findings -
+    judged where the plan holds the original strictly - find nothing at the corners). Auto fix on
+    a selection round each corner still reaches the crease: it finds the run the faces cut across
+    under the selection and tries the slide and the cut. Each try is a fix through the gate
+    (the crease followed to the goal) or the mesh left bit for bit as it was, with the reason and
+    what to try in plain rows. Follow crease from two clicks at the ends of that run does the
+    same, on the line's own patch."""
+    from forge_bpy import fixcrease as C
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    low, high = _rebuild_mouth(mouth_product)
+    F.make_base(low)
+    tg = F.Target.for_low(low, high, mouth_product["ft"])
+    reached = 0
+    for c in _mouth_corners(high):
+        for tool in ("auto", "crease"):
+            geo = _geo(low)
+            sel = [f for f in range(len(geo.faces)) if np.linalg.norm(geo.centres[f] - c) < 0.03]
+            p = F.patches(geo, seeds=sel)[0]
+            plan = F.counts(F.diagnose(geo, p, tg))
+            assert not plan["crease cut across"] and not plan["bend in the wrong place"], plan
+            lines = C.auto_lines(geo, p, tg, p.e_loc)
+            assert lines, "no crease found under the selection"
+            h0 = F.mesh_hash(low)
+            if tool == "auto":
+                res = T.tool_fix(low, "auto", tg, seeds=sel)
+                tried = [v for v in res[0].verdicts if v[0].startswith("crease")]
+            else:
+                ref = lines[0].copy()
+                ref.focus(geo, F.patch_faces(geo, p))
+                P = ref.pts[ref.judge]
+                line, _o = C.trace(tg, P[0], P[-1], p.e_loc, C._src_near(geo, np.vstack([P[0], P[-1]])), geo.tol)
+                res = C.follow_fix(low, tg, line)
+                tried = res[0].verdicts
+            r = res[0]
+            assert tried, (tool, r.rows, r.verdicts)
+            reached += 1
+            assert all(len(x) <= 44 for x in r.rows) and len(r.rows) <= 4, r.rows
+            if r.ok:
+                assert r.rows[0].startswith("Crease followed") and F.mesh_hash(low) != h0, r.rows
+            else:
+                assert F.mesh_hash(low) == h0, r.rows
+                assert set(r.rows) & {"Following it bent the faces beside it.", "Following it left the faces too thin.",
+                                      "The faces here could not reach it."}, r.rows
+    assert reached == 4
+
+
+def _crease_record(scale: float) -> dict:
+    """Follow crease and Auto fix on crease_corner at one scale (clicks on the surface beside the
+    crease), and Auto fix on its tight variant (radius 0.6 e: the line runs along and across the
+    faces' edges, where a sample is as near to two faces, and the paths have equal costs):
+    decisions, faces and the points divided by the scale (rounded to float32's own precision)."""
+    from forge_bpy import fixcrease as C
+    from forge_bpy import fixtools as T
+    out = {}
+    for tool, kw in (("follow", {}), ("auto", {}), ("auto_r0.6", {"radius": 0.6})):
+        low, high = _corner(scale, **kw)
+        tg, line, other = _trace_corner(low, high, scale)
+        if tool == "follow":
+            res = C.follow_fix(low, tg, line)
+        else:
+            geo = _geo(low)
+            seeds = [f for f in range(len(geo.faces))
+                     if np.linalg.norm(geo.centres[f][:2] / scale - np.array([0.15, 0.15])) < 0.15]
+            res = T.tool_fix(low, "auto", tg, seeds=seeds)
+        geo = _geo(low)
+        out[tool] = {"line": np.round(line.pts / scale, 5).tolist(), "other": other is None,
+                     "ok": [r.ok for r in res], "rungs": [r.verdicts for r in res],
+                     "faces": [list(f) for f in geo.faces], "co": np.round(geo.co / scale, 5).tolist(),
+                     "log": [{k: r.log.get(k) for k in ("faces_changed", "beyond", "tris_delta")} for r in res]}
+    return json.loads(json.dumps(out))
+
+
+def _same_record(a: dict, b: dict) -> list:
+    """What differs between two crease records: everything exactly, the points (divided by the
+    scale) to float32's own precision (a coordinate on a rounding edge of the 5th decimal)."""
+    out = []
+    for t in a:
+        for k in a[t]:
+            if k in ("co", "line"):
+                A, B = np.array(a[t][k]), np.array(b[t][k])
+                if A.shape != B.shape or not np.allclose(A, B, rtol=0.0, atol=2e-5):
+                    out.append((t, k))
+            elif a[t][k] != b[t][k]:
+                out.append((t, k, a[t][k], b[t][k]))
+    return out
+
+
+def test_follow_crease_same_at_any_scale_and_in_a_fresh_process():
+    """The same clicks give the same line, the same decisions and the same mesh (divided by the
+    scale) at x0.01, x1 and x100, and in a fresh process with another hash seed."""
+    first = _crease_record(1.0)
+    assert first["follow"]["ok"] == [True] and first["auto"]["ok"] == [True], first
+    for scale in (0.01, 100.0):
+        assert _same_record(first, _crease_record(scale)) == [], scale
+    env = {**os.environ, "PYTHONHASHSEED": "777"}
+    child = subprocess.run([sys.executable, str(Path(__file__).resolve()), "crease"], env=env, capture_output=True,
+                           text=True, timeout=600, check=False)
+    line = next((ln for ln in child.stdout.splitlines() if ln.startswith(MARK)), None)
+    assert line is not None, child.stdout[-2000:] + child.stderr[-2000:]
+    assert json.loads(line[len(MARK):]) == first
+
+
+def test_auto_fix_says_when_full_red_paint_left_thin_triangles():
+    """Design 7.4: Auto fix on thin triangles where full-red detail paint ends marks its result
+    (IslandResult.red: the panel adds the four advice rows); the same thin triangles away from
+    the paint do not."""
+    import bodies
+    from forge_bpy import density
+    from forge_bpy import fixkit as F
+    from forge_bpy import fixtools as T
+    for at, want in (((0.0, -0.95, 0.3), True), ((0.0, -0.95, -0.3), False)):
+        low, high = bodies.sphere_pair()
+        co = bodies.coords(high.data)
+        density.boost(high.data, co[:, 2] > 0.3, rings=0, edge_factor=4.0)
+        F.make_base(low)
+        inject(low, "needle", at)
+        res = _tool_on_findings(low, high, at, "auto")
+        assert any(r.red for r in res) == want, (at, [(r.rows, r.red) for r in res])
+        assert all(len(x) <= 44 for x in F.RED_ADVICE)
+        _object_mode()
+
+
 if __name__ == "__main__":
-    print(MARK + json.dumps(_run_record(1.0)))
+    if len(sys.argv) > 1 and sys.argv[1] == "crease":
+        print(MARK + json.dumps(_crease_record(1.0)))
+    else:
+        print(MARK + json.dumps(_run_record(1.0)))

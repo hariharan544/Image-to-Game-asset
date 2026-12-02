@@ -476,3 +476,127 @@ def crease_plate(scale: float = 1.0, theta: float = 30.0, phi: float = 60.0, n_l
     lo.update()
     lo.attributes.new("forge_fit_src", "INT", "POINT").data.foreach_set("value", np.full(len(lo.vertices), 2, np.int32))
     return _pair(lo, hi)
+
+
+def crease_corner(scale: float = 1.0, n_lo: int = 20, radius: float = 1.2, phi: float = 56.0, step: float = 1.0 / 12.0,
+                  both: bool = False, valley: bool = False, plan: bool = True, shift=(0.0, 0.0), ledge: float = 0.0,
+                  fade: float = 0.0):
+    """The director's mouth-corner notch, made plain (design R5): a plateau whose sharp rim runs
+    straight along two lines of the new mesh's quads and turns between them round a corner of
+    `radius` local edges (the rim turns inside one or two quads at the coarse size). Along the
+    straight parts an edge line of the new mesh follows the rim; at the corner its big quads cut
+    across it, in steps.
+
+    The new mesh is an n_lo x n_lo quad grid on [-1, 1]^2 (local edge e = 2 / n_lo), every point
+    on the original (fit source 'whole original'; 'mirrored body' with `both`). The plateau is
+    the region x <= X0, y <= Y0 (|x| <= X0 with `both`: two mirrored corners, for Both sides) at
+    height 0; beyond its rim the surface falls (rises with `valley`: a groove's floor) at `phi`
+    degrees (R5's slope, 56 deg, by default), so the original's normal turns `phi` degrees
+    across the rim. With `ledge` > 0 the slope ends `ledge` local edges beyond the rim on a
+    second, parallel rim and the surface runs flat again below it: a step with two sharp
+    creases (the upper lip's edge and the slit's floor), for the trace's second line. With
+    `fade` > 0 the slope fades to nothing over `fade` local edges along the second leg, from the
+    corner's end: the crease dies out where it turns (single corner only). The rim's
+    legs lie on the grid lines x = X0 and y = Y0 (moved by `shift` local edges). The original is
+    a constrained triangulation of a grid `step` x e fine with the rims laid in as edges, so each
+    rim is sharp at its own resolution (a crease the original's facets cut across would be
+    smeared over two edges). With `plan` the original is held strict all over (as Step 4's plan
+    holds a face). Returns (low, high)."""
+    import math
+
+    from mathutils import Vector
+    from mathutils.geometry import delaunay_2d_cdt
+    bpy.ops.wm.read_homefile(use_empty=True)
+    e = 2.0 / n_lo
+    rho = radius * e
+    x0 = 0.2 + shift[0] * e
+    y0 = 0.2 + shift[1] * e
+    if both:
+        x0 = 0.4 + shift[0] * e
+    k = math.tan(math.radians(phi)) * (1.0 if valley else -1.0)
+    cx, cy = x0 - rho, y0 - rho
+    band = ledge * e if ledge > 0 else math.inf
+
+    def dist(xy):
+        """Signed distance from the plateau's rim (> 0 outside)."""
+        x = np.abs(xy[:, 0]) if both else xy[:, 0]
+        y = xy[:, 1]
+        qx, qy = x - cx, y - cy
+        corner = (qx > 0) & (qy > 0)
+        return np.where(corner, np.hypot(qx, qy) - rho, np.maximum(x - x0, y - y0))
+
+    def height(xy):
+        h = k * np.minimum(np.maximum(dist(xy), 0.0), band)
+        if fade > 0 and not both:
+            # (along the second leg, x < cx: the slope's factor falls from 1 at the corner's end
+            # to 0 at fade local edges beyond it)
+            h = h * np.clip(1.0 - (cx - xy[:, 0]) / (fade * e), 0.0, 1.0)
+        return h
+    lim = 1.25
+    h = step * e
+    g = np.arange(-lim, lim + 0.5 * h, h)
+    X, Y = np.meshgrid(g, g, indexing="ij")
+    pts = np.column_stack([X.ravel(), Y.ravel()])
+
+    def run(p, q):
+        """Points from p towards q, about h apart, q left out (the next piece starts there)."""
+        n = max(1, int(math.ceil(math.dist(p, q) / h)))
+        return [(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t) for t in np.arange(n) / n]
+
+    def rim_line(off):
+        """The rim (off = 0) or the ledge's rim (off > 0) as one polyline: legs and corner arcs,
+        about h apart."""
+        r = rho + off
+
+        def arc(c, a0, a1):
+            n = max(3, int(math.ceil(abs(a1 - a0) * r / h)))
+            return [(c[0] + r * math.cos(a), c[1] + r * math.sin(a)) for a in a0 + (a1 - a0) * np.arange(n) / n]
+        line = run((x0 + off, -lim), (x0 + off, cy)) + arc((cx, cy), 0.0, 0.5 * math.pi)
+        if both:
+            line += run((cx, y0 + off), (-cx, y0 + off)) + arc((-cx, cy), 0.5 * math.pi, math.pi) + \
+                run((-x0 - off, cy), (-x0 - off, -lim))
+            line.append((-x0 - off, -lim))
+        else:
+            line += run((cx, y0 + off), (-lim, y0 + off)) + [(-lim, y0 + off)]
+        return line
+    rim = [rim_line(0.0)] + ([rim_line(band)] if ledge > 0 else [])
+    rim_pts = np.array([p for line in rim for p in line], np.float64)
+    # (grid points within half a step of a rim go: the rim's own points stand there)
+    from mathutils.kdtree import KDTree
+    kd = KDTree(len(rim_pts))
+    for i, p in enumerate(rim_pts.tolist()):
+        kd.insert((p[0], p[1], 0.0), i)
+    kd.balance()
+    far = np.array([kd.find((p[0], p[1], 0.0))[2] > 0.5 * h for p in pts.tolist()], bool)
+    pts = pts[far]
+    verts = [Vector((float(a), float(b))) for a, b in pts.tolist()]
+    edges = []
+    for line in rim:
+        lp = np.array(line, np.float64)
+        ok = np.abs(lp).max(axis=1) <= lim
+        start = len(verts)
+        verts += [Vector((float(a), float(b))) for a, b in lp[ok].tolist()]
+        n = int(ok.sum())
+        edges += [(start + i, start + i + 1) for i in range(n - 1)]
+    out = delaunay_2d_cdt(verts, edges, [], 0, 1e-9 * h)
+    vco = np.array([v[:] for v in out[0]], np.float64)
+    tris = [tuple(f) for f in out[2]]
+    co = np.column_stack([vco, height(vco)]) * scale
+    hi = bpy.data.meshes.new("corner_high")
+    hi.from_pydata(co.tolist(), [], tris)
+    hi.update()
+    if plan:
+        hi.attributes.new("forge_strict", "FLOAT", "POINT").data.foreach_set(
+            "value", np.full(len(hi.vertices), 0.35, np.float32))
+    gl = np.linspace(-1.0, 1.0, n_lo + 1)
+    X, Y = np.meshgrid(gl, gl, indexing="ij")
+    XY = np.column_stack([X.ravel(), Y.ravel()])
+    lco = np.column_stack([XY, height(XY)]) * scale
+    lf = [(i * (n_lo + 1) + j, (i + 1) * (n_lo + 1) + j, (i + 1) * (n_lo + 1) + j + 1, i * (n_lo + 1) + j + 1)
+          for i in range(n_lo) for j in range(n_lo)]
+    lo = bpy.data.meshes.new("corner_low")
+    lo.from_pydata(lco.tolist(), [], lf)
+    lo.update()
+    lo.attributes.new("forge_fit_src", "INT", "POINT").data.foreach_set(
+        "value", np.full(len(lo.vertices), 1 if both else 2, np.int32))
+    return _pair(lo, hi)
