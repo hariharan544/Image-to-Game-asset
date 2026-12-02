@@ -18,3 +18,5 @@ venv/
 *.blend1
 # reference books (copyrighted, never committed)
 books/
+# files to share in a chat (never committed)
+share/
