@@ -2322,6 +2322,9 @@ def write_mesh(me, res: Result) -> None:
     sharp and seam on the hard edges, custom normals (flat panels shade flat)."""
     V, Tr = res.V, res.tris
     cn = corner_normals(res)
+    plain = getattr(res, "plain", None)
+    plain = np.asarray(plain, bool) if plain is not None and len(plain) == len(Tr) else np.zeros(len(Tr), bool)
+    cn[plain] = 0.0                              # (a zero custom normal keeps Blender's own)
     inq = np.full(len(Tr), -1, np.int64)
     for j, (a, b) in enumerate(res.quads.tolist()):
         inq[a] = j
@@ -2379,7 +2382,8 @@ def write_mesh(me, res: Result) -> None:
     me.edges.foreach_set("use_seam", hard)
     a = me.attributes.get("forge_hs_region") or me.attributes.new("forge_hs_region", "INT", "FACE")
     a.data.foreach_set("value", np.array(preg, np.int32))
-    me.normals_split_custom_set(pnorm)
+    if not plain.all():                          # (pieces kept as they were get none at all)
+        me.normals_split_custom_set(pnorm)
     me.update()
 
 
@@ -2730,6 +2734,7 @@ class Piece:
         self.scale = None
         self.where = ""
         self.removed = 0
+        self.joined = 0                               # split-seam points joined into it
         self.fr = Frame(V)
         self.seeded = None
         self.r1 = {}
@@ -2773,11 +2778,19 @@ class Model:
         """(level, text) rows, each at most 44 characters; level 'ok', 'warn' or 'bad'."""
         out = []
         kept = [p for p in self.pieces if p.out is not None]
-        r1 = sum(1 for p in kept if p.out.rung in ("R0", "R1"))
+        r1 = sum(1 for p in kept if p.out.rung == "R1")
+        r0 = sum(1 for p in kept if p.out.rung == "R0")
         if kept and r1 == len(kept):
             out.append(("ok", "Hard surface: rebuilt along panel lines"))
+        elif kept and r0 == len(kept):
+            out.append(("ok", "Hard surface: already light, kept as it is"))
         else:
-            out.append(("warn", _fit(f"Hard surface: {r1} of {len(kept)} pieces rebuilt")))
+            lvl = "ok" if kept and r1 + r0 == len(kept) else "warn"
+            text = f"Hard surface: {r1:,} of {len(kept):,} pieces rebuilt"
+            if r0:
+                text = f"Hard surface: {r1:,} rebuilt, {r0:,} already light"
+                text = text if len(text) <= 44 else f"Hard surface: {r1:,} rebuilt, {r0:,} light"
+            out.append((lvl, _fit(text)))
         chips = f" ({self.chips:,} tiny chips dropped)" if self.chips else ""
         out.append(("", _fit(f"Pieces: {len(self.pieces):,}{chips}")))
         if self.merged:
@@ -2816,13 +2829,16 @@ class Model:
             lv = "warn" if p.out.rung == "R2" else "bad"
             for i, row in enumerate(p.out.rows(p.where)):
                 out.append((lv if i == 0 else "", row))
+            if p.out.result is None:         # what was still done to the piece kept as it was
+                done = [w for w, k in (("seams joined", p.joined), ("unseen faces removed", p.removed)) if k]
+                out.append(("", _fit(f"  (done: {', '.join(done)})" if done else "  (nothing changed on it)")))
         return out
 
 
 def _assemble(parts: list):
     """One Result of several (each in the same units): points, faces, regions, quads and sharp
     edges offset."""
-    V, T, reg, flat, ch, qd, sh, mat = [], [], [], [], [], [], [], []
+    V, T, reg, flat, ch, qd, sh, mat, pl = [], [], [], [], [], [], [], [], []
     nv = nf = nr = 0
     for r in parts:
         V.append(r.V)
@@ -2833,6 +2849,7 @@ def _assemble(parts: list):
         qd.append(r.quads + nf)
         sh.append(r.sharp + nv)
         mat.append(getattr(r, "material", np.zeros(len(r.tris), np.int64)))
+        pl.append(getattr(r, "plain", None) if getattr(r, "plain", None) is not None else np.zeros(len(r.tris), bool))
         nv += len(r.V)
         nf += len(r.tris)
         nr += len(r.flat)
@@ -2842,6 +2859,7 @@ def _assemble(parts: list):
     out.quads = np.concatenate(qd).reshape(-1, 2) if qd else np.zeros((0, 2), np.int64)
     out.sharp = np.concatenate(sh).reshape(-1, 2) if sh else np.zeros((0, 2), np.int64)
     out.material = np.concatenate(mat) if mat else np.zeros(0, np.int64)
+    out.plain = np.concatenate(pl) if pl else np.zeros(0, bool)
     return out
 
 
@@ -2851,9 +2869,14 @@ def _open_edges(F, n: int) -> np.ndarray:
 
 
 def _as_kept(p: Piece) -> Result:
-    """A piece every rung refused, as it was (its hard edges still marked)."""
-    return finish(Result(p.V, p.F, np.zeros(len(p.F), np.int64), np.zeros(1, bool), _open_edges(p.F, len(p.V)),
-                         None))
+    """A piece every rung refused, as it was: its source faces with no new sharp edge, seam or
+    custom normal on them (`plain`: written with the mesh's own normals). What was still done to
+    it (split seams joined, faces never seen removed) its rows say."""
+    res = Result(p.V, p.F, np.zeros(len(p.F), np.int64), np.zeros(1, bool), _open_edges(p.F, len(p.V)), None)
+    res.sharp = np.zeros((0, 2), np.int64)
+    res.quads = np.zeros((0, 2), np.int64)
+    res.plain = np.ones(len(p.F), bool)
+    return res
 
 
 def _materials(p: Piece, res: Result, mats) -> np.ndarray:
@@ -2903,6 +2926,11 @@ def _model_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: N
         fid = np.flatnonzero(keep)
         G = rep[tr[keep]]
         lab = shells(G, len(V))
+        # the points joined into each shell (its rows say so when the shell is kept as it was)
+        lab_pt = np.full(len(V), -1, np.int64)
+        lab_pt[G.ravel()] = np.repeat(lab, 3)
+        moved = np.flatnonzero(rep != np.arange(len(V)))
+        joined = dict(zip(*(x.tolist() for x in np.unique(lab_pt[rep[moved]], return_counts=True))))
         o = np.lexsort((fid, lab))
         lab_s, fid_s, G_s = lab[o], fid[o], G[o]
         cut = np.flatnonzero(np.diff(lab_s)) + 1
@@ -2910,6 +2938,7 @@ def _model_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: N
             if b > a:
                 Vp, Fp = _compact(V, G_s[a:b])
                 raw.append(Piece(si, fid_s[a:b], Vp, Fp))
+                raw[-1].joined = int(joined.get(int(lab_s[a]), 0))
     areas = np.array([_cross_area(p.V, p.F)[1].sum() for p in raw])
     total_area = float(areas.sum()) or 1.0
     pieces = []

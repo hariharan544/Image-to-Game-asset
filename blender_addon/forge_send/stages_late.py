@@ -1441,8 +1441,9 @@ def _draw_retopo(col, st):
             c.label(text=f"   + {len(split) - 6} more")
     if st.asset_kind == "vehicle":                # hard surface: no detail map, no mirror
         c = col.column(align=True)
-        c.label(text="Hard surface: rebuilt along panel lines")
-        c.label(text="Both sides kept (no mirror)")
+        if not (st.retopo == "review" and json.loads(st.retopo_rep or "{}").get("hardsurface")):
+            c.label(text="Hard surface: rebuilds along panel lines")      # (the plan: after a run
+            c.label(text="Both sides kept (no mirror)")                   # its own rows say it)
         c.label(text="Player gets in: " + ("yes" if st.gets_in else "no"))
         _draw_retopo_run(col, st)
         return
