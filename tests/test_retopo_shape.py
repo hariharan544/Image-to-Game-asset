@@ -1099,7 +1099,7 @@ def test_lids_on_both_halves_stay_unmirrored_with_numbers_per_side(monkeypatch):
     """Cuts on both halves that do not mirror onto each other (a tail curling off each side):
     from either side the mirror would copy a lid onto bare skin, so the body is not mirrored -
     as before, the result bit for bit what the old rule (refuse on the asked side's lid) made -
-    and the panel gives the lids per side."""
+    and the panel gives the cuts on each half."""
     import bodies
     import bodies_zoo as Z
     from forge_bpy import density, parts, rescue, retopo
@@ -1124,7 +1124,7 @@ def test_lids_on_both_halves_stay_unmirrored_with_numbers_per_side(monkeypatch):
     assert r["mirror_side"]["lids"] == {"left": [2], "right": [1]} and r["mirror_side"]["used"] == "", r["mirror_side"]
     kept = r["split_kept"]
     assert any("not mirrored: the cut for the second tail sits to one side" in k for k in kept), kept
-    assert "lids per side: left 1 (the second tail), right 1 (the tail)" in kept, kept
+    assert "cuts on the left half: 1 (the second tail)" in kept and "cuts on the right half: 1 (the tail)" in kept, kept
     assert co.shape == co0.shape and np.array_equal(co, co0)               # the hash unchanged
     rows = _rows_of(r)
     assert max(len(t) for t in rows) <= 44 and not any("Mirrored from" in t for t in rows), rows
@@ -1148,7 +1148,7 @@ def test_the_other_side_is_not_taken_when_it_would_copy_a_one_sided_bump(monkeyp
     would drop the tail's lid but copy the pouch onto the left hip - and the fit to the original
     does not take a copy back off (it stood 36 mm off the original). So the right side is not
     clean either: the body is not mirrored, the mesh bit for bit what the old rule made, and the
-    rows say why, naming the bump and the lids per side."""
+    rows say why, naming the bump and the cuts on each half."""
     import bodies
     import bodies_zoo as Z
     from forge_bpy import rescue, retopo
@@ -1172,7 +1172,8 @@ def test_the_other_side_is_not_taken_when_it_would_copy_a_one_sided_bump(monkeyp
     assert "not mirrored: the cut for the tail sits to one side" in text, text
     assert "not mirrored from the right either: it would copy its one-sided bump (" in text, text
     assert "right side" in ms["bumps"]["right"][0] and ") onto the left" in text, text
-    assert "lids per side: left 1 (the tail), right 0" in r["split_kept"], r["split_kept"]
+    assert "cuts on the left half: 1 (the tail)" in r["split_kept"], r["split_kept"]
+    assert "cuts on the right half: 0" in r["split_kept"], r["split_kept"]
     assert co.shape == co0.shape and np.array_equal(co, co0)               # the mesh as the old rule left it
     rows = _rows_of(r)
     assert max(len(t) for t in rows) <= 44 and not any("Mirrored from" in t for t in rows), rows
@@ -1228,7 +1229,8 @@ def test_one_cut_crossing_the_middle_off_centre_is_one_lid(monkeypatch):
     kept = r["split_kept"]
     assert any("the cut for the tail crosses the middle off-centre" in t for t in kept), kept
     assert not any("sits to one side" in t for t in kept), kept
-    assert "lids per side: left 0, right 0, across the middle 1 (the tail)" in kept, kept
+    assert "cuts on the left half: 0" in kept and "cuts on the right half: 0" in kept, kept
+    assert "cuts across the middle: 1 (the tail)" in kept, kept
 
 
 def test_weld_ladder_rows_name_each_outcome():

@@ -1000,9 +1000,12 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
                         split_report.append((0, f"not mirrored from the {use} either: " + (
                             f"it would copy its one-sided bump ({'; '.join(bumps)}) onto the {side}" if all(bumps)
                             else "its one-sided bumps could not be checked")))
-                    split_report.append((0, "lids per side: " + ", ".join(
-                        f"{s} {len(only[s])}" + (f" ({said(only[s])})" if only[s] else "") for s in SIDES)
-                        + (f", across the middle {len(across)} ({said(across)})" if across else "")))
+                    # one row per half, so a short count never wraps onto a row of its own
+                    for s in SIDES:
+                        split_report.append((0, f"cuts on the {s} half: {len(only[s])}"
+                                                + (f" ({said(only[s])})" if only[s] else "")))
+                    if across:
+                        split_report.append((0, f"cuts across the middle: {len(across)} ({said(across)})"))
                 elif use != side:
                     mirror_rec = {"asked": side, "used": use, "lids": lids,
                                   "why": [str(raw.get(str(k)) or "") for k in lids[side]]}
