@@ -382,7 +382,7 @@ def best_side(me, budget: int | None = None) -> tuple:
     if nl["left"] + nr["left"] != nl["right"] + nr["right"]:
         s = "left" if nl["left"] + nr["left"] < nl["right"] + nr["right"] else "right"
         if nl["left"] == nl["right"]:
-            return s, f"a one-sided part lies on the {OTHER[s]} side"
+            return s, f"a one-sided part on the {OTHER[s]}"      # (its Best row: within 44 characters)
         return s, f"a cut lies on the {OTHER[s]} side"
     return _dens.pick_side(me), "it keeps more detail"
 

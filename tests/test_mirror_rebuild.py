@@ -148,9 +148,10 @@ def _run_strap(side: str, monkeypatch, scale: float = 1.0, qr=None):
 def test_the_strap_is_rebuilt_after_the_mirror_from_either_side(monkeypatch):
     """M1: Right asked (the strap lies on the half not kept) and Left asked (it lies on the
     asked half: mirrored from the right, said in one row). The body comes out mirrored, the
-    strap is there (95% of its original points within a quarter of its radius of the new mesh,
-    all within its radius; the run's own check within REBUILD_FIT of its quad edge), the mesh clean, every row 44 wide at most.
-    Both runs mirror from the right: the very same mesh."""
+    strap is there (95% of its original points within half its radius of the new mesh - a
+    collapsed strap stands about a radius off - all within its radius; the run's own check
+    within REBUILD_FIT of its quad edge), the mesh clean, every row 44 wide at most. Both runs
+    mirror from the right: the very same mesh. Best takes the right, and says why in one row."""
     from forge_bpy import rescue, retopo
     got = {}
     for side in ("right", "left"):
@@ -158,6 +159,10 @@ def test_the_strap_is_rebuilt_after_the_mirror_from_either_side(monkeypatch):
         try:
             assert plan["extra_l"] == "with the body (no clean cut): rebuilt after the mirror", plan
             assert "forge_mirror_blocked" not in src, src.get("forge_mirror_blocked")
+            if side == "right":
+                best = retopo.best_side(src.copy())
+                assert best[0] == "right" and best[1].endswith("on the left"), best    # (a bump, or a part)
+                assert len(f"Best: {best[0]} ({best[1]})") <= 44
             assert max(len(t) for t in _wrapped(prows)) <= 44, prows
             rows = _rows_of(r)
             text = " ".join(" ".join(rows).split())
