@@ -2217,7 +2217,7 @@ def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scal
     while tries:
         rung, snap = tries.pop(0)
         try:
-            if Vs is V:
+            if rung != "R3" and Vs is V:
                 Vs, Fs, scs = seed(V, F, L, scale)
             if rung == "R1" and first is not None and snap == math.inf:
                 if isinstance(first, Exception):
@@ -2228,8 +2228,8 @@ def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scal
             elif rung == "R2":
                 res = r2(Vs, Fs, L, scs, target, px, snap)
             else:
-                # (from the seed: Blender's collapse again, not over the whole dense piece)
-                res = r3(Vs, Fs, L, scs, target)
+                # (from the dense piece: a second collapse of the seed can turn a face over)
+                res = r3(V, F, L, scale, target)
             res = finish(res)
         except Exception as exc:     # a rung that breaks is refused, never kept
             out.tried.append((rung, None, _plain(exc)))
