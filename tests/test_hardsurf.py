@@ -245,3 +245,63 @@ def test_seed_keeps_small_pieces_and_reduces_dense_ones(crate):
     n = H.SEED * H.share(V, F, L)
     assert len(Fs) < len(F) and abs(len(Fs) / n - 1.0) < 0.1
     assert math.isfinite(float(Vs.sum()))
+
+
+# ------------------------------------------------------------------- found on the generated cars
+
+def test_a_loop_out_of_a_junction_keeps_three_points():
+    """A border that leaves a junction and comes back to it (not marked closed), shorter than two
+    target edges, keeps three picked points: with two the collapse folds it onto itself and the
+    rebuild stops ('a border broke')."""
+    n = 12
+    ang = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+    V = np.stack([0.1 * np.cos(ang), 0.1 * np.sin(ang), np.zeros(n)], 1)
+    verts = list(range(n)) + [0]
+    ch = H.Chain(verts, np.arange(n), 0, 1, closed=False)
+    junction = np.zeros(n, bool)
+    junction[0] = True
+    H.plan_chain(ch, V, 1.0, junction)          # the loop is about 0.63 target edges long
+    assert len(set(ch.verts[ch.picks].tolist())) >= 3, ch.picks
+
+
+def _needled_grid(k: float):
+    """A flat open grid, 8 x 8 cells of 1, one inner point pulled almost onto its neighbour (thin
+    triangles round it), at scale k."""
+    m = 9
+    xs, ys = np.meshgrid(np.arange(m, dtype=float), np.arange(m, dtype=float))
+    V = np.stack([xs.ravel(), ys.ravel(), np.zeros(m * m)], 1)
+    F = []
+    for j in range(m - 1):
+        for i in range(m - 1):
+            a = j * m + i
+            F += [[a, a + 1, a + m + 1], [a, a + m + 1, a + m]]
+    F = np.array(F, np.int64)
+    V[4 * m + 4] = V[4 * m + 5] + np.array([-0.03, 0.0, 0.0])
+    return V * k, F
+
+
+@pytest.mark.parametrize("k", [0.01, 1.0, 100.0])
+def test_the_last_sweep_mends_thin_corners_and_keeps_the_border(k):
+    V, F = _needled_grid(k)
+    res = H.Result(V, F, np.zeros(len(F), np.int64), np.ones(1, bool), np.zeros((0, 2), np.int64), "R1")
+    assert H.corner_angles(V, F).min() < H.SLIVER_DEG
+    out = H.sweep_slivers(res, 1.0 * k)
+    assert H.corner_angles(out.V, out.tris).min() >= H.SLIVER_DEG
+    T0, T1 = H.Topo(F, len(V)), H.Topo(out.tris, len(out.V))
+    assert (T0.count == 1).sum() == (T1.count == 1).sum()           # the open border is the same
+    assert (T1.count <= 2).all() and len(np.unique(out.tris)) == len(out.V)
+    assert np.allclose(out.V[:, 2], 0.0)                               # still the same plane
+    assert abs(_cross(out) - _cross_res(V, F)) < 1e-9 * k * k          # the same area covered
+    clean = H.Result(*_needled_grid(k)[:1], F, np.zeros(len(F), np.int64), np.ones(1, bool),
+                     np.zeros((0, 2), np.int64), "R1")
+    clean.V = np.stack(np.meshgrid(np.arange(9.0), np.arange(9.0)), -1).reshape(-1, 2)
+    clean.V = np.concatenate([clean.V, np.zeros((81, 1))], 1) * k
+    assert H.sweep_slivers(clean, 1.0 * k) is clean                    # nothing thin: as it is
+
+
+def _cross_res(V, F):
+    return float(H._cross_area(V, F)[1].sum())
+
+
+def _cross(res):
+    return _cross_res(res.V, res.tris)

@@ -599,12 +599,16 @@ def plan_chain(ch: Chain, V: np.ndarray, L: float, junction: np.ndarray) -> None
         corners = sorted((c - i0) % (n - 1) for c in corners)
     stops = sorted(set([0, n - 1] + corners))
     picks = []
-    for i0, i1 in zip(stops, stops[1:]):
+    runs = list(zip(stops, stops[1:]))
+    nsegs = [max(1, int(math.floor((s[i1] - s[i0]) / L + 0.5 + 1e-9))) for i0, i1 in runs]
+    if (ch.closed or ch.verts[0] == ch.verts[-1]) and sum(nsegs) < 3:
+        # a loop (closed, or out of a junction and back) keeps three points at least: with two
+        # the collapse can fold it onto itself
+        k = int(np.argmax([s[i1] - s[i0] for i0, i1 in runs]))
+        nsegs[k] += 3 - sum(nsegs)
+    for (i0, i1), nseg in zip(runs, nsegs):
         Sr = s[i1] - s[i0]
         tie = 1e-9 * L      # near-ties always go the same way (a voxel mesh has many exact ones)
-        nseg = max(1, int(math.floor(Sr / L + 0.5 + 1e-9)))
-        if ch.closed and len(stops) == 2:
-            nseg = max(3, nseg)
         prev = i0
         run = [i0]
         for j in range(1, nseg):
@@ -703,11 +707,28 @@ def _independent(fv, fr, count, n, rounds: int = 4) -> np.ndarray:
     return out
 
 
-def _flip_pass(V, F, flab, ck, n, cosf, mend: bool = False) -> int:
+def _seg_gap(P0, P1, Q0, Q1) -> np.ndarray:
+    """Shortest distance between segments P0-P1 and Q0-Q1 (row by row)."""
+    d1, d2, r = P1 - P0, Q1 - Q0, P0 - Q0
+    a, e = (d1 * d1).sum(1), (d2 * d2).sum(1)
+    b, c, f = (d1 * d2).sum(1), (d1 * r).sum(1), (d2 * r).sum(1)
+    den = a * e - b * b
+    tiny = 1e-300
+    s = np.where(den > 1e-12 * np.maximum(a * e, tiny), np.clip((b * f - c * e) / np.maximum(den, tiny), 0.0, 1.0), 0.0)
+    t = (b * s + f) / np.maximum(e, tiny)
+    lo, hi = t < 0.0, t > 1.0
+    s = np.where(lo, np.clip(-c / np.maximum(a, tiny), 0.0, 1.0), np.where(hi, np.clip((b - c) / np.maximum(a, tiny), 0.0, 1.0), s))
+    t = np.clip(t, 0.0, 1.0)
+    return np.linalg.norm(P0 + d1 * s[:, None] - Q0 - d2 * t[:, None], axis=1)
+
+
+def _flip_pass(V, F, flab, ck, n, cosf, mend: bool = False, reach: float = 0.0) -> int:
     """Delaunay edge flips on edges inside one region whose faces lie almost in one plane: a
     flip that raises the smallest corner and turns neither face over. When mending, an edge of
-    a thin face may also flip where its faces turn up to twice BEND_DEG (one curve step).
-    Returns how many."""
+    a thin face may also flip where its faces turn up to twice BEND_DEG (one curve step), or
+    where the old and the new edge pass within `reach` of each other (the flip moves the
+    surface no more than that, however noisy a thin face's own normal is); a mending flip is
+    checked against the two faces' area-weighted normal. Returns how many."""
     m = len(F)
     if m < 2:
         return 0
@@ -723,7 +744,15 @@ def _flip_pass(V, F, flab, ck, n, cosf, mend: bool = False) -> int:
     near = dot >= math.cos(math.radians(FLIP_DEG))
     if mend:
         thin = corner_angles(V, F).min(1) < GUARD_DEG
-        near |= (thin[a] | thin[b]) & (dot >= math.cos(math.radians(2.0 * BEND_DEG)))
+        tt = thin[a] | thin[b]
+        near |= tt & (dot >= math.cos(math.radians(2.0 * BEND_DEG)))
+        if reach > 0.0:
+            cand = np.flatnonzero(tt & ~near)
+            if len(cand):
+                pe, qe = T.E[e[cand], 0], T.E[e[cand], 1]
+                re_ = F[a[cand]].sum(1) - pe - qe
+                se_ = F[b[cand]].sum(1) - pe - qe
+                near[cand] = _seg_gap(V[pe], V[qe], V[re_], V[se_]) <= reach
     e = e[near]
     a, b = f0[e], f1[e]
     if not len(e):
@@ -743,7 +772,11 @@ def _flip_pass(V, F, flab, ck, n, cosf, mend: bool = False) -> int:
     ok &= ang_new > ang_old + 1e-6
     n1, a1 = _cross_area(V, na)
     n2, a2 = _cross_area(V, nb)
-    ok &= (a1 > 0) & (a2 > 0) & ((n1 * N[a]).sum(1) >= cosf) & ((n2 * N[b]).sum(1) >= cosf)
+    if mend and reach > 0.0:
+        Nq = _unit(N[a] * _A[a][:, None] + N[b] * _A[b][:, None])
+        ok &= (a1 > 0) & (a2 > 0) & ((n1 * Nq).sum(1) >= cosf) & ((n2 * Nq).sum(1) >= cosf)
+    else:
+        ok &= (a1 > 0) & (a2 > 0) & ((n1 * N[a]).sum(1) >= cosf) & ((n2 * N[b]).sum(1) >= cosf)
     idx = np.flatnonzero(ok)
     if not len(idx):
         return 0
@@ -777,7 +810,7 @@ def _surface_normals(V, F, flab, S):
 
 
 def guarded_collapse(V, F, flab, pinned, cv, cons, target: int, L: float, guard: float = GUARD_DEG,
-                     S=None, px: float = 0.0):
+                     S=None, px: float = 0.0, sweep: bool = False):
     """Forge's guarded quadric collapse (6.1 step 4). Vertices are removed into a neighbour
     (half-edge collapses: no point moves) cheapest first, in rounds of collapses far enough
     apart not to touch each other, with Delaunay flips of near-flat edges between rounds. A
@@ -790,7 +823,10 @@ def guarded_collapse(V, F, flab, pinned, cv, cons, target: int, L: float, guard:
     only goes along its own border (cons rows: u, w, border id). Stops at `target` faces, then
     keeps removing border vertices that are not pinned until none can go, then mends what is
     left thin or turned over (a seed from Blender's collapse has some): the shortest edge of
-    such a face goes first, under the same guard.
+    such a face goes first, under the same guard. `sweep` (the last sweep over a finished
+    piece, see sweep_slivers) lets a corner of a thin face go into any neighbour, flips an edge
+    of a thin face wherever the flip moves the surface less than half the surface gate, and
+    keeps open-border points on their border.
 
     Returns (faces, their labels, border edges, rounds)."""
     n = len(V)
@@ -810,9 +846,9 @@ def guarded_collapse(V, F, flab, pinned, cv, cons, target: int, L: float, guard:
         if phase == 0 and m <= target:
             phase = 1
         ck, cch = _cons_keys(cons, n)
-        flips = _flip_pass(V, F, flab, ck, n, cosf, mend=(phase == 2))
+        flips = _flip_pass(V, F, flab, ck, n, cosf, mend=(phase == 2), reach=0.5 * SURFACE * L if sweep else 0.0)
         sel = _collapse_round(V, F, flab, Q, pinned, cv, ck, cch, n, phase, target, guard, cosf,
-                              area_eps, LONG * L, qstep, bend)
+                              area_eps, LONG * L, qstep, bend, sweep)
         if sel is None:
             if flips:
                 continue
@@ -838,7 +874,7 @@ def guarded_collapse(V, F, flab, pinned, cv, cons, target: int, L: float, guard:
 
 
 def _collapse_round(V, F, flab, Q, pinned, cv, ck, cch, n, phase, target, guard, cosf, area_eps, longest,
-                    qstep, bend):
+                    qstep, bend, sweep: bool = False):
     """One round of collapses far enough apart not to touch: (removed, kept) or None."""
     m = len(F)
     T = Topo(F, n)
@@ -858,6 +894,8 @@ def _collapse_round(V, F, flab, Q, pinned, cv, ck, cch, n, phase, target, guard,
     isch = cv[ca] >= 0
     ok &= np.where(isch, chain_e == cv[ca], chain_e < 0)
     ok &= ~(bnd[ca] & bnd[cb] & (cnt[ce] == 2))
+    if sweep:
+        ok &= ~bnd[ca] | (cnt[ce] == 1)          # a border point only goes along its border
     if phase == 1:
         ok &= isch
     elif phase == 2:
@@ -865,9 +903,16 @@ def _collapse_round(V, F, flab, Q, pinned, cv, ck, cch, n, phase, target, guard,
         if bend is not None:
             Nf, _a = _cross_area(V, F)
             bad_f |= _tilt(V, F, Nf, flab, bend) < 0.0
-        be = np.zeros(nE, bool)
-        be[T.fe[bad_f].ravel()] = True
-        ok &= be[ce]
+        if sweep:
+            # a corner of a thin face may go into any neighbour, not only along the thin face's
+            # own edges (its own way out can be closed by the link condition)
+            bv = np.zeros(n, bool)
+            bv[F[bad_f].ravel()] = True
+            ok &= bv[ca]
+        else:
+            be = np.zeros(nE, bool)
+            be[T.fe[bad_f].ravel()] = True
+            ok &= be[ce]
     idx = np.flatnonzero(ok)
     if not len(idx):
         return None
@@ -1351,6 +1396,17 @@ def _left_of(ch: Chain, r: int, F, label, f0, f1) -> bool:
     raise FlatFail("a border lost its region")
 
 
+def _pin_shared(chains, pinned, use) -> None:
+    """A point on two borders (where they touch without a junction) is held like a junction:
+    it can follow only one border, and moving it along that one would break the other."""
+    inner = [ch.verts[1:-1] for ch, u in zip(chains, use) if u]
+    if not inner:
+        return
+    allv = np.concatenate([np.unique(v) for v in inner])
+    hits = np.bincount(allv, minlength=len(pinned))
+    pinned |= hits[:len(pinned)] >= 2
+
+
 def region_rebuild(V, F, L, *, scale=None, curved=(), px: float = 0.5 / PIXELS) -> Result:
     """R1: the region rebuild of one dense piece (6.1 steps 1-5) at target edge L (unit frame).
     `scale` (per face, default 1) widens the target edge where faces are never seen."""
@@ -1376,6 +1432,7 @@ def region_rebuild(V, F, L, *, scale=None, curved=(), px: float = 0.5 / PIXELS) 
     cv = np.full(nv, -1, np.int64)
     cons = []
     T = R.topo
+    _pin_shared(chains, pinned, touch)
     for i, ch in enumerate(chains):
         if not touch[i]:
             continue
@@ -1469,9 +1526,11 @@ def whole_collapse(V, F, L, *, scale=None, target=None, px: float = 0.5 / PIXELS
     pinned = junction.copy()
     cv = np.full(nv, -1, np.int64)
     cons = []
-    for i, ch in enumerate(chains):
+    for ch in chains:
         plan_chain(ch, V, L, junction)
         pinned[ch.verts[ch.picks]] = True
+    _pin_shared(chains, pinned, [True] * len(chains))
+    for i, ch in enumerate(chains):
         inner = ch.verts[1:-1]
         cv[inner[~pinned[inner]]] = i
         e = T.E[ch.edges]
@@ -1914,13 +1973,37 @@ def _fit(text: str, n: int = 44) -> str:
     return text if len(text) <= n else text[:n - 3].rstrip() + "..."
 
 
+def sweep_slivers(res: Result, L: float) -> Result:
+    """The last sweep over a rebuilt piece (P2.8): corners under SLIVER_DEG that the seed left, or
+    that feature lines closer together than the target edge make, are mended by flips and
+    collapses that move the surface less than half its gate, with no feature line or region
+    held fixed; open borders stay open. The borders the piece was built on are read again from
+    its regions afterwards. A piece with no such corner comes back as it is."""
+    V, F = res.V, res.tris
+    if not len(F) or np.round(corner_angles(V, F), 3).min() >= SLIVER_DEG:
+        return res
+    n = len(V)
+    Fc, lab, _c, _r = guarded_collapse(V, F, res.region, np.zeros(n, bool), np.full(n, -1, np.int64),
+                                       np.zeros((0, 3), np.int64), len(F), L, guard=SLIVER_DEG, sweep=True)
+    used = np.unique(Fc)
+    remap = np.full(n, -1, np.int64)
+    remap[used] = np.arange(len(used))
+    Fn = remap[Fc]
+    T = Topo(Fn, len(used))
+    f0, f1 = _edge_faces(T, len(Fn))
+    cut = (T.count == 1) | ((T.count == 2) & (lab[np.maximum(f0, 0)] != lab[np.maximum(f1, 0)]))
+    out = Result(V[used], Fn, lab, res.flat, np.sort(T.E[cut], axis=1), res.rung)
+    out.info = dict(res.info, swept=int(len(F) - len(Fn)))
+    return out
+
+
 def r1(V, F, L, scale=None, px: float = 0.5 / PIXELS):
     """R1 with its own retry: a flat region whose outline will not lie flat is rebuilt as a
-    curved one instead (at most twice)."""
+    curved one instead (at most twice); then the last sweep over thin corners."""
     curved: list = []
     for _ in range(3):
         try:
-            return region_rebuild(V, F, L, scale=scale, curved=curved, px=px)
+            return sweep_slivers(region_rebuild(V, F, L, scale=scale, curved=curved, px=px), L)
         except FlatFail as exc:
             bad = exc.args[0] if exc.args and isinstance(exc.args[0], list) else None
             if not bad:
@@ -1930,7 +2013,7 @@ def r1(V, F, L, scale=None, px: float = 0.5 / PIXELS):
 
 
 def r2(V, F, L, scale=None, target=None, px: float = 0.5 / PIXELS):
-    return whole_collapse(V, F, L, scale=scale, target=target, px=px)
+    return sweep_slivers(whole_collapse(V, F, L, scale=scale, target=target, px=px), L)
 
 
 def r3(V, F, L, scale=None, target=None):
