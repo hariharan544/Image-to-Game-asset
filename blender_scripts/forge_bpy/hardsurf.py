@@ -2405,6 +2405,7 @@ CHIP_PX = 2.0          # a piece under this many outline pixels across (at PIXEL
 CHIP_AREA = 1e-5       # ... and under this share of the model's area is a chip: dropped
 SEEN_DIRS = 64         # directions over the whole sphere the model is looked at from
 SEEN_STEP = 0.5        # ray spacing of each view, in target edges
+REACH = 2.0            # seen faces reach this many target edges into unseen ones of their panel
 UNSEEN_SCALE = 2.0     # 'Player gets in': never-seen faces get this many target edges
 BUDGET_TOL = 0.10      # the whole model's triangles within this share of the budget
 SOLVE_TOL = 0.05       # the edge solve stops when R1's total is this close to the budget
@@ -2517,11 +2518,17 @@ def view_dirs(n: int = SEEN_DIRS) -> np.ndarray:
 
 def _within(V, E, start: np.ndarray, radius: float) -> np.ndarray:
     """Points within `radius` of the `start` points along the edges E (shortest paths)."""
+    return _distances(V, E, start, radius) <= radius
+
+
+def _distances(V, E, start: np.ndarray, radius: float) -> np.ndarray:
+    """Shortest-path length along the edges E from the `start` points to every point, up to
+    `radius` (inf beyond)."""
     n = len(V)
     d = np.full(n, np.inf)
     d[start] = 0.0
     if not len(E):
-        return d <= radius
+        return d
     a = np.concatenate([E[:, 0], E[:, 1]])
     b = np.concatenate([E[:, 1], E[:, 0]])
     w = np.linalg.norm(V[a] - V[b], axis=1)
@@ -2543,18 +2550,15 @@ def _within(V, E, start: np.ndarray, radius: float) -> np.ndarray:
         old = d.copy()
         np.minimum.at(d, tgt, nd)
         front = np.flatnonzero(d < old)
-    return d <= radius
+    return d
 
 
 def seen_faces(V, F, edge: float, dirs: int = SEEN_DIRS, step: float = SEEN_STEP) -> np.ndarray:
     """Per face: is it the first surface along any ray of an orthographic grid (spacing `step`
     target edges) from any of `dirs` directions over the whole sphere? A face smaller than the
     ray spacing whose corners are all within one spacing of a hit face (along the surface) counts
-    as seen (it can fall between the rays; a bigger one is hit when it shows). Seen or not
-    is then said per panel (faces joined across edges that turn less than FEATURE_DEG): a panel
-    with any seen face is seen whole, so what is left out is left out along panel lines, never
-    with a ragged cut through a panel. A patch of unseen faces smaller than one target edge
-    squared is too small to leave out at this edge: it counts as seen too."""
+    as seen (it can fall between the rays; a bigger one is hit when it shows). What is left
+    out of the rest, and where it is cut, cut_unseen says."""
     from mathutils import Vector
     V = np.asarray(V, np.float64)
     F = np.asarray(F, np.int64).reshape(-1, 3)
@@ -2585,22 +2589,102 @@ def seen_faces(V, F, edge: float, dirs: int = SEEN_DIRS, step: float = SEEN_STEP
     near = _within(V, T.E, np.unique(F[hit]), s)
     P = V[F]
     small = np.max([np.linalg.norm(P[:, k] - P[:, (k + 1) % 3], axis=1) for k in range(3)], axis=0) <= s
-    seen = hit | (small & near[F].all(1))
-    f0, f1 = _edge_faces(T, m)
+    return hit | (small & near[F].all(1))
+
+
+class Cut:
+    """What cut_unseen did to one piece: the points and faces kept (cut faces split), the
+    source face of each, and how many faces were left out whole."""
+
+    def __init__(self, V, F, src, removed: int, unseen):
+        self.V, self.F, self.src, self.removed, self.unseen = V, F, src, removed, unseen
+
+
+def cut_unseen(V, F, seen, edge: float, cut: bool = True) -> Cut:
+    """The faces of one piece never seen from outside, from `seen` (seen_faces): the seen faces
+    reach REACH target edges along their own panel (faces joined across edges that turn less
+    than FEATURE_DEG) into what no ray hit, never across a feature line. A face of a panel no
+    seen face reaches is left out whole (cut along the panel's feature lines); within a seen
+    panel the cut follows the line where that reach ends, through the faces (each cut face
+    split there, the new points on its edges), so its border is clean whatever the face size.
+    (A smooth body with its cabin joined to the outer skin is one panel: the cabin deeper than
+    the reach is left out, never kept whole for being joined.) A patch smaller than one target
+    edge squared is too small to leave out at this edge and stays. With `cut` False nothing is
+    cut: `unseen` alone says which faces are past the reach."""
+    V = np.asarray(V, np.float64)
+    F = np.asarray(F, np.int64).reshape(-1, 3)
+    m, n = len(F), len(V)
+    seen = np.asarray(seen, bool)
+    T = Topo(F, n)
     N, A = _cross_area(V, F)
-    # panels: seen whole when any face of them is seen
+    f0, f1 = _edge_faces(T, m)
     two = T.count == 2
     smooth = two & ((N[f0] * N[np.maximum(f1, 0)]).sum(1) > math.cos(math.radians(FEATURE_DEG)))
     panel = _components(m, f0[smooth], f1[smooth])
-    lit = np.zeros(m, bool)
-    lit[panel[seen]] = True
-    seen = lit[panel]
-    # unseen patches smaller than a target edge squared stay
-    both = two & ~seen[f0] & ~seen[np.maximum(f1, 0)]
+    # distances from the seen faces along each panel: a corner (point, panel) per face corner
+    key = F.ravel() * m + np.repeat(panel, 3)
+    uk, node = np.unique(key, return_inverse=True)
+    node = node.reshape(-1, 3)
+    P = V[uk // m]
+    E = np.concatenate([node[:, [0, 1]], node[:, [1, 2]], node[:, [2, 0]]])
+    D = REACH * edge
+    longest = float(_longest(V, F).max()) if m else 0.0
+    dn = _distances(P, E, np.unique(node[seen]), D + longest)
+    reached = np.isfinite(dn[node]).all(1)
+    dv = np.full(n, np.inf)                      # each point: its nearest panel's distance
+    np.minimum.at(dv, F.ravel(), dn[node].ravel())
+    dc = dv[F]
+    keep = reached & (dc < D).all(1)
+    gone = ~reached | (dc >= D).all(1)
+    # a patch left out (or cut) smaller than a target edge squared stays whole
+    out = ~keep
+    both = two & out[f0] & out[np.maximum(f1, 0)]
     comp = _components(m, f0[both], f1[both])
-    area = np.bincount(comp, weights=np.where(seen, 0.0, A), minlength=m)
-    seen |= area[comp] < edge * edge
-    return seen
+    area = np.bincount(comp, weights=np.where(out, A, 0.0), minlength=m)
+    small = out & (area[comp] < edge * edge)
+    keep |= small
+    gone &= ~small
+    split = ~keep & ~gone
+    if not cut:
+        return Cut(V, F, np.arange(m), int(gone.sum()), gone)
+    # split each cut face along the line where the reach ends (kept side: distance under D). A
+    # point within a quarter of its own edge length of the line is on it: the line goes through
+    # the point itself, so no new point lies a hair off an old one (no needle faces)
+    le = _local_edge(V, T)
+    side = np.where(dv < D - 0.25 * le, -1, np.where(dv > D + 0.25 * le, 1, 0))
+    newP, newF, newS = [], [F[keep]], [np.flatnonzero(keep)]
+    pid: dict = {}
+
+    def point(a, b):
+        k = (min(a, b), max(a, b))
+        if k not in pid:
+            t = (D - dv[a]) / (dv[b] - dv[a])
+            pid[k] = n + len(newP)
+            newP.append(V[a] + t * (V[b] - V[a]))
+        return pid[k]
+    for f, tri in zip(np.flatnonzero(split).tolist(), F[split].tolist()):
+        sd = [int(side[v]) for v in tri]
+        if 1 not in sd:                           # (nothing past the line after all)
+            newF.append(np.array([tri]))
+            newS.append(np.array([f]))
+            continue
+        if -1 not in sd:
+            continue
+        poly = []                                 # the face clipped to the kept side
+        for k in range(3):
+            a, b = tri[k], tri[(k + 1) % 3]
+            if sd[k] <= 0:
+                poly.append(a)
+            if sd[k] * sd[(k + 1) % 3] == -1:
+                poly.append(point(a, b))
+        if len(poly) >= 3:
+            newF.append(np.array([[poly[0], poly[j], poly[j + 1]] for j in range(1, len(poly) - 1)]))
+            newS.append(np.full(len(poly) - 2, f))
+    Vn = np.concatenate([V, np.array(newP).reshape(-1, 3)])
+    Fn = np.concatenate(newF).astype(np.int64)
+    src = np.concatenate(newS).astype(np.int64)
+    Vc, Fc = _compact(Vn, Fn)
+    return Cut(Vc, Fc, src, int(gone.sum()), gone)
 
 
 def place_words(lo, hi, mlo, mhi) -> str:
@@ -2851,20 +2935,21 @@ def _model_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: N
     kept = []
     for i, p in enumerate(pieces):
         sp = seen[fo[i]:fo[i + 1]]
-        if gets_in:
-            p.seen = sp
-            p.scale = np.where(sp, 1.0, UNSEEN_SCALE) if not sp.all() else None
-            kept.append(p)
-            continue
-        if not sp.any():
+        if not sp.any() and not gets_in:
             M.inside += 1
             M.removed += len(p.F)
             continue
-        if not sp.all():
-            p.removed = int((~sp).sum())
+        c = cut_unseen(p.V, p.F, sp, L0, cut=not gets_in)
+        if gets_in:
+            p.seen = ~c.unseen
+            p.scale = np.where(c.unseen, UNSEEN_SCALE, 1.0) if c.unseen.any() else None
+            kept.append(p)
+            continue
+        if c.removed or len(c.F) != len(p.F):
+            p.removed = c.removed
             M.removed += p.removed
-            p.faces = p.faces[sp]
-            p.V, p.F = _compact(p.V, p.F[sp])
+            p.faces = p.faces[c.src]
+            p.V, p.F = c.V, c.F
             p.fr = Frame(p.V)
         p.seen = np.ones(len(p.F), bool)
         kept.append(p)

@@ -10,6 +10,10 @@ voxel-remeshed body; a bonnet made double-walled (a solidified plate sunk a litt
 body, so its inner wall and the body under it are never seen); four wheels, each a tyre and a
 rim shell; two thin flat glass shells; a box fully inside the body; a spoiler that is an open
 sheet, made of two halves whose points are doubled along the seam between them; and tiny chips.
+
+cabin_car: a closed car body in one shell whose cabin is part of its skin: a tub sunk through the
+roof, its rim and floor rounded so that the cabin joins the outer skin with no edge turning 30
+degrees or more; a glass plate over the opening (its own shell), so the cabin is never seen.
 """
 
 import math
@@ -158,6 +162,57 @@ def _sheet(x0, x1, y0, y1, z0, nx: int, ny: int, bend: float):
             a = j * (nx + 1) + i
             faces.append([a, a + 1, a + nx + 2, a + nx + 1])
     return np.array(co), faces
+
+
+CABIN = (0.24, 0.40, 0.18)       # the cabin's opening (x, y) and depth below the roof
+
+
+def cabin_car(voxel: float = 0.012):
+    """The cabin car as one mesh object 'CabinCar' (see the module text): the body (one shell,
+    0.45 x 1.0 x 0.25, its roof at z 0.375) and the glass plate over its cabin."""
+    w, d, depth = CABIN
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.scale(bm, vec=(0.45, 1.0, 0.25), verts=bm.verts)
+    bmesh.ops.bevel(bm, geom=bm.edges[:], offset=0.03, segments=3, affect="EDGES", profile=0.5)
+    top = max(bm.faces, key=lambda f: (round(f.normal.z, 6), f.calc_area()))
+    ins = bmesh.ops.inset_region(bm, faces=[top], thickness=0.05, depth=0.0)
+    for v in top.verts:                       # the opening w x d in the roof's middle
+        v.co.x = math.copysign(0.5 * w, v.co.x)
+        v.co.y = math.copysign(0.5 * d, v.co.y)
+    ext = bmesh.ops.extrude_face_region(bm, geom=[top])
+    moved = [v for v in ext["geom"] if isinstance(v, bmesh.types.BMVert)]
+    bmesh.ops.translate(bm, verts=moved, vec=(0.0, 0.0, -depth))
+    bmesh.ops.delete(bm, geom=[top], context="FACES")
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    # every edge of the cabin rounded: its rim, its corners and its floor (6 rows over 90 degrees)
+    cab = [e for e in bm.edges if all(abs(v.co.x) <= 0.5 * w + 1e-6 and abs(v.co.y) <= 0.5 * d + 1e-6
+                                      for v in e.verts)]
+    bmesh.ops.bevel(bm, geom=cab, offset=0.035, segments=6, affect="EDGES", profile=0.5)
+    del ins
+    co, faces = _arrays(bm)
+    co += (0.0, 0.0, 0.25)
+    parts = [_voxel(co, faces, voxel)]
+    # the glass over the opening, a hair above the roof
+    parts.append(_plate(w + 0.12, d + 0.12, 0.008, (0.0, 0.0, 0.376), 12, 18))
+    return _join("CabinCar", parts)
+
+
+def _join(name: str, parts):
+    """One mesh object of triangles from (points, faces) parts, the same in every run (Blender's
+    extrude and triangulate order faces by memory address): each face starts at its lowest
+    point, keeps its winding and is fanned from there; the faces in sorted order."""
+    co, faces, off = [], [], 0
+    for c, f in parts:
+        co.append(c)
+        canon = sorted(tuple(face[i:] + face[:i]) for face in (list(x) for x in f)
+                       for i in [face.index(min(face))])
+        faces += [[face[0] + off, face[k] + off, face[k + 1] + off] for face in canon for k in range(1, len(face) - 1)]
+        off += len(c)
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(np.concatenate(co).tolist(), [], faces)
+    me.update()
+    return _object(name, me)
 
 
 def toy_car(voxel: float = 0.02, chips: int = 3):
