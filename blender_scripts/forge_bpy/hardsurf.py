@@ -292,34 +292,47 @@ class Regions:
             self.make_curved(curved)
 
     # thin strips (a rounded crease) and tiny islands are given to the regions round them
+    def _weak(self):
+        """Regions narrower than THIN or smaller than TINY that border another region."""
+        T, L, lab = self.topo, self.L, self.label
+        nreg = len(self.flat)
+        area = np.bincount(lab, weights=self.A, minlength=nreg)
+        el = np.linalg.norm(self.V[T.E[:, 0]] - self.V[T.E[:, 1]], axis=1)
+        fl = np.repeat(lab, 3)
+        other = np.where(T.nbr.ravel() >= 0, lab[np.maximum(T.nbr.ravel(), 0)], -1)
+        border = other != fl
+        perim = np.bincount(fl[border], weights=el[T.fe.ravel()[border]], minlength=nreg)
+        width = 2.0 * area / np.maximum(perim, 1e-300)
+        has_nb = np.bincount(fl[border & (other >= 0)], minlength=nreg) > 0
+        return ((width < THIN * L) | (area < TINY * L * L)) & has_nb
+
     def _dissolve(self):
-        T, L = self.topo, self.L
+        T = self.topo
         for _ in range(6):
             lab = self.label
-            nreg = len(self.flat)
-            area = np.bincount(lab, weights=self.A, minlength=nreg)
-            el = np.linalg.norm(self.V[T.E[:, 0]] - self.V[T.E[:, 1]], axis=1)
-            fl = np.repeat(lab, 3)
-            other = np.where(T.nbr.ravel() >= 0, lab[np.maximum(T.nbr.ravel(), 0)], -1)
-            border = other != fl
-            perim = np.bincount(fl[border], weights=el[T.fe.ravel()[border]], minlength=nreg)
-            width = 2.0 * area / np.maximum(perim, 1e-300)
-            has_nb = np.bincount(fl[border & (other >= 0)], minlength=nreg) > 0
-            weak = ((width < THIN * L) | (area < TINY * L * L)) & has_nb
+            weak = self._weak()
             if not weak.any():
                 break
             gone = weak[lab]
             lab = np.where(gone, -1, lab)
             g = np.maximum(T.nbr, 0)
+            nflat = int(self.flat.sum())
+            away = -1e-6
             while (lab < 0).any():
                 todo = np.flatnonzero(lab < 0)
                 cand = lab[g[todo]]
                 cand = np.where(T.nbr[todo] >= 0, cand, -1)
-                # each face takes the neighbouring region whose surface it faces most alike
+                # each face takes the neighbouring region whose surface it faces most alike; a
+                # flat panel never takes a face that faces away from its plane (the far side of
+                # a fold stays out of it)
                 best = np.full(len(todo), -1, np.int64)
                 bestd = np.full(len(todo), -2.0)
                 for k in range(3):
                     c = cand[:, k]
+                    to_flat = (c >= 0) & (c < nflat)
+                    dn = (self.S[todo] * self.normal[np.clip(c, 0, max(nflat - 1, 0))]).sum(1) if nflat \
+                        else np.zeros(len(todo))
+                    c = np.where(to_flat & (dn < away), -1, c)
                     d = np.where(c >= 0, (self.S[todo] * self.S[g[todo, k]]).sum(1), -3.0)
                     better = (d > bestd) | ((d == bestd) & (c >= 0) & ((best < 0) | (c < best)))
                     best = np.where(better & (c >= 0), c, best)
@@ -329,6 +342,11 @@ class Regions:
                     break
                 lab[todo] = best
             self.label = self._renumber(lab)
+        # a narrow flat region no neighbour could take (the rim of a thin plate) cannot be laid
+        # out at the target edge without needle corners: it is rebuilt as a curved one
+        narrow = np.flatnonzero(self._weak() & self.flat)
+        if len(narrow):
+            self.make_curved(narrow.tolist())
 
     def _renumber(self, lab):
         """Regions numbered 0.. again (flat ones first, in their old order)."""
@@ -1794,7 +1812,8 @@ def sliver_counts(res: Result) -> dict:
     V, Tr = res.V, res.tris
     if not len(Tr):
         return {"under8": 0, "curved_under15_share": 0.0, "forced": 0, "min_deg": 180.0}
-    ang = corner_angles(V, Tr)
+    ang = np.round(corner_angles(V, Tr), 3)      # (to a thousandth of a degree, as a mesh stores it:
+                                                 # a corner of 15 degrees is not under 15)
     ck = set((res.chain[:, 0] * len(V) + res.chain[:, 1]).tolist()) if len(res.chain) else set()
     nvv = len(V)
 
@@ -1881,6 +1900,8 @@ class Outcome:
     def rows(self, where: str = "this piece") -> list:
         if self.rung == "R1":
             return [_fit(f"{where}: rebuilt along panel lines")]
+        if self.rung == "R0":
+            return [_fit(f"{where}: already light, kept as it is")]
         first = self.tried[0][2] if self.tried else ""
         if self.rung == "R2":
             return [_fit(f"{where}: plain reduction"), _fit(f"  ({first})")]
@@ -1916,11 +1937,14 @@ def r3(V, F, L, scale=None, target=None):
     return plain_reduce(V, F, L, scale=scale, target=target)
 
 
-def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scale=None) -> Outcome:
+def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scale=None, first=None,
+            seeded=None) -> Outcome:
     """The ladder for one dense piece (world coordinates `co`, triangles `tris`) at target edge
     `edge` (world units). `size` is the model's largest size for the outline check (default the
     piece's own); `seen` (per face) limits the surface check to seen faces; `scale` (per face)
-    widens the target edge where faces are never seen. Nothing is changed in Blender."""
+    widens the target edge where faces are never seen. `first` is R1's result (or the error it
+    stopped on) when the caller already made it, on `seeded` (points, triangles, scale in the
+    piece's unit frame). Nothing is changed in Blender."""
     out = Outcome()
     co = np.asarray(co, np.float64)
     F = np.asarray(tris, np.int64).reshape(-1, 3)
@@ -1930,13 +1954,35 @@ def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scal
     L = edge / fr.s
     sz = (size / fr.s) if size else 1.0
     target = None
-    Vs, Fs, scs = V, F, scale
+    Vs, Fs, scs = seeded if seeded is not None else (V, F, scale)
+    px = 0.5 * sz / PIXELS
+    # R0: a piece with fewer triangles than its rebuild would have is kept as it is, when its own
+    # triangles pass the sliver gate (6.1 pass-through)
+    if first is None:
+        try:
+            if Vs is V:
+                Vs, Fs, scs = seed(V, F, L, scale)
+            first = r1(Vs, Fs, L, scs, px)
+        except Exception as exc:     # (said by R1's own rung below)
+            first = exc
+    n1 = len(first.tris) if isinstance(first, Result) else share(V, F, L, scale)
+    if len(F) < n1:
+        res = finish(Result(V, F, np.zeros(len(F), np.int64), np.zeros(1, bool), _open_edges(F, len(V)), "R0"))
+        g = check(V, F, res, L, sz, seen)
+        if g["ok"]:
+            res.V = fr.back(res.V)
+            out.result, out.rung = res, "R0"
+            out.tried.append(("R0", g, ""))
+            return out
     for rung in RUNGS:
         try:
             if rung != "R3" and Vs is V:
                 Vs, Fs, scs = seed(V, F, L, scale)
-            px = 0.5 * sz / PIXELS
-            if rung == "R1":
+            if rung == "R1" and first is not None:
+                if isinstance(first, Exception):
+                    raise first
+                res = first
+            elif rung == "R1":
                 res = r1(Vs, Fs, L, scs, px)
             elif rung == "R2":
                 res = r2(Vs, Fs, L, scs, target, px)
@@ -2045,7 +2091,9 @@ def write_mesh(me, res: Result) -> None:
     for j, (a, b) in enumerate(res.quads.tolist()):
         inq[a] = j
         inq[b] = j
-    polys, pnorm, preg = [], [], []
+    tmat = getattr(res, "material", None)
+    tmat = np.zeros(len(Tr), np.int64) if tmat is None else np.asarray(tmat, np.int64)
+    polys, pnorm, preg, pmat = [], [], [], []
     done = set()
     for t in range(len(Tr)):
         j = inq[t]
@@ -2053,6 +2101,7 @@ def write_mesh(me, res: Result) -> None:
             polys.append(Tr[t].tolist())
             pnorm.extend(cn[t].tolist())
             preg.append(int(res.region[t]))
+            pmat.append(int(tmat[t]))
             continue
         if j in done:
             continue
@@ -2074,6 +2123,7 @@ def write_mesh(me, res: Result) -> None:
         polys.append(quad)
         pnorm.extend(nrm[v] for v in quad)
         preg.append(int(res.region[a]))
+        pmat.append(int(tmat[a]))
     mats = [m for m in me.materials]
     me.clear_geometry()
     me.from_pydata(V.tolist(), [], polys)
@@ -2081,6 +2131,8 @@ def write_mesh(me, res: Result) -> None:
         if m is not None and m.name not in [x.name for x in me.materials if x]:
             me.materials.append(m)
     me.update()
+    if len(me.materials) > 1:
+        me.polygons.foreach_set("material_index", np.minimum(np.array(pmat, np.int32), len(me.materials) - 1))
     me.polygons.foreach_set("use_smooth", np.ones(len(me.polygons), bool))
     ev = np.empty(len(me.edges) * 2, np.int64)
     me.edges.foreach_get("vertices", ev)
@@ -2104,3 +2156,574 @@ def rebuild_mesh(me, edge: float, **kw) -> Outcome:
     if out.result is not None:
         write_mesh(me, out.result)
     return out
+
+
+# ===================================================================================== model
+# A whole machine (6.1 with the HS1 parts of 6.2): its loose shells are the pieces, faces seen
+# from no direction are removed (or get a coarser edge when the player gets in), one target edge
+# is solved from the budget for the whole model, and every piece goes down its own ladder. All
+# work is done in the model's unit frame (its bounding box centre, its largest extent 1), so the
+# same model at any scale gives the same result.
+
+SEAM = 0.05            # open-border points closer than this share of their local edge are one point
+CHIP_PX = 2.0          # a piece under this many outline pixels across (at PIXELS) ...
+CHIP_AREA = 1e-5       # ... and under this share of the model's area is a chip: dropped
+SEEN_DIRS = 64         # directions over the whole sphere the model is looked at from
+SEEN_STEP = 0.5        # ray spacing of each view, in target edges
+UNSEEN_SCALE = 2.0     # 'Player gets in': never-seen faces get this many target edges
+BUDGET_TOL = 0.10      # the whole model's triangles within this share of the budget
+SOLVE_TOL = 0.05       # the edge solve stops when R1's total is this close to the budget
+SOLVE_TRIES = 4        # ... or after this many measured totals
+SOLVE_MAX = 2.0        # the edge never grows past this many times the even share's: a budget too
+                       # small for some piece's curves is said, not paid for by every other piece
+
+
+def _tree(V, F):
+    """A BVH tree of triangles F (its face index is the row of F), built through a temporary
+    mesh: lean on millions of faces."""
+    import bpy
+    from mathutils.bvhtree import BVHTree
+    F = np.asarray(F, np.int64).reshape(-1, 3)
+    me = bpy.data.meshes.new("forge_hs_tree")
+    me.vertices.add(len(V))
+    me.vertices.foreach_set("co", np.asarray(V, np.float32).ravel())
+    me.loops.add(F.size)
+    me.loops.foreach_set("vertex_index", F.ravel().astype(np.int32))
+    me.polygons.add(len(F))
+    me.polygons.foreach_set("loop_start", np.arange(0, F.size, 3, dtype=np.int32))
+    me.update()
+    ob = bpy.data.objects.new("forge_hs_tree", me)
+    bpy.context.scene.collection.objects.link(ob)
+    try:
+        tree = BVHTree.FromObject(ob, bpy.context.evaluated_depsgraph_get())
+    finally:
+        bpy.data.objects.remove(ob)
+        bpy.data.meshes.remove(me)
+    return tree
+
+
+def _local_edge(V, T: Topo) -> np.ndarray:
+    """Mean length of the edges at each point."""
+    n = len(V)
+    el = np.linalg.norm(V[T.E[:, 0]] - V[T.E[:, 1]], axis=1)
+    deg = np.bincount(T.E.ravel(), minlength=n)
+    return np.bincount(T.E.ravel(), weights=np.repeat(el, 2), minlength=n) / np.maximum(deg, 1)
+
+
+def weld_seams(V, F):
+    """Open-border points lying on each other (closer than SEAM of their local edge) are one
+    point: a seam the generator split (for its texture) is not a border. Points inside a surface
+    are never merged, so shells that only touch stay apart, and a merge that would give an edge
+    more than two faces is not made. Returns (point map, faces kept, points merged)."""
+    V = np.asarray(V, np.float64)
+    F = np.asarray(F, np.int64).reshape(-1, 3)
+    n = len(V)
+    rep = np.arange(n)
+    if not len(F):
+        return rep, np.zeros(0, bool), 0
+    T = Topo(F, n)
+    le = _local_edge(V, T)
+    bv = np.unique(T.E[T.count == 1])
+    if len(bv) >= 2:
+        from mathutils.kdtree import KDTree
+        P = V[bv].tolist()
+        lb = (SEAM * le[bv]).tolist()
+        kd = KDTree(len(bv))
+        for i, p in enumerate(P):
+            kd.insert(p, i)
+        kd.balance()
+        a, b = [], []
+        for i, p in enumerate(P):
+            for _c, j, d in kd.find_range(p, lb[i]):
+                if j > i and d <= min(lb[i], lb[j]):
+                    a.append(i)
+                    b.append(j)
+        if a:
+            grp = _components(len(bv), np.array(a), np.array(b))
+            rep[bv] = bv[grp]
+    for _ in range(4):
+        G = rep[F]
+        keep = (G[:, 0] != G[:, 1]) & (G[:, 1] != G[:, 2]) & (G[:, 2] != G[:, 0])
+        Tg = Topo(G[keep], n)
+        bad = np.unique(Tg.E[Tg.count > 2])
+        bad = bad[np.isin(bad, rep[rep != np.arange(n)])]
+        if not len(bad):
+            break
+        undo = np.isin(rep, bad)          # every point of a merge that made a fan of 3+ faces
+        rep[undo] = np.flatnonzero(undo)
+    G = rep[F]
+    keep = (G[:, 0] != G[:, 1]) & (G[:, 1] != G[:, 2]) & (G[:, 2] != G[:, 0])
+    return rep, keep, int((rep != np.arange(n)).sum())
+
+
+def shells(F, n: int) -> np.ndarray:
+    """The shell of each face: faces sharing a point are one shell (label: its smallest point)."""
+    F = np.asarray(F, np.int64).reshape(-1, 3)
+    if not len(F):
+        return np.zeros(0, np.int64)
+    lab = _components(n, np.concatenate([F[:, 0], F[:, 0]]), np.concatenate([F[:, 1], F[:, 2]]))
+    return lab[F[:, 0]]
+
+
+def view_dirs(n: int = SEEN_DIRS) -> np.ndarray:
+    """n directions spread evenly over the whole sphere (a Fibonacci spiral, always the same)."""
+    i = np.arange(n) + 0.5
+    z = 1.0 - 2.0 * i / n
+    r = np.sqrt(np.maximum(0.0, 1.0 - z * z))
+    phi = i * math.pi * (3.0 - math.sqrt(5.0))
+    return np.stack([r * np.cos(phi), r * np.sin(phi), z], 1)
+
+
+def _within(V, E, start: np.ndarray, radius: float) -> np.ndarray:
+    """Points within `radius` of the `start` points along the edges E (shortest paths)."""
+    n = len(V)
+    d = np.full(n, np.inf)
+    d[start] = 0.0
+    if not len(E):
+        return d <= radius
+    a = np.concatenate([E[:, 0], E[:, 1]])
+    b = np.concatenate([E[:, 1], E[:, 0]])
+    w = np.linalg.norm(V[a] - V[b], axis=1)
+    o = np.argsort(a, kind="stable")
+    a, b, w = a[o], b[o], w[o]
+    ptr = np.searchsorted(a, np.arange(n + 1))
+    front = np.flatnonzero(d == 0.0)
+    while len(front):
+        cnt = ptr[front + 1] - ptr[front]
+        idx = np.repeat(ptr[front], cnt) + (np.arange(int(cnt.sum())) - np.repeat(np.cumsum(cnt) - cnt, cnt))
+        nd = np.repeat(d[front], cnt) + w[idx]
+        tgt = b[idx]
+        ok = nd <= radius
+        tgt, nd = tgt[ok], nd[ok]
+        better = nd < d[tgt]
+        tgt, nd = tgt[better], nd[better]
+        if not len(tgt):
+            break
+        old = d.copy()
+        np.minimum.at(d, tgt, nd)
+        front = np.flatnonzero(d < old)
+    return d <= radius
+
+
+def seen_faces(V, F, edge: float, dirs: int = SEEN_DIRS, step: float = SEEN_STEP) -> np.ndarray:
+    """Per face: is it the first surface along any ray of an orthographic grid (spacing `step`
+    target edges) from any of `dirs` directions over the whole sphere? A face smaller than the
+    ray spacing whose corners are all within one spacing of a hit face (along the surface) counts
+    as seen (it can fall between the rays; a bigger one is hit when it shows). Seen or not
+    is then said per panel (faces joined across edges that turn less than FEATURE_DEG): a panel
+    with any seen face is seen whole, so what is left out is left out along panel lines, never
+    with a ragged cut through a panel. A patch of unseen faces smaller than one target edge
+    squared is too small to leave out at this edge: it counts as seen too."""
+    from mathutils import Vector
+    V = np.asarray(V, np.float64)
+    F = np.asarray(F, np.int64).reshape(-1, 3)
+    m = len(F)
+    if not m:
+        return np.zeros(0, bool)
+    tree = _tree(V, F)
+    s = step * edge
+    lo, hi = V.min(0), V.max(0)
+    c = 0.5 * (lo + hi)
+    R = 0.5 * float(np.linalg.norm(hi - lo)) + s
+    hit = np.zeros(m, bool)
+    for d in view_dirs(dirs):
+        u, w = _basis(d)
+        pu, pw = (V - c) @ u, (V - c) @ w
+        xs = np.arange(math.floor(pu.min() / s), math.ceil(pu.max() / s) + 1) * s
+        ys = np.arange(math.floor(pw.min() / s), math.ceil(pw.max() / s) + 1) * s
+        base = c - d * (R + s)
+        dv = Vector(d.tolist())
+        for x in xs.tolist():
+            row = base + x * u
+            for y in ys.tolist():
+                h = tree.ray_cast(Vector((row + y * w).tolist()), dv, 2.0 * R + 2.0 * s)
+                if h[2] is not None:
+                    hit[h[2]] = True
+    T = Topo(F, len(V))
+    near = _within(V, T.E, np.unique(F[hit]), s)
+    P = V[F]
+    small = np.max([np.linalg.norm(P[:, k] - P[:, (k + 1) % 3], axis=1) for k in range(3)], axis=0) <= s
+    seen = hit | (small & near[F].all(1))
+    f0, f1 = _edge_faces(T, m)
+    N, A = _cross_area(V, F)
+    # panels: seen whole when any face of them is seen
+    two = T.count == 2
+    smooth = two & ((N[f0] * N[np.maximum(f1, 0)]).sum(1) > math.cos(math.radians(FEATURE_DEG)))
+    panel = _components(m, f0[smooth], f1[smooth])
+    lit = np.zeros(m, bool)
+    lit[panel[seen]] = True
+    seen = lit[panel]
+    # unseen patches smaller than a target edge squared stay
+    both = two & ~seen[f0] & ~seen[np.maximum(f1, 0)]
+    comp = _components(m, f0[both], f1[both])
+    area = np.bincount(comp, weights=np.where(seen, 0.0, A), minlength=m)
+    seen |= area[comp] < edge * edge
+    return seen
+
+
+def place_words(lo, hi, mlo, mhi) -> str:
+    """Where a piece (box lo-hi) sits on the model (box mlo-mhi), in plain words: 'the body'
+    for one that spans most of it, else 'front left', 'roof', 'back right, low'... The model
+    faces the negative end of its longer flat axis (Forge's front, -Y); left is the model's own."""
+    lo, hi, mlo, mhi = (np.asarray(x, np.float64) for x in (lo, hi, mlo, mhi))
+    ext = np.maximum(mhi - mlo, 1e-300)
+    ax = 1 if ext[1] >= ext[0] else 0
+    sx = 1 - ax
+    if (hi - lo)[ax] >= 0.6 * ext[ax] and (hi - lo)[sx] >= 0.6 * ext[sx]:
+        return "the body"
+    rel = (0.5 * (lo + hi) - mlo) / ext
+    words = []
+    t = rel[ax]
+    if t < 1.0 / 3.0:
+        words.append("front")
+    elif t > 2.0 / 3.0:
+        words.append("back")
+    s = rel[sx]
+    if s < 1.0 / 3.0 or s > 2.0 / 3.0:
+        # facing -Y the model's left is +X; facing -X it is -Y
+        words.append("left" if (s > 2.0 / 3.0) == (ax == 1) else "right")
+    h = rel[2]
+    text = " ".join(words)
+    if h > 2.0 / 3.0:
+        return f"{text}, top" if text else "roof"
+    if h < 1.0 / 3.0:
+        return f"{text}, low" if text else "underside"
+    return text or "middle"
+
+
+class Piece:
+    """One loose shell of the model: its source faces, its points and faces (model unit frame,
+    compact), which faces are seen, the per-face edge scale, and what the ladder did."""
+
+    def __init__(self, src: int, faces, V, F):
+        self.src = src
+        self.faces = np.asarray(faces, np.int64)      # ids into its source's faces
+        self.V = V
+        self.F = F
+        self.seen = np.ones(len(F), bool)
+        self.scale = None
+        self.where = ""
+        self.removed = 0
+        self.fr = Frame(V)
+        self.seeded = None
+        self.r1 = {}
+        self.out = None
+        self.dense = len(F)
+
+
+def _compact(V, F):
+    used, inv = np.unique(F, return_inverse=True)
+    return V[used], inv.reshape(-1, 3).astype(np.int64)
+
+
+class Model:
+    """What the hard-surface branch did with a whole model: pieces, chips, removed faces, the
+    solved edge, the kept results per source (world units) and the rows."""
+
+    def __init__(self):
+        self.frame = None
+        self.pieces: list = []
+        self.chips = 0
+        self.chip_tris = 0
+        self.merged = 0
+        self.removed = 0
+        self.inside = 0          # pieces never seen at all
+        self.gets_in = False
+        self.edge = 0.0          # world units
+        self.budget = 0
+        self.results: list = []  # per source: Result in world units (or None: nothing left)
+        self.tris = 0
+        self.gates: dict = {}
+        self.times: dict = {}
+        self.solve: list = []    # (edge, measured total)
+
+    def rows(self) -> list:
+        """(level, text) rows, each at most 44 characters; level 'ok', 'warn' or 'bad'."""
+        out = []
+        kept = [p for p in self.pieces if p.out is not None]
+        r1 = sum(1 for p in kept if p.out.rung in ("R0", "R1"))
+        if kept and r1 == len(kept):
+            out.append(("ok", "Hard surface: rebuilt along panel lines"))
+        else:
+            out.append(("warn", _fit(f"Hard surface: {r1} of {len(kept)} pieces rebuilt")))
+        chips = f" ({self.chips:,} tiny chips dropped)" if self.chips else ""
+        out.append(("", _fit(f"Pieces: {len(self.pieces):,}{chips}")))
+        if self.merged:
+            out.append(("", _fit(f"Split seams joined: {self.merged:,} points")))
+        if self.gets_in:
+            out.append(("", "Never seen from outside: kept, coarser"))
+        elif self.removed:
+            out.append(("", _fit(f"Never seen from outside: {self.removed:,} removed")))
+        else:
+            out.append(("", "Never seen from outside: none"))
+        out.append(("", "Both sides kept (no mirror)"))
+        g = self.gates
+        if g.get("under8", 0):
+            out.append(("bad", _fit(f"Slivers: {g['under8']} corners under 8 degrees")))
+        else:
+            out.append(("ok", "Slivers: none under 8 degrees"))
+        px = g.get("outline_px")
+        if px is not None:
+            if px <= OUTLINE_PX:
+                out.append(("ok", "Outline: within 1 pixel from 8 views"))
+            else:
+                out.append(("bad", _fit(f"Outline: {px:.1f} pixels off from 8 views")))
+        lvl = "ok" if abs(self.tris / max(self.budget, 1) - 1.0) <= BUDGET_TOL else "warn"
+        out.append((lvl, _fit(f"Triangles: {self.tris:,} of {self.budget:,}")))
+        if lvl == "warn" and self.tris > self.budget:
+            out.append(("", "  (its curves need more: raise Triangles)"))
+        for p in self.pieces:
+            if p.out is None or p.out.rung in ("R0", "R1"):
+                continue
+            lv = "warn" if p.out.rung == "R2" else "bad"
+            for i, row in enumerate(p.out.rows(p.where)):
+                out.append((lv if i == 0 else "", row))
+        return out
+
+
+def _assemble(parts: list):
+    """One Result of several (each in the same units): points, faces, regions, quads and sharp
+    edges offset."""
+    V, T, reg, flat, ch, qd, sh, mat = [], [], [], [], [], [], [], []
+    nv = nf = nr = 0
+    for r in parts:
+        V.append(r.V)
+        T.append(r.tris + nv)
+        reg.append(r.region + nr)
+        flat.append(r.flat)
+        ch.append(r.chain + nv)
+        qd.append(r.quads + nf)
+        sh.append(r.sharp + nv)
+        mat.append(getattr(r, "material", np.zeros(len(r.tris), np.int64)))
+        nv += len(r.V)
+        nf += len(r.tris)
+        nr += len(r.flat)
+    out = Result(np.concatenate(V) if V else np.zeros((0, 3)), np.concatenate(T) if T else np.zeros((0, 3)),
+                 np.concatenate(reg) if reg else np.zeros(0), np.concatenate(flat) if flat else np.zeros(0, bool),
+                 np.concatenate(ch) if ch else np.zeros((0, 2)), None)
+    out.quads = np.concatenate(qd).reshape(-1, 2) if qd else np.zeros((0, 2), np.int64)
+    out.sharp = np.concatenate(sh).reshape(-1, 2) if sh else np.zeros((0, 2), np.int64)
+    out.material = np.concatenate(mat) if mat else np.zeros(0, np.int64)
+    return out
+
+
+def _open_edges(F, n: int) -> np.ndarray:
+    T = Topo(F, n)
+    return np.sort(T.E[T.count == 1], axis=1)
+
+
+def _as_kept(p: Piece) -> Result:
+    """A piece every rung refused, as it was (its hard edges still marked)."""
+    return finish(Result(p.V, p.F, np.zeros(len(p.F), np.int64), np.zeros(1, bool), _open_edges(p.F, len(p.V)),
+                         None))
+
+
+def _materials(p: Piece, res: Result, mats) -> np.ndarray:
+    """Each new face takes the material of the source face nearest to its centre."""
+    if mats is None:
+        return np.zeros(len(res.tris), np.int64)
+    pm = np.asarray(mats, np.int64)[p.faces]
+    if not len(pm) or (pm == pm[0]).all():
+        return np.full(len(res.tris), pm[0] if len(pm) else 0, np.int64)
+    from mathutils import Vector
+    tree = _tree(p.V, p.F)
+    out = np.empty(len(res.tris), np.int64)
+    for i, c in enumerate(res.V[res.tris].mean(1).tolist()):
+        h = tree.find_nearest(Vector(c))
+        out[i] = pm[h[2]] if h[2] is not None else pm[0]
+    return out
+
+
+def model_steps(sources, budget: int, *, gets_in: bool = False):
+    """Generator: the hard-surface branch for a whole model. `sources` is a list of (world
+    points, triangles, material per triangle or None), one per mesh; `budget` the triangles for
+    all of them together; `gets_in` keeps the faces never seen from outside (with a coarser
+    edge) instead of removing them. Yields progress text; returns a Model. Nothing is changed in
+    Blender."""
+    import time
+    M = Model()
+    M.budget = int(budget)
+    M.gets_in = bool(gets_in)
+    t0 = time.time()
+    srcs = [(np.asarray(co, np.float64), np.asarray(tr, np.int64).reshape(-1, 3), mt) for co, tr, mt in sources]
+    allco = np.concatenate([s[0] for s in srcs]) if srcs else np.zeros((0, 3))
+    if not len(allco):
+        return M
+    fr = Frame(allco)
+    M.frame = fr
+    yield "Hard surface: finding the pieces"
+    # 1. pieces: split seams joined, loose shells, tiny chips dropped
+    raw = []
+    for si, (co, tr, _mt) in enumerate(srcs):
+        V = fr.to(co)
+        rep, keep, merged = weld_seams(V, tr)
+        M.merged += merged
+        fid = np.flatnonzero(keep)
+        G = rep[tr[keep]]
+        lab = shells(G, len(V))
+        o = np.lexsort((fid, lab))
+        lab_s, fid_s, G_s = lab[o], fid[o], G[o]
+        cut = np.flatnonzero(np.diff(lab_s)) + 1
+        for a, b in zip(np.concatenate([[0], cut]).tolist(), np.concatenate([cut, [len(lab_s)]]).tolist()):
+            if b > a:
+                Vp, Fp = _compact(V, G_s[a:b])
+                raw.append(Piece(si, fid_s[a:b], Vp, Fp))
+    areas = np.array([_cross_area(p.V, p.F)[1].sum() for p in raw])
+    total_area = float(areas.sum()) or 1.0
+    pieces = []
+    for p, a in zip(raw, areas.tolist()):
+        size = float((p.V.max(0) - p.V.min(0)).max())
+        if size < CHIP_PX / PIXELS and a < CHIP_AREA * total_area:
+            M.chips += 1
+            M.chip_tris += len(p.F)
+            continue
+        pieces.append(p)
+    # the order a piece is worked in: biggest first, ties by source and first face
+    pieces.sort(key=lambda p: (-len(p.F), p.src, int(p.faces[0])))
+    M.times["pieces"] = time.time() - t0
+    # 2. seen from outside
+    t1 = time.time()
+    L0 = math.sqrt(total_area / (EQ_TRI * max(M.budget, 1)))
+    yield "Hard surface: looking from every side"
+    offs = np.cumsum([0] + [len(p.V) for p in pieces])
+    Vall = np.concatenate([p.V for p in pieces]) if pieces else np.zeros((0, 3))
+    Fall = np.concatenate([p.F + o for p, o in zip(pieces, offs[:-1].tolist())]) if pieces else np.zeros((0, 3), np.int64)
+    seen = seen_faces(Vall, Fall, L0)
+    fo = np.cumsum([0] + [len(p.F) for p in pieces])
+    kept = []
+    for i, p in enumerate(pieces):
+        sp = seen[fo[i]:fo[i + 1]]
+        if gets_in:
+            p.seen = sp
+            p.scale = np.where(sp, 1.0, UNSEEN_SCALE) if not sp.all() else None
+            kept.append(p)
+            continue
+        if not sp.any():
+            M.inside += 1
+            M.removed += len(p.F)
+            continue
+        if not sp.all():
+            p.removed = int((~sp).sum())
+            M.removed += p.removed
+            p.faces = p.faces[sp]
+            p.V, p.F = _compact(p.V, p.F[sp])
+            p.fr = Frame(p.V)
+        p.seen = np.ones(len(p.F), bool)
+        kept.append(p)
+    pieces = kept
+    mlo, mhi = Vall.min(0), Vall.max(0)
+    for p in pieces:
+        p.where = place_words(p.V.min(0), p.V.max(0), mlo, mhi)
+    M.pieces = pieces
+    M.times["seen"] = time.time() - t1
+    # 3. one target edge for the whole model, solved from the budget on R1's own counts
+    t2 = time.time()
+    area = sum(float((_cross_area(p.V, p.F)[1] / (1.0 if p.scale is None else p.scale ** 2)).sum()) for p in pieces)
+    L = L_even = math.sqrt(area / (EQ_TRI * max(M.budget, 1)))
+    pts = []
+    for k in range(SOLVE_TRIES):
+        n = 0
+        for j, p in enumerate(pieces):
+            if j % 8 == 0:
+                yield f"Hard surface: sizing ({k + 1}), piece {j + 1} of {len(pieces)}"
+            n += _r1_count(p, L)
+        n = max(n, 1)
+        pts.append((abs(math.log(n / M.budget)), L, n))
+        M.solve.append((L * fr.s, n))
+        if abs(n / M.budget - 1.0) <= SOLVE_TOL:
+            break
+        if len(pts) >= 2 and pts[-1][2] != pts[-2][2] and pts[-1][1] != pts[-2][1]:
+            kk = (math.log(pts[-1][2]) - math.log(pts[-2][2])) / (math.log(pts[-1][1]) - math.log(pts[-2][1]))
+            kk = min(-0.5, max(-4.0, kk))
+        else:
+            kk = -2.0
+        L_next = min(L * math.exp(math.log(M.budget / n) / kk), SOLVE_MAX * L_even)
+        if L_next == L:
+            break
+        L = L_next
+    L = min(pts)[1]
+    M.edge = L * fr.s
+    M.times["solve"] = time.time() - t2
+    # 4. the ladder, piece by piece
+    t3 = time.time()
+    for j, p in enumerate(pieces):
+        yield f"Hard surface: piece {j + 1} of {len(pieces)}"
+        p.out = rebuild(p.V, p.F, L, size=1.0, seen=p.seen, scale=p.scale, first=p.r1.get(L),
+                        seeded=p.seeded[:3] if p.seeded else None)
+        for q in p.r1:
+            p.r1[q] = None                   # (the cached rebuilds are no longer needed)
+    M.times["ladder"] = time.time() - t3
+    # 5. the whole model: results per source, whole-model gates
+    t4 = time.time()
+    yield "Hard surface: checking the whole model"
+    per = [[] for _ in srcs]
+    for p in pieces:
+        res = p.out.result if p.out.result is not None else _as_kept(p)
+        res.material = _materials(p, res, srcs[p.src][2])
+        per[p.src].append(res)
+    M.results = []
+    for parts in per:
+        if not parts:
+            M.results.append(None)
+            continue
+        r = _assemble(parts)
+        r.V = fr.back(r.V)
+        M.results.append(r)
+    M.tris = sum(len(r.tris) for r in M.results if r is not None)
+    under8 = 0
+    for p in pieces:
+        g = p.out.tried[-1][1] if p.out.tried and p.out.result is not None else None
+        if g is not None:
+            under8 += int(g.get("under8", 0))
+        elif p.out.result is None:
+            under8 += int((corner_angles(p.V, p.F) < SLIVER_DEG).sum())
+    M.gates["under8"] = under8
+    newV = [fr.to(r.V) for r in M.results if r is not None]
+    newF = [r.tris for r in M.results if r is not None]
+    no = np.cumsum([0] + [len(v) for v in newV])
+    if newV:
+        Vn = np.concatenate(newV)
+        Fn = np.concatenate([f + o for f, o in zip(newF, no[:-1].tolist())])
+        so = np.cumsum([0] + [len(s[0]) for s in srcs])
+        Vs = np.concatenate([fr.to(s[0]) for s in srcs])
+        Fs = np.concatenate([s[1] + o for s, o in zip(srcs, so[:-1].tolist())])
+        o = outline_error(Vs, Fs, Vn, Fn, 1.0)
+        M.gates["outline_px"], M.gates["outline_max_px"] = o["p99"], o["max"]
+    M.times["whole"] = time.time() - t4
+    M.times["total"] = time.time() - t0
+    return M
+
+
+def _r1_count(p: Piece, L: float) -> int:
+    """R1's triangles for piece p at model edge L (cached; a rebuild that breaks counts its
+    share). The piece is seeded once, again only when the edge has come down so far that the
+    seed is under half of SEED times the share."""
+    if L in p.r1:
+        r = p.r1[L]
+        return len(r.tris) if isinstance(r, Result) else int(p.r1.get(("n", L), 0))
+    V = p.fr.to(p.V)
+    Lp = L / p.fr.s
+    px = 0.5 / p.fr.s / PIXELS
+    if p.seeded is None or len(p.seeded[1]) < 0.5 * SEED * share(V, p.F, Lp, p.scale) <= len(p.F):
+        Vs, Fs, scs = seed(V, p.F, Lp, p.scale)
+        p.seeded = (Vs, Fs, scs, Lp)
+    Vs, Fs, scs, _ = p.seeded
+    try:
+        res = r1(Vs, Fs, Lp, scs, px)
+        p.r1[L] = res
+        return min(len(res.tris), len(p.F))      # (an already-light piece is kept: R0)
+    except Exception as exc:          # counted by its share; the ladder says why
+        p.r1[L] = exc
+        n = min(share(Vs, Fs, Lp, scs), len(p.F))
+        p.r1[("n", L)] = n
+        return n
+
+
+def rebuild_model(sources, budget: int, *, gets_in: bool = False) -> Model:
+    """model_steps run to the end."""
+    gen = model_steps(sources, budget, gets_in=gets_in)
+    while True:
+        try:
+            next(gen)
+        except StopIteration as stop:
+            return stop.value
