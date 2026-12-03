@@ -275,7 +275,11 @@ def best_side(me, budget: int | None = None) -> tuple:
     other, while one the dropped side loses comes back with the fit); then the side with more
     surface detail (density.pick_side)."""
     from . import density as _dens
-    lids = cut_lids(me)
+    try:
+        lids = cut_lids(me)
+    except (RuntimeError, ValueError) as exc:          # (a cut Blender refused: the next rules decide)
+        print(f"[forge] trial cut for Best failed: {exc}")
+        lids = {}
     clean = [s for s in SIDES if lids and not lids.get(s)]
     if len(clean) == 1:
         return clean[0], f"a cut lies on the {OTHER[clean[0]]} side"
