@@ -20,6 +20,14 @@ synthetic test bodies. One model per kind; each one tests something different.
 1. **Car with interior** (player car: you sit in it)
    > A modern four-door city sedan car, realistic game asset, doors closed, front wheels straight, clear glass windows showing a detailed interior with front and rear seats, a steering wheel and a dashboard, separate wheels with tyres and rims, headlights and tail lights, a license plate area, no driver, single object, no ground plane, centered.
 
+1b. **Enterable car** (doors, bonnet and boot open, so their insides and the frames exist)
+   > A modern four-door city sedan car, realistic game asset, all four doors, the bonnet and the boot opened on their hinges so the inside of each door, the door frames and the sills are visible, a full interior with seats, a steering wheel, a dashboard and pedals, no glass in the windows or the windscreen, separate wheels with tyres and rims, no driver, single object, no ground plane, centered.
+
+   Why: a car the player gets into needs doors that open. A car generated with closed doors
+   has no inner door panels and no door frames, so they would have to be invented. With the
+   doors open the AI makes them, and Forge cuts each door off at its hinge. Glass is left out
+   on purpose: Forge adds it back as its own see-through part over each window opening.
+
 2. **Car without interior** (traffic car: seen from outside only)
    > A compact hatchback car, realistic game traffic vehicle, doors closed, wheels straight, dark tinted opaque windows with no interior, separate wheels with tyres and rims, headlights and tail lights, single object, no ground plane, centered.
 

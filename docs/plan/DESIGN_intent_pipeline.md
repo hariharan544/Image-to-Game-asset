@@ -815,6 +815,7 @@ The rest of the branch:
    - Glass is split into its own material.
    - Light objects get the traffic system's names (`BlinkersLeft`, `StopLights`, …) [M§3.11].
    - Plates and badges are replaced by plate quads on sockets.
+3a. **Enterable cars made with open doors** (TEST_ASSET_PROMPTS 1b). When the model arrives with its doors, bonnet and boot open, each is found as its own shell (or cut at its hinge seam) and becomes a moving part with a hinge empty on its measured hinge line, swung back to closed for the rest pose; the inner panels and frames come from the model, not invented. Window openings with no glass get a glass cap (one ring of faces on the opening, its own see-through material). A car made with closed, fused doors can still get cut doors (item 2), but its inner panels and frames are generated simple caps, so open doors are the preferred input for a car the player enters.
 4. **Interior.** `Player gets in` adds an interior proxy (300-800 triangles) with a steering-wheel pivot and seat and door sockets.
 5. **Hierarchy.** Root → body → `wheel_fl/fr/rl/rr`, `door_*`, `bonnet`, `boot`. Each moving part is its own object with its origin on its own axis and scale 1. **No armature.**
 6. **Collision.** A body hull ≤ 255 triangles (aim for 60-120), lifted clear of the road; boxes for traffic [Unity MeshCollider limit].
