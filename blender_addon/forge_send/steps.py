@@ -314,26 +314,46 @@ def _replan_horns(p, me, budget: int, plan: dict) -> bool:
 IGNORED = "ignored: "      # a plan entry the limb guard refused: it looked like a part, it is not one
 
 
-def _mirror_keeps(arr, m, thick: float) -> bool:
+def _mirror_keeps(arr, m, thick: float, co=None) -> bool:
     """The mirror leaves this region as it is: for most of it the mirror image lies on the
-    surface, the region itself included (a pair of legs found as one region, a centred piece)."""
+    surface, the region itself included (a pair of legs found as one region, a centred piece).
+    co: the points in the frame the run mirrors in (_mirror_frame); arr.co when not given."""
     import numpy as np
     parts_mod = _mod("parts")
+    co = arr.co if co is None else co
     idx = np.nonzero(m)[0]
     idx = idx[:: max(1, -(-len(idx) // 4000))]
     if not len(idx):
         return True
     cell = max(float(thick), 2.0 * arr.edge_len)
-    return float(parts_mod.mirror_found(arr.co, arr.co[idx], cell).mean()) > 0.5
+    return float(parts_mod.mirror_found(co, co[idx], cell).mean()) > 0.5
 
 
-def _held_sides(arr, m, thick: float) -> dict:
+def _held_sides(arr, m, thick: float, co=None) -> dict:
     """The halves holding what the mirror would copy or delete of this region (parts.
-    mirror_sides, on the points _mirror_keeps samples, within the same cell)."""
+    mirror_sides, on the points _mirror_keeps samples, within the same cell, in the same frame)."""
     import numpy as np
+    co = arr.co if co is None else co
     idx = np.nonzero(m)[0]
     idx = idx[:: max(1, -(-len(idx) // 4000))]
-    return _mod("parts").mirror_sides(arr.co, arr.co[idx], max(float(thick), 2.0 * arr.edge_len))
+    return _mod("parts").mirror_sides(co, co[idx], max(float(thick), 2.0 * arr.edge_len))
+
+
+def _mirror_frame(p, me, arr, mirror: bool):
+    """The plan's points in the frame the run mirrors in, so the plan's 'the mirror keeps,
+    copies or deletes this' is the run's: for a side asked, across the body's own middle
+    (density.mirror_plane, as the run measures it on the part's mesh, taken to world X - a body
+    standing a little off X = 0 is mirrored across its middle, not across X = 0); Symmetry
+    'auto' leaves the mirror to the remesher, across the part's X = 0 (arr.co as it is)."""
+    import numpy as np
+    dens = _mod("density")
+    if not (mirror and dens.straddles_middle(me)):
+        return arr.co
+    x0 = float(dens.mirror_plane(me))
+    x0w = float((np.array(p.matrix_world) @ np.array([x0, 0.0, 0.0, 1.0]))[0])
+    co = arr.co.copy()
+    co[:, 0] -= x0w
+    return co
 
 
 # A one-sided part with no clean cut stops the mirror (it would be copied or deleted) unless it is
@@ -420,6 +440,7 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
         first_plan = "forge_plan_mirror" not in me
         arr = parts_mod.MeshArrays(me)
         arr.to_world(np.array(p.matrix_world))   # the same space the parts were measured in
+        mco = _mirror_frame(p, me, arr, mirror)  # (... and the frame the run mirrors in)
         # the limb ends a cut may never take, worked out once for every region of this plan
         terms = _mod("rings").limb_ends(arr)
         J = _mod("joints").estimate(p)
@@ -460,7 +481,7 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                 # not a part: nothing is done to it. Kept with the body as it is, so a region
                 # the mirror would change stops the mirror (as a part with no clean cut does)
                 out[a["name"]] = IGNORED + why
-                if one_sided and not _mirror_keeps(arr, m, thick):
+                if one_sided and not _mirror_keeps(arr, m, thick, mco):
                     blocked.append((a["name"], m))
                     out[a["name"]] += stop
                 continue
@@ -473,9 +494,9 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                 # region) is left as it is by the mirror: it never stops it. _mirror_keeps alone
                 # (most of it) is not enough here: a cape whose fold rests on one calf mirrors
                 # onto itself for 96% and the mirror would still copy or delete the fold
-                held = _held_sides(arr, m, thick)
+                held = _held_sides(arr, m, thick, mco)
                 kept_by_rows.append(m)
-                if _mirror_keeps(arr, m, thick) and not any(held.values()):
+                if _mirror_keeps(arr, m, thick, mco) and not any(held.values()):
                     out[a["name"]] = KEPT_ROW
                     continue
                 # mirroring would copy or delete it: the body is not mirrored - unless it is

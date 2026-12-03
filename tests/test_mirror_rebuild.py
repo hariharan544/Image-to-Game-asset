@@ -229,16 +229,26 @@ def test_a_failed_check_keeps_todays_unmirrored_result_bit_for_bit(monkeypatch, 
     assert max(len(t) for t in rows) <= 44, rows
 
 
-def test_a_part_on_the_middle_line_does_not_stop_the_mirror(monkeypatch):
+@pytest.mark.parametrize("shift", [0.0, 0.02])
+def test_a_part_on_the_middle_line_does_not_stop_the_mirror(monkeypatch, shift):
     """M3: the dorsal fin (a thin part on the middle line, its own mirror image, no clean cut)
     is kept with the body and the mirror goes on: no block, its row says the mirror keeps it,
-    and the run mirrors the body with nothing to rebuild."""
+    and the run mirrors the body with nothing to rebuild. The same with the body standing off
+    X = 0 by 2% of its size: the run mirrors across the body's own middle, and the plan reads
+    what the mirror keeps across that plane too (across X = 0 the centred fin looked one-sided:
+    blocked at 1%, at 2% 'rebuilt' over its own mirror image and refused)."""
     import bodies_zoo as Z
     import zoo_baseline as ZB
+    from mathutils import Matrix
+
     from forge_bpy import density, rescue, retopo
     monkeypatch.setattr(retopo, "_qr_part", _stand_in_qr())
     ob, _info = Z.ZOO["dorsal_fin"]()
     try:
+        if shift:
+            co = np.array([v.co[:] for v in ob.data.vertices])
+            ob.data.transform(Matrix.Translation((shift * float(np.ptp(co, axis=0).max()), 0.0, 0.0)))
+            ob.data.update()
         S = ZB.as_forge_body(ob)
         plan = dict(S.plan_parts(recompute=True, side="right"))
         kept = [n for n, w in plan.items() if "no clean cut" in str(w)]
