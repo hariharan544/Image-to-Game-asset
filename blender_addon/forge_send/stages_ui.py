@@ -78,6 +78,10 @@ class ForgeStageState(bpy.types.PropertyGroup):
     asset_kind: EnumProperty(name="What is it", items=KINDS, default="biped")
     art_style: EnumProperty(name="Style", items=STYLES, default="cartoon")
     symmetry: EnumProperty(name="Symmetry", items=SIDES, default="auto")
+    gets_in: BoolProperty(name="Player gets in", default=False,
+                          description="On: the inside stays (seats, doors from inside), with fewer faces "
+                                      "where it cannot be seen from outside. Off: what no one outside "
+                                      "can see is removed")
     assemble: EnumProperty(items=STATUS, default="todo")
     repair: EnumProperty(items=STATUS, default="todo")
     height_m: FloatProperty(name="Body height (m)", default=0.0, min=0.0, soft_max=10.0,
@@ -251,7 +255,8 @@ class FORGE_OT_approve_brief(bpy.types.Operator):
         st = _st(context)
         st.brief = "approved"
         _log(context, "brief", "approve", {"kind": st.asset_kind, "style": st.art_style,
-                                           "symmetry": st.symmetry, "concept": st.concept})
+                                           "symmetry": st.symmetry, "concept": st.concept,
+                                           "gets_in": bool(st.gets_in)})
         _save(self)
         return {"FINISHED"}
 
@@ -540,16 +545,24 @@ class FORGE_PT_stages(bpy.types.Panel):
             box.prop(st, "concept")
             box.prop(st, "asset_kind")
             box.prop(st, "art_style")
-            box.prop(st, "symmetry")
+            if st.asset_kind == "vehicle":
+                box.prop(st, "gets_in")             # (a vehicle keeps both sides: no mirror)
+            else:
+                box.prop(st, "symmetry")
             r = box.row(align=True)
             r.operator("forge.stage_concept", icon="IMAGE_REFERENCE")
             r = box.row()
             r.scale_y = 1.3
             r.operator("forge.stage_approve_brief", icon="CHECKMARK")
         else:
-            box.label(text=f"{dict((k, n) for k, n, _d in KINDS)[st.asset_kind]}, "
-                           f"{dict((k, n) for k, n, _d in STYLES)[st.art_style].lower()}, "
-                           f"symmetry: {dict((k, n) for k, n, _d in SIDES)[st.symmetry].lower()}")
+            if st.asset_kind == "vehicle":
+                box.label(text=f"{dict((k, n) for k, n, _d in KINDS)[st.asset_kind]}, "
+                               f"{dict((k, n) for k, n, _d in STYLES)[st.art_style].lower()}")
+                box.label(text="Player gets in" if st.gets_in else "Seen from outside only")
+            else:
+                box.label(text=f"{dict((k, n) for k, n, _d in KINDS)[st.asset_kind]}, "
+                               f"{dict((k, n) for k, n, _d in STYLES)[st.art_style].lower()}, "
+                               f"symmetry: {dict((k, n) for k, n, _d in SIDES)[st.symmetry].lower()}")
 
         # ---------------------------------------------------------------- step 2
         box = layout.box()

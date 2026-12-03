@@ -275,14 +275,15 @@ class FORGE_OT_step(bpy.types.Operator):
         # no old report and no Approve over half-built meshes
         st.retopo, st.retopo_rep = "todo", "{}"
         st.rig_phase = ""
-        qr = S.has_addon_op("qremesher.remesh")
-        if not qr:
+        hard = st.asset_kind == "vehicle"               # hard surface: no remesher (design 6.1)
+        qr = not hard and S.has_addon_op("qremesher.remesh")
+        if not qr and not hard:
             self.report({"WARNING"}, "Quad Remesher not found: Blender's own remesher is used")
 
         def done(st, rep):
             S._mod("retopo").STATUS["text"] = ""
             body = S.body_low()
-            if body is not None:                      # where the triangles went, by body region
+            if body is not None and not hard:         # where the triangles went, by body region
                 try:
                     J = S._mod("joints").estimate(body)
                     rep["regions"] = S._mod("density").region_tris(body, J)
@@ -298,8 +299,9 @@ class FORGE_OT_step(bpy.types.Operator):
             _save_rep(st, "retopo_rep", rep)
             _fix_bases()
             st.retopo = "review"
-        run(st, "retopology (Quad Remesher)" if qr else "retopology",
-            lambda: S.run_retopo(st.budget, qr, st.detail, st.symmetry), done)
+        run(st, "retopology (hard surface)" if hard else "retopology (Quad Remesher)" if qr else "retopology",
+            lambda: S.run_retopo(st.budget, qr, st.detail, st.symmetry, kind=st.asset_kind,
+                                 gets_in=st.gets_in), done)
 
     def do_retopo_run_selected(self, context, st):
         """Redo only the selected parts (a prop), keep every other new mesh as it is. Each part
@@ -313,7 +315,7 @@ class FORGE_OT_step(bpy.types.Operator):
             S.show_detail_map(False)
         old = st.retopo_rep or "{}"
         st.retopo = "todo"
-        qr = S.has_addon_op("qremesher.remesh")
+        qr = st.asset_kind != "vehicle" and S.has_addon_op("qremesher.remesh")
 
         def done(st, rep):
             S._mod("retopo").STATUS["text"] = ""
@@ -329,13 +331,17 @@ class FORGE_OT_step(bpy.types.Operator):
             merged["parts"] = {k: v for k, v in parts.items() if k in have}
             merged["total_tris"] = sum(int(v.get("tris_after", 0)) for v in merged["parts"].values())
             merged["missing"] = S.missing_lows()
+            if rep.get("hardsurface"):                # the rows of this run's hard-surface model
+                merged["hardsurface"] = rep["hardsurface"]
             S.clay_lows()
             _clean_view(bpy.context)
             _save_rep(st, "retopo_rep", merged)
             _fix_bases()
             st.retopo = "review"
         run(st, f"retopology of {len(only)} part(s)", lambda: S.run_retopo(st.budget, qr, st.detail,
-                                                                          st.symmetry, only=only), done)
+                                                                          st.symmetry, only=only,
+                                                                          kind=st.asset_kind,
+                                                                          gets_in=st.gets_in), done)
 
     def do_retopo_show_defects(self, context, st):
         """Select and frame the open / broken edges of the new meshes that are not clean."""
@@ -767,7 +773,24 @@ def _joint_rows(r):
     return out
 
 
+HS_ICONS = {"ok": GOOD, "warn": WARN, "bad": BAD}
+
+
+def _hardsurf_rows(rep):
+    """A vehicle's Step 4 (hard surface): the model's rows, then any part left not clean."""
+    out = [(HS_ICONS.get(lv, "BLANK1"), text) for lv, text in rep["hardsurface"].get("rows", [])]
+    for part, r in rep.get("parts", {}).items():
+        r = fix_ui.shown(r)
+        if r.get("bad_edges") or r.get("loose"):
+            out += _row(BAD, f"{part}: not clean: {r.get('bad_edges', 0)} broken, {r.get('loose', 0)} loose")
+    for name in rep.get("missing", []):
+        out += _wrapped(WARN, f"{name}: no new mesh yet - select it, Run for selected parts", rest="    ")
+    return out
+
+
 def _retopo_rows(rep):
+    if rep.get("hardsurface"):
+        return _hardsurf_rows(rep)
     out = []
     for part, r in rep.get("parts", {}).items():
         r = fix_ui.shown(r)                 # (counts measured again since the director's edits)
@@ -1416,6 +1439,13 @@ def _draw_retopo(col, st):
             c.label(text=f"   {label}: {tris:,} tris")
         if len(split) > 6:
             c.label(text=f"   + {len(split) - 6} more")
+    if st.asset_kind == "vehicle":                # hard surface: no detail map, no mirror
+        c = col.column(align=True)
+        c.label(text="Hard surface: rebuilt along panel lines")
+        c.label(text="Both sides kept (no mirror)")
+        c.label(text="Player gets in: " + ("yes" if st.gets_in else "no"))
+        _draw_retopo_run(col, st)
+        return
     col.prop(st, "detail", slider=True)
     c = col.column(align=True)
     c.prop(st, "symmetry")
@@ -1441,6 +1471,10 @@ def _draw_retopo(col, st):
                 c.label(text=row)
         if S.plan_needed(st.symmetry):
             c.label(text="   (made for another symmetry choice: Show or Run updates it)", icon="INFO")
+    _draw_retopo_run(col, st)
+
+
+def _draw_retopo_run(col, st):
     _btn(col, "retopo_run", "Run retopology", "MOD_REMESH", 1.3)
     rep = json.loads(st.retopo_rep or "{}")
     if S.lows():
