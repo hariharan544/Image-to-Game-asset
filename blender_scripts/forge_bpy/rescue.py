@@ -1258,6 +1258,18 @@ JOINT_ROOM = 1                 # rings of faces each side gives up so the bridge
 JOINT_CUTS = 1                 # rings put back across the bridge (tried first; then none)
 # the joints tried in turn: (rings put back, the middle ring seated on the fold)
 JOINT_TRIES = ((JOINT_CUTS, True), (JOINT_CUTS, False), (0, False))
+# the weld ladder, each rung a transaction on copies (the body is written only by a rung that
+# passes every joint check), as (rings of faces the body gives up, rings the part gives up):
+# W1 at the planned root ring; W2 with the root re-cut one body ring further out - the same
+# room for the bridge, all of it now on the body, the part keeping its ring where it meets
+# the skin (measured on the bull: the part's own first ring sits on the steep fold at its root,
+# and taking it off moved the part's loop up the tail, where the bridge crossed the fold)
+WELD_RUNGS = ((JOINT_ROOM, JOINT_ROOM), (JOINT_ROOM + 1, JOINT_ROOM - 1))
+# a part not joined is kept as its own shell, its root sunk in the body (W3) when the shell
+# reaches at least this many of the body's quad edges inside the skin and its plug stays hidden
+# (at most PLUG_SHOWS of it outside the body); otherwise W4: a decision for the director
+SUNK_RINGS = 1.0
+PLUG_OUT_EDGE = 0.25           # a plug point farther outside the body than this x its quad edge shows
 JOINT_RELAX = (4, 8, 16)       # relax + lay-on-the-original rounds for the joint band (checked after each)
 MIN_JOINT_ANGLE = 5.0          # degrees: a smaller corner is a needle that shades and skins badly
 JOINT_FIT = 0.1                # joint faces may stand off the original by this much of the part's radius
@@ -1630,11 +1642,11 @@ def _bridge(bm, t_full, before: int, cuts: int, rad: float = 0.0, seat: bool = T
 
 
 def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None, room: int = JOINT_ROOM,
-          tries=JOINT_TRIES):
+          part_room: int = JOINT_ROOM):
     """The weld itself, on bmesh copies: (reason or None, [body loop, part loop]). The target
     mesh is written only when the joint passed every check. `trees` keeps the capped body's
-    tree for the next part (built once per body). `room`: rings of faces the body gives up
-    round the root (the part gives up JOINT_ROOM); `tries`: the joints tried in turn."""
+    tree for the next part (built once per body). `room`, `part_room`: rings of faces the body
+    and the part give up round the root for the bridge (WELD_RUNGS)."""
     from mathutils import Vector
     pl = list(src_me["forge_plug"]) if "forge_plug" in src_me else []
     if len(pl) < 7:
@@ -1663,9 +1675,9 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None,
         kill_p = _inside_from(bp, trees["cap"], root - out * 1.2 * rad, root, reach, eps)
         if not kill_b or not kill_p:
             return "no overlap", [0, 0]
-        for _ in range(room):           # room for the bridge: more rings of faces on the body side
+        for _ in range(room):           # room for the bridge: rings of faces on the body side...
             kill_b |= {g for f in kill_b for v in f.verts for g in v.link_faces}
-        for _ in range(JOINT_ROOM):     # ... and one on the part's
+        for _ in range(part_room):      # ... and on the part's
             kill_p |= {g for f in kill_p for v in f.verts for g in v.link_faces}
         lb, why = _open_cut(bb, kill_b, root, 1.5 * reach)
         if why:
@@ -1691,7 +1703,7 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None,
             return "openings", loops
         t_full = _tree_of(full_me, root, 4.0 * reach)      # (the original near the joint)
         why = None
-        for cuts, seat in tries:                        # the finer joint first
+        for cuts, seat in JOINT_TRIES:                  # the finer joint first
             work = bb.copy()
             try:
                 why = _bridge(work, t_full, before, cuts, rad, seat)
@@ -1706,6 +1718,9 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None,
     finally:
         bb.free()
         bp.free()
+
+
+NO_JOINT = ("no plug", "no overlap", "inside")          # nothing to weld: the part does not reach into the body
 
 
 def weld(target, piece_obj, src_me, cap_me, full_me, info: dict | None = None, trees: dict | None = None) -> str:
@@ -1724,20 +1739,78 @@ def weld(target, piece_obj, src_me, cap_me, full_me, info: dict | None = None, t
         info = {}
     seal(piece_obj.data)
     tidy(piece_obj.data)                 # a clean piece: nothing stacked, nothing open
-    try:
-        why, loops = _weld(target, piece_obj, src_me, cap_me, full_me, trees)
-    except (RuntimeError, ValueError) as ex:            # (bmesh refused something: never half a weld)
-        why, loops = "error", []
-        info["error"] = str(ex)[:120]
-    info["loops"] = loops
+    first = None
+    for rung, (room, part_room) in enumerate(WELD_RUNGS, 1):
+        try:
+            why, loops = _weld(target, piece_obj, src_me, cap_me, full_me, trees, room, part_room)
+        except (RuntimeError, ValueError) as ex:        # (bmesh refused something: never half a weld)
+            why, loops = "error", []
+            info.setdefault("error", str(ex)[:120])
+        if first is None:
+            first = (why, loops)
+        if why is None or why in NO_JOINT:
+            break                                       # (welded; or nothing to weld at any ring)
+        info.setdefault("tried", []).append(f"W{rung}: {why}")
+    info["loops"] = loops if why is None else first[1]
     if why is None:
         info["joint"] = "welded"
+        info["rung"] = f"W{rung}"
         pl = list(src_me["forge_plug"])
         from mathutils import Vector
         folds = _folds_near(target.data, Vector(pl[0:3]), 2.5 * float(pl[6]))
         if folds:
             info["folds_near"] = folds
         return "welded"
+    why = first[0]                                      # (the planned root's reason is the one told)
+    if why not in NO_JOINT and "forge_plug" in src_me:
+        # its own shell inside the same mesh: a sunk-root shell when it reaches deep enough into
+        # the body and its plug stays hidden (W3), else not joined - the director decides (W4)
+        pl = list(src_me["forge_plug"])
+        sunk, shows = sunk_root(target, piece_obj, pl)
+        info["sunk"] = round(sunk, 2)
+        info["rung"] = "W3" if sunk >= SUNK_RINGS and shows <= PLUG_SHOWS else "W4"
+        if shows > PLUG_SHOWS:
+            info["plug_out"] = round(shows, 3)
     attach(target, piece_obj)
     info["joint"] = f"attached: {why}"
     return info["joint"]
+
+
+def sunk_root(target, piece_obj, plug) -> tuple:
+    """How a part kept as its own shell sits in the body round its root: (how deep its shell
+    reaches inside the body, in the body's quad edges there; the share of its plug - its points
+    fitted to nothing, density.FIT_NONE - that lies outside the body). Read on the body as it
+    is now (the mirrored skin when the part's half was dropped), by ray parity, within 4 of
+    the part's radii of its root (a tuft resting on a leg is not its root)."""
+    from mathutils import Vector
+    from .density import FIT_NONE, read_fit_src
+    root, rad = Vector(plug[0:3]), float(plug[6])
+    reach = 4.0 * rad
+    me = target.data
+    tmp = piece_obj.data.copy()
+    try:
+        tmp.transform(target.matrix_world.inverted() @ piece_obj.matrix_world)
+        co = np.empty(len(tmp.vertices) * 3, np.float64)
+        tmp.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        fit = read_fit_src(tmp)
+    finally:
+        bpy.data.meshes.remove(tmp)
+    near = np.flatnonzero(np.linalg.norm(co - np.array(root[:]), axis=1) < reach)
+    if not len(near) or not len(me.polygons):
+        return 0.0, 1.0
+    tree = _tree_of(me)
+    eps = 1e-6 * max(rad, 1e-3)
+    depth = np.zeros(len(near))                  # signed: above 0 inside the body
+    for j, i in enumerate(near.tolist()):
+        p = Vector(co[i])
+        hit = tree.find_nearest(p)
+        d = hit[3] if hit[0] is not None else 0.0
+        depth[j] = d if _parity_inside(tree, p, eps) else -d
+    from .retopo import _local_edge
+    edge = _local_edge(me, plug) or rad
+    plugged = (fit[near] == FIT_NONE) if fit is not None and len(fit) == len(co) else np.zeros(len(near), bool)
+    # (a plug point within PLUG_OUT_EDGE of the body's quad edge outside it lies in the body's
+    # own chord error, part of the skin to the eye; farther out it is a collar that shows)
+    shows = float((plugged & (depth < -PLUG_OUT_EDGE * edge)).sum()) / max(int(plugged.sum()), 1)
+    return float(max(depth.max(), 0.0)) / max(edge, 1e-12), shows

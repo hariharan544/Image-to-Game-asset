@@ -348,6 +348,40 @@ def hidden_faces(rest, tris) -> tuple:
     return hid, tlab, plugged
 
 
+# the 8 views the opening check looks from: the corners of a cube round the body (orthographic,
+# each sees three sides; together every side twice)
+VIEWS = tuple(np.array((x, y, z)) / math.sqrt(3.0) for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0))
+OPEN_QUADS = 1.0                   # an opening: hidden faces seen covering at least one median quad
+
+
+def openings(co, tris, hidden) -> tuple:
+    """(seen, views): which of the faces hidden inside another shell at rest (hidden_faces: the
+    root of a part Step 4 kept as its own piece, and the body's lid under it) a view from one of
+    the 8 VIEWS sees at this pose, and from how many views (per face). Seen: the face turns
+    towards the view and a ray from it towards the view meets nothing. A sunk root that stays
+    sunk shows none; a part that lifts off the body shows its cut: an opening."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    idx = np.flatnonzero(hidden)
+    seen = np.zeros(len(tris), bool)
+    views = np.zeros(len(tris), np.int64)
+    if not len(idx):
+        return seen, views
+    tree = BVHTree.FromPolygons([Vector(p) for p in co], tris.tolist(), all_triangles=True)
+    P = co[tris[idx]]
+    cen = P.mean(axis=1)
+    nrm = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
+    size = float(np.ptp(co, axis=0).max()) if len(co) else 1.0
+    eps = 1e-5 * max(size, 1e-6)
+    for d in VIEWS:
+        dv = Vector(d)
+        for j in np.flatnonzero(nrm @ d > 0).tolist():
+            if tree.ray_cast(Vector(cen[j] + d * eps), dv)[0] is None:
+                views[idx[j]] += 1
+    seen[views > 0] = True
+    return seen, views
+
+
 # ----------------------------------------------------------------------------- segments, joints
 
 class _Seg:
@@ -938,12 +972,18 @@ def _run(arm, objs, frames, deform, rests, sizes):
     at_rest[at_rest_pairs.ravel()] = True
     hidden, tshell, plugged = hidden_faces(rest, tris)
     hidden &= ~at_rest
+    tri_area0 = 0.5 * np.linalg.norm(np.cross(rest[tris[:, 1]] - rest[tris[:, 0]], rest[tris[:, 2]] - rest[tris[:, 0]]),
+                                     axis=1) if len(tris) else np.zeros(0)
+    quad0 = 2.0 * float(np.median(tri_area0)) if len(tri_area0) else 0.0      # (one median quad)
     root_word: dict = {}
 
     def hidden_root(a: int, b: int) -> str:
         """'hidden root of the tail': named after the smaller shell of the two (the piece),
-        by the segment carrying most of its faces."""
+        by the segment carrying most of its faces (one face: its shell and the one it is
+        plugged into)."""
         sa, sb = int(tshell[a]), int(tshell[b])
+        if sa == sb:
+            sb = next((int(x) for pr in plugged if sa in pr for x in pr if x != sa), sa)
         na, nb = int((tshell == sa).sum()), int((tshell == sb).sum())
         s = sa if na <= nb else sb
         if s not in root_word:
@@ -1005,7 +1045,9 @@ def _run(arm, objs, frames, deform, rests, sizes):
         # ---- skin
         if len(tris):
             s1, s2, nrm = principal_stretch(rest, co, tris)
-            ok = L.tri_ok
+            # (faces hidden inside another shell at rest - a sunk root, the lid under it - show
+            # no texture: their stretch is not the skin's; coming out is the crossing check's)
+            ok = L.tri_ok & ~hidden
             reg = L.tri_reg
             m1 = np.ones(nreg)
             np.maximum.at(m1, reg[ok], s1[ok])
@@ -1067,6 +1109,16 @@ def _run(arm, objs, frames, deform, rests, sizes):
                     crossing[key] = {"faces": len(faces), "frame": f}
                 if key[0] == "contact" and key[1] in contact:
                     contact[key[1]]["faces"] = max(contact[key[1]]["faces"], len(faces))
+        # ---- openings: a hidden root lifting off the body, seen from one of 8 views
+        if hidden.any():
+            seen, views = openings(co, tris, hidden)
+            area = float(tri_area0[seen].sum()) / max(quad0, 1e-30)
+            if seen.any() and area >= OPEN_QUADS:
+                a = int(np.flatnonzero(seen)[0])
+                key = ("opening", hidden_root(a, a))
+                if key not in crossing or int(seen.sum()) > crossing[key]["faces"]:
+                    crossing[key] = {"faces": int(seen.sum()), "frame": f, "views": int(views.max()),
+                                     "quads": round(area, 1)}
         # ---- Unity: the same pose with its 4-bone weights
         if len(u_rows):
             rr = rest[u_rows]
@@ -1295,12 +1347,14 @@ def _report(L, frames, n_tris, med_edge, joints, contact, jzone_folds, skin_s, s
         share = c["faces"] / n_tris
         if kind == "contact":
             g, ov = "info", 0.0
+        elif kind == "opening":                       # (a sunk root lifting off: never at rest)
+            g, ov = "warn", 1.0 + c["quads"] / 10.0
         elif kind == "fold":
             g, ov = _grade(share, *LIMITS["crossing"], below=False), _over(share, *LIMITS["crossing"], below=False)
         else:
             g, ov = "warn", _over(min(share, LIMITS["crossing"][1]), *LIMITS["crossing"], below=False)
         cr.append({"where": where, "kind": kind, "grade": g, "faces": c["faces"], "frame": c["frame"],
-                   "over": round(ov, 3)})
+                   "over": round(ov, 3), **({"views": c["views"], "quads": c["quads"]} if kind == "opening" else {})})
     rank = {"fail": 0, "warn": 1, "info": 2}
     cr.sort(key=lambda e: (rank[e["grade"]], -e["faces"]))
     faults = [e for e in cr if e["kind"] != "contact"]
@@ -1313,7 +1367,8 @@ def _report(L, frames, n_tris, med_edge, joints, contact, jzone_folds, skin_s, s
         "contact": sum(e["faces"] for e in cr if e["kind"] == "contact"),
         "folds": sum(e["faces"] for e in cr if e["kind"] == "fold"),
         "touches": sum(e["faces"] for e in cr if e["kind"] == "touch"),
-        "hidden_roots": sum(e["faces"] for e in cr if e["kind"] == "hidden"), "regions": cr}
+        "hidden_roots": sum(e["faces"] for e in cr if e["kind"] == "hidden"),
+        "openings": sum(e["faces"] for e in cr if e["kind"] == "opening"), "regions": cr}
     # ---- weights: unweighted points, and what Unity's limit does
     skinned = [o for o in objs if any(md.type == "ARMATURE" and md.object is arm for md in o.modifiers)]
     w = weights(skinned, deform)                     # (a prop pinned to a bone has no weights)

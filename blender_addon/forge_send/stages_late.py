@@ -184,7 +184,8 @@ ACTIONS = {
     "retopo_side_left": "Preview: the whole model built from its LEFT side (+X), mirrored. Uses it",
     "retopo_side_right": "Preview: the whole model built from its RIGHT side (-X), mirrored. Uses it",
     "retopo_side_off": "Back to the original model (no preview)",
-    "retopo_side_auto": "Pick the side that keeps more detail and preview it",
+    "retopo_side_auto": "Pick the side to build from and preview it: one where no cut part's root lies "
+                        "first, then the one with fewer one-sided bumps, then the one with more detail",
     "retopo_map": "Show / hide the detail map on the originals: red = more quads, cyan = fewer, white = normal",
     "retopo_map_reset": "Make the detail map again from the shape (undoes your painting)",
     "retopo_map_paint": "Paint the detail map yourself on the selected part (Vertex Paint)",
@@ -222,6 +223,16 @@ def _clean_view(context) -> None:
     for area in (context.screen.areas if context.screen else []):
         if area.type == "VIEW_3D":
             area.spaces.active.shading.color_type = "MATERIAL"
+
+
+def _show_side(st, side) -> None:
+    """Preview the body built from one side (mirrored); '' shows the original."""
+    for p in S.parts():
+        if S.G.kind(p) == "body":
+            S.show_side(p, side)
+            p.hide_set(False)
+    if side:
+        st.symmetry = side
 
 
 class FORGE_OT_step(bpy.types.Operator):
@@ -356,19 +367,18 @@ class FORGE_OT_step(bpy.types.Operator):
         self._side(context, st, "")
 
     def do_retopo_side_auto(self, context, st):
-        body = S.G.body_of(S.parts())
-        side = S._mod("density").pick_side(body.data) if body else "left"
-        st.symmetry = side
-        self._side(context, st, side)
-        self.report({"INFO"}, f"The {side} side keeps more detail: chosen")
+        """Best: a side whose mirror copies no cut's lid first, then the side with fewer
+        one-sided bumps, then the one with more detail (retopo.best_side; a job: it needs the
+        parts plan and a trial cut)."""
+        def done(st, res):
+            side, why = res
+            st["side_why"] = f"Best: {side} ({why})"[:44] if why else ""
+            _show_side(st, side)
+        run(st, "choosing the best side", lambda: S.best_side_job(st.detail, st.budget), done)
 
     def _side(self, context, st, side):
-        for p in S.parts():
-            if S.G.kind(p) == "body":
-                S.show_side(p, side)
-                p.hide_set(False)
-        if side:
-            st.symmetry = side
+        st["side_why"] = ""
+        _show_side(st, side)
 
     def do_retopo_map(self, context, st):
         on = not st.get("detail_view", False)
@@ -716,13 +726,36 @@ def _joint_rows(r):
     for j in joints:
         name = _part_name(j, len(joints) == 1)
         res = str(j.get("joint", ""))
+        title = name[4:].capitalize() if name.startswith("the ") else name.capitalize()
         if res == "welded":
             out += _row("BLANK1", f"{name}: joined into the body as one skin")
+            if j.get("rung") == "W2":
+                out += _row("BLANK1", "(its root re-cut one ring further out)")
             if j.get("folds_near"):
                 out += _row(WARN, f"{name}: {j['folds_near']} folded faces near its root (the part's own "
                                   "remesh). Look at it; if it shows, paint it denser and run again")
             continue
         why = res.split(":", 1)[1].strip() if ":" in res else ""
+        if j.get("rung") == "W3":
+            # its own shell in the same mesh, its root sunk in the body: a finished outcome
+            rings = max(1, int(float(j.get("sunk", 1.0))))
+            out += _row("BLANK1", f"{title}: own piece, root {rings} ring{'s' if rings > 1 else ''} inside body")
+            if why:
+                out += _row("BLANK1", f"({JOINT_WHY.get(why, why)})")
+            out += _row("BLANK1", "more triangles would join it as one skin")
+            continue
+        if j.get("rung") == "W4":
+            # not joined, and as its own shell its root would show: the director decides
+            out += _row(WARN, f"{title}: not joined, kept as its own piece")
+            if why:
+                out += _row("BLANK1", f"({JOINT_WHY.get(why, why)})")
+            if j.get("plug_out"):
+                out += _row("BLANK1", "part of its root shows next to the body")
+            elif float(j.get("sunk", 0.0)) < 1.0:
+                out += _row("BLANK1", "its root is less than one ring inside the body")
+            if j.get("raise_to"):
+                out += _row(WARN, f"Raise Triangles to {int(j['raise_to']):,} for one skin")
+            continue
         out += _row("BLANK1", f"{name}: kept as its own piece")
         if why:
             out += _row("BLANK1", f"({JOINT_WHY.get(why, why)})")
@@ -1094,6 +1127,9 @@ ANIM_ADVICE = {
     "hidden": "A part Step 4 kept as its own piece has its root hidden in the body; a far turn "
               "brings it out. Turn it less in that pose, or raise Triangles in Step 4 so it "
               "joins the body as one skin.",
+    "opening": "A part Step 4 kept as its own piece, its root sunk in the body, lifts off it in "
+               "that pose and its cut shows. Turn it less there, or raise Triangles in Step 4 so "
+               "it joins the body as one skin.",
     "unity": "Unity's limit: fewer bones per point there (smoother, wider weights) helps.",
 }
 STRETCH_FAIL = 2.0                               # (motion_check.LIMITS["stretch"][1])
@@ -1160,6 +1196,9 @@ def _finding_text(where, f) -> tuple:
         return f"{where}, {_when_bent(f)}: {f['faces']} faces pass into each other", ["touch"]
     if c == "crossing" and f.get("kind") == "hidden":
         return f"{where}, {_when_bent(f)}: {f['faces']} faces come out through the body", ["hidden"]
+    if c == "crossing" and f.get("kind") == "opening":
+        return (f"{where}, {_when_bent(f)}: it lifts off the body, its cut seen from {f.get('views', 1)} "
+                f"of 8 views"), ["opening"]
     if c == "crossing":
         return f"{where}, {_when_bent(f)}: {f['faces']} faces fold through each other", ["folds"]
     if c == "unity":
@@ -1384,6 +1423,8 @@ def _draw_retopo(col, st):
     r.operator("forge.step", text="Right", icon="FORWARD").action = "retopo_side_right"
     r.operator("forge.step", text="Best", icon="AUTO").action = "retopo_side_auto"
     r.operator("forge.step", text="", icon="X").action = "retopo_side_off"
+    if st.get("side_why"):
+        c.label(text=st["side_why"])
     c = col.column(align=True)
     c.label(text="Detail map: red = more quads, cyan = fewer")
     r = c.row(align=True)

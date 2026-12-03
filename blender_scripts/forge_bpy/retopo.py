@@ -1176,6 +1176,14 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
                 _rescue.weld(obj, piece, src, backup, full_backup or backup, info, trees)
                 joints.append({"part": k, "joint": info.get("joint", "attached"), "loops": info.get("loops", []),
                                "name": str(part_names.get(str(k), ""))})
+                for key in ("rung", "tried", "sunk", "plug_out"):         # (the weld ladder's outcome)
+                    if info.get(key):
+                        joints[-1][key] = info[key]
+                if info.get("rung") == "W4":
+                    # not joined, and its own shell would show: the director's decision. Twice the
+                    # triangles make every quad edge 1/sqrt(2) as long - the joint band's chord
+                    # across the root's fold half as deep, the body's opening nearer the part's ring
+                    joints[-1]["raise_to"] = int(-(-2 * int(args["target_tris"]) // 1000) * 1000)
                 if info.get("folds_near"):
                     joints[-1]["folds_near"] = int(info["folds_near"])
                 shows = float(src.get("forge_plug_shows", 0.0))
