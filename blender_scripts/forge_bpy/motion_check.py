@@ -306,20 +306,27 @@ def hidden_faces(rest, tris) -> tuple:
     nothing at rest, those faces come out when the part turns. That is the part's hidden root
     showing, not two parts touching. Read by shells, not by names: a tail, a wing, an antenna.
     Inside: ray parity against the other shell (rescue._parity_inside)."""
+    return hidden_in(rest, tris)[:3]
+
+
+def hidden_in(rest, tris) -> tuple:
+    """hidden_faces plus, per triangle, the shell it lies inside at rest (-1 where none): the
+    body's lid under a part lies inside THAT part, whichever other parts are plugged in too."""
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
     from .appendages import _components
     from .rescue import _parity_inside
     hid = np.zeros(len(tris), bool)
+    encl = np.full(len(tris), -1, np.int64)
     plugged: set = set()
     if len(tris) < 2:
-        return hid, np.zeros(len(tris), np.int64), plugged
+        return hid, np.zeros(len(tris), np.int64), plugged, encl
     e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
     lab = _components(len(rest), e[:, 0], e[:, 1])
     tlab = lab[tris[:, 0]]
     shells = np.unique(tlab)
     if len(shells) < 2:
-        return hid, tlab, plugged
+        return hid, tlab, plugged, encl
     se, cnt = np.unique(np.sort(e, axis=1), axis=0, return_counts=True)
     open_shell = set(np.unique(lab[se[cnt != 2].ravel()]).tolist())     # (parity needs a closed one)
     cen = rest[tris].mean(axis=1)
@@ -344,8 +351,9 @@ def hidden_faces(rest, tris) -> tuple:
         for t in cand.tolist():
             if _parity_inside(tree, Vector(cen[t]), eps):
                 hid[t] = True
+                encl[t] = int(s)
                 plugged.add(frozenset((int(tlab[t]), int(s))))
-    return hid, tlab, plugged
+    return hid, tlab, plugged, encl
 
 
 # the 8 views the opening check looks from: the corners of a cube round the body (orthographic,
@@ -970,7 +978,7 @@ def _run(arm, objs, frames, deform, rests, sizes):
     at_rest_pairs = crossing_pairs(rest, tris)
     at_rest = np.zeros(len(tris), bool)
     at_rest[at_rest_pairs.ravel()] = True
-    hidden, tshell, plugged = hidden_faces(rest, tris)
+    hidden, tshell, plugged, tencl = hidden_in(rest, tris)
     hidden &= ~at_rest
     tri_area0 = 0.5 * np.linalg.norm(np.cross(rest[tris[:, 1]] - rest[tris[:, 0]], rest[tris[:, 2]] - rest[tris[:, 0]]),
                                      axis=1) if len(tris) else np.zeros(0)
@@ -979,11 +987,12 @@ def _run(arm, objs, frames, deform, rests, sizes):
 
     def hidden_root(a: int, b: int) -> str:
         """'hidden root of the tail': named after the smaller shell of the two (the piece),
-        by the segment carrying most of its faces (one face: its shell and the one it is
-        plugged into)."""
+        by the segment carrying most of its faces. One face (or two of one shell): its shell
+        and the shell it lies inside at rest - the part's own root inside the body, or the
+        body's lid under that very part (never another part plugged into the body too)."""
         sa, sb = int(tshell[a]), int(tshell[b])
         if sa == sb:
-            sb = min((int(x) for pr in plugged if sa in pr for x in pr if x != sa), default=sa)
+            sb = next((int(tencl[t]) for t in (a, b) if tencl[t] >= 0), sa)
         na, nb = int((tshell == sa).sum()), int((tshell == sb).sum())
         s = sa if na <= nb else sb
         if s not in root_word:

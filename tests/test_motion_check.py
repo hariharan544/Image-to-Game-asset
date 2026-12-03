@@ -751,6 +751,54 @@ def test_a_sunk_root_that_lifts_off_the_body_is_seen_as_an_opening():
         assert seen.any() and views.max() >= 1 and not seen[~hid].any(), (scale, int(seen.sum()))
 
 
+def test_an_opening_is_named_after_the_part_that_lifts_off_never_another_sunk_one():
+    """Two parts kept as their own pieces, each sunk half-way into the body (A at +X, B at -X),
+    each skinned to its own bone. Only B is pulled out of the body: the opening check names B
+    alone. The body's skin under B lies inside B at rest - it is B's opening, not A's (A never
+    moved, and advice to turn A less would be wrong). Nothing moves: no opening at all."""
+    import bmesh
+    from mathutils import Matrix
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=7, use_grid_fill=True)
+    ends = [len(bm.verts)]
+    for x in (0.5, -0.5):                                          # part A, then part B
+        r = bmesh.ops.create_cube(bm, size=0.3, matrix=Matrix.Translation((x, 0, 0)))
+        bmesh.ops.subdivide_edges(bm, edges=list({e for v in r["verts"] for e in v.link_edges}), cuts=2,
+                                  use_grid_fill=True)
+        ends.append(len(bm.verts))
+    me = bpy.data.meshes.new("m")
+    bm.to_mesh(me)
+    bm.free()
+    ob = bpy.data.objects.new("Body_low", me)
+    bpy.context.scene.collection.objects.link(ob)
+    ad = bpy.data.armatures.new("rig")
+    arm = bpy.data.objects.new("rig", ad)
+    bpy.context.scene.collection.objects.link(arm)
+    bpy.context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode="EDIT")
+    for n, h, t, p in (("spine", (0, 0, -0.4), (0, 0, 0.4), None), ("tail_a", (0.4, 0, 0), (0.8, 0, 0), "spine"),
+                       ("tail_b", (-0.4, 0, 0), (-0.8, 0, 0), "spine")):
+        eb = ad.edit_bones.new(n)
+        eb.head, eb.tail = h, t
+        if p:
+            eb.parent = ad.edit_bones[p]
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for n, a, b in (("spine", 0, ends[0]), ("tail_a", ends[0], ends[1]), ("tail_b", ends[1], ends[2])):
+        ob.vertex_groups.new(name=n).add(list(range(a, b)), 1.0, "REPLACE")
+    ob.modifiers.new("arm", "ARMATURE").object = arm
+    ob.parent = arm
+    pb = arm.pose.bones["tail_b"]
+    for f, y in ((1, 0.0), (2, 0.0), (3, 0.45)):                   # along the bone: B lifts out (frame 3)
+        pb.location = (0, y, 0)
+        pb.keyframe_insert("location", frame=f)
+    still = [e for e in _run(arm, [ob], [1, 2])["checks"]["crossing"]["regions"] if e["kind"] == "opening"]
+    assert not still, still
+    got = [e for e in _run(arm, [ob], [1, 3])["checks"]["crossing"]["regions"] if e["kind"] == "opening"]
+    assert len(got) == 1 and "tail b" in got[0]["where"] and "tail a" not in got[0]["where"], got
+
+
 def test_the_hidden_root_of_a_separate_part_is_told_as_such_never_as_a_touch():
     """A bull whose tail Step 4 kept as its own piece, its root plugged into the body: when the
     tail swings, the plug comes out through the back. That is the part's hidden root (Step 4's
