@@ -582,6 +582,8 @@ def run(args: dict):
 
 def _dispatch(args: dict):
     method = args.get("method", "quadriflow")
+    if method == "hardsurface":
+        return _run_hardsurface(args)
     if method == "quadremesher":
         from .addon_trial import has_op
         if has_op("qremesher.remesh") and hasattr(bpy.context.scene, "qremesher"):
@@ -634,6 +636,64 @@ def _run_builtin(args: dict) -> dict:
         r["fit_target"] = {"mirror": "", "x0": 0.0, "side": str(args.get("symmetry", "auto"))}
         r["low_fp"] = _dens.low_fp(obj.data)
     return {"parts": report, "total_tris": sum(r["tris_after"] for r in report.values())}
+
+
+def _run_hardsurface(args: dict):
+    """Generator: a vehicle's new meshes rebuilt as one model by hardsurf (design 6.1): one
+    target edge from the budget for all of them, each loose shell a piece down its own ladder.
+    Returns the report: per part as the other methods, plus 'hardsurface' (rows, counts)."""
+    import numpy as np
+
+    from . import density as _dens
+    from . import hardsurf as H
+    from . import rescue
+    lows, budgets = _targets(args)
+    lows = sorted(lows, key=lambda o: o.name)
+    total = int(sum(budgets[o.name] for o in lows))
+    srcs = []
+    for obj in lows:
+        co, tr = H.read_arrays(obj.data)
+        mw = np.array(obj.matrix_world, np.float64)
+        pi = np.empty(len(obj.data.loop_triangles), np.int64)
+        obj.data.loop_triangles.foreach_get("polygon_index", pi)
+        mi = np.empty(len(obj.data.polygons), np.int64)
+        obj.data.polygons.foreach_get("material_index", mi)
+        srcs.append((co @ mw[:3, :3].T + mw[:3, 3], tr, mi[pi]))
+    gen = H.model_steps(srcs, total, gets_in=bool(args.get("gets_in")))
+    try:
+        while True:
+            try:
+                STATUS["text"] = next(gen)
+            except StopIteration as stop:
+                M = stop.value
+                break
+            yield 0.01
+    finally:
+        gen.close()          # (Stop: the work ends at its next look; nothing was changed yet)
+    STATUS["text"] = "Hard surface: writing the new meshes"
+    report: dict = {}
+    for i, obj in enumerate(lows):
+        before = C.tri_count(obj)
+        res = M.results[i] if M.results else None
+        if res is not None:
+            inv = np.linalg.inv(np.array(obj.matrix_world, np.float64))
+            res.V = res.V @ inv[:3, :3].T + inv[:3, 3]
+            H.write_mesh(obj.data, res)
+        else:
+            obj.data.clear_geometry()          # every face of it was inside, never seen
+        _keep_low_data(obj)
+        _dens.write_fit_src(obj.data, _dens.FIT_WHOLE)
+        d = rescue.mesh_defects(obj.data)
+        part = obj.get(C.PART_PROP)
+        report[part] = {"budget": int(budgets[obj.name]), "tris_before": before, "tris_after": C.tri_count(obj),
+                        "method": "hardsurface", "open_edges": int(d[0]), "bad_edges": int(d[1]),
+                        "loose": int(d[2]), "low_fp": _dens.low_fp(obj.data),
+                        "fit_target": {"mirror": "", "x0": 0.0, "side": "none"}}
+    hs = {"rows": M.rows(), "pieces": len(M.pieces), "chips": M.chips, "removed": M.removed,
+          "inside": M.inside, "merged": M.merged, "edge": M.edge, "tris": M.tris, "budget": M.budget,
+          "gets_in": M.gets_in, "gates": M.gates, "times": {k: round(v, 2) for k, v in M.times.items()},
+          "rungs": {p.where + f" #{j}": p.out.rung for j, p in enumerate(M.pieces)}}
+    return {"parts": report, "total_tris": sum(r["tris_after"] for r in report.values()), "hardsurface": hs}
 
 
 # ----------------------------------------------------------------------------- Quad Remesher

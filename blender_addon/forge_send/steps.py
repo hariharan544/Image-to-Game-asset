@@ -105,9 +105,10 @@ def clear_rig() -> None:
 
 # ----------------------------------------------------------------------------- step 4: retopology
 
-def prepare_retopo(only=None) -> list:
+def prepare_retopo(only=None, mirror: bool = True) -> list:
     """Approved parts become the hidden 'high' sources; fresh copies become the 'low' meshes.
-    only: part names to redo; every other part keeps the new mesh it already has."""
+    only: part names to redo; every other part keeps the new mesh it already has. mirror=False
+    (a vehicle: both sides are kept) skips measuring how symmetric each part is."""
     c = C()
     clear_rig()
     _clear("lod")
@@ -162,7 +163,7 @@ def prepare_retopo(only=None) -> list:
         # mirror symmetry only for parts centred on the body's middle (body, bell, collar)
         # mirror symmetry only for parts centred on the body AND really symmetric: otherwise the
         # remesher copies one-sided details (a notch in one ear) to the other side
-        centred = abs((lo.x + hi.x) / 2) < 0.02 * size
+        centred = mirror and abs((lo.x + hi.x) / 2) < 0.02 * size
         asym = _mod("density").asymmetry(p.data) if centred else 1.0
         low["forge_asymmetry"] = round(asym, 4)
         # mostly symmetric (a notch in one ear, a scar): remesh symmetric for even topology,
@@ -669,7 +670,16 @@ def missing_lows() -> list:
     return [c.safe_name(p.name) for p in parts() if c.safe_name(p.name) not in have]
 
 
-def run_retopo(budget: int, use_qr: bool = True, detail: float = 0.8, symmetry: str = "auto", only=None):
+def run_retopo(budget: int, use_qr: bool = True, detail: float = 0.8, symmetry: str = "auto", only=None,
+               kind: str = "", gets_in: bool = False):
+    if kind == "vehicle":
+        # hard surface (design 6.1): the pieces are rebuilt along their panel lines, both sides
+        # kept; no remesher, no detail map, no mirror
+        for p in parts():
+            show_side(p, "")
+        prepare_retopo(only, mirror=False)
+        return _mod("retopo").run({"method": "hardsurface", "target_tris": int(budget), "gets_in": bool(gets_in),
+                                   "only": list(only or []), "min_tris_per_part": MIN_TRIS_PER_PART})
     if use_qr:
         prepare_maps(detail, side=symmetry, budget=budget)
     for p in parts():                                  # a side preview must not reach the remesher
