@@ -627,6 +627,13 @@ def plan_chain(ch: Chain, V: np.ndarray, L: float, junction: np.ndarray) -> None
             for k in run[1:-1]:
                 ch.snap[int(ch.verts[k])] = fit[k - i0]
     picks.append(n - 1)
+    loop = ch.closed or ch.verts[0] == ch.verts[-1]
+    while loop and len(set(ch.verts[picks].tolist())) < 3:
+        # (a short or unevenly spaced loop: the point farthest along it from the picked ones)
+        free = [i for i in range(1, n - 1) if ch.verts[i] not in set(ch.verts[picks].tolist())]
+        if not free:
+            break
+        picks.append(max(free, key=lambda i: (min(min(abs(s[i] - s[j]), S - abs(s[i] - s[j])) for j in picks), -i)))
     ch.picks = np.array(sorted(set(picks)), np.int64)
 
 

@@ -262,6 +262,11 @@ def test_a_loop_out_of_a_junction_keeps_three_points():
     junction[0] = True
     H.plan_chain(ch, V, 1.0, junction)          # the loop is about 0.63 target edges long
     assert len(set(ch.verts[ch.picks].tolist())) >= 3, ch.picks
+    # three uneven edges (0.002, 0.01, 0.011): even spacing alone finds one inner point
+    V3 = np.array([[0.0, 0.0, 0.0], [0.002, 0.0, 0.0], [0.00625, math.sqrt(0.011 ** 2 - 0.00625 ** 2), 0.0]])
+    ch = H.Chain([0, 1, 2, 0], np.arange(3), 0, 1, closed=False)
+    H.plan_chain(ch, V3, 1.0, np.array([True, False, False]))
+    assert len(set(ch.verts[ch.picks].tolist())) == 3, ch.picks
 
 
 def _needled_grid(k: float):
