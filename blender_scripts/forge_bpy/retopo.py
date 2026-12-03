@@ -183,7 +183,11 @@ def _lids_mirror_onto_skin(me, side: str) -> list:
     the other side, its lid is dropped and the part later joins real skin there. Anywhere else
     the copied lid lands where no part covers it - a dent - and the body's opening no longer
     matches the part's ring. Read from the cut's ring on the capped body (forge_rim, the lid's
-    and the first faces round it): every ring point on the kept side must mirror onto them."""
+    and the first faces round it): every ring point on the kept side must mirror onto them -
+    in space, or as seen along the lid's normal and within the depth the ring itself spans.
+    (The lid is a flat chord across a curved root: the skin's mirror image passes above or
+    below it by as much as the ring bends, while still landing on it - a cut that crosses the
+    middle a little off-centre, mirrored from the side holding less of it.)"""
     import numpy as np
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
@@ -214,6 +218,22 @@ def _lids_mirror_onto_skin(me, side: str) -> list:
             tree = BVHTree.FromPolygons([Vector(c) for c in co], faces)
             far = [tree.find_nearest(Vector((-x, y, z)))[3] for x, y, z in kept]
             far = np.array([np.inf if f is None else f for f in far])
+            if (far > 2.0 * h).any():
+                # seen along the lid's normal (the ring's least-spread axis), within the depth
+                # band the ring spans along it (a part off to the side, its ring facing along
+                # X, mirrors far outside that band: never flattened onto its own lid)
+                c0 = P.mean(axis=0)
+                n = np.linalg.svd(P - c0, full_matrices=False)[2][2]
+                flat = co - np.outer((co - c0) @ n, n)
+                ftree = BVHTree.FromPolygons([Vector(c) for c in flat], faces)
+                m = kept * np.array([-1.0, 1.0, 1.0])
+                dep = (m - c0) @ n
+                band = (P - c0) @ n
+                off = np.maximum(dep - band.max(), band.min() - dep)
+                for j in np.flatnonzero(far > 2.0 * h).tolist():
+                    hit = ftree.find_nearest(Vector(m[j] - dep[j] * n))[3]
+                    if hit is not None and hit <= 2.0 * h and off[j] <= 2.0 * h:
+                        far[j] = 0.0
         else:
             m = kept * np.array([-1.0, 1.0, 1.0])
             far = np.sqrt(((m[:, None, :] - P[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
@@ -268,33 +288,64 @@ def cut_lids(me, ids=None) -> dict:
         bpy.data.meshes.remove(cap)
 
 
+BUMP_CLASSES = ("add-on", "loose")    # one side only: a pad, a pouch, a loose piece beside the body
+IN_PART = 0.5                        # an island mostly on a planned part is that part (cut, joined back)
+
+
+def one_sided_bumps(me, budget: int | None = None, ids=None) -> dict:
+    """The uncut one-sided bumps that mirroring from each side would copy onto the other:
+    {'left': [island...], 'right': [island...]}. symmetry.islands that matter at this budget
+    (significant), of one side only (BUMP_CLASSES) and sticking out past the other side - the
+    bare place facing a bump sinks in and is never one. An island lying mostly on a planned
+    part (ids > 0) is that part: it is cut off and joined back, never copied. Mirroring from a
+    side copies its bumps (the fit to the original does not take a copy back off); a bump on
+    the dropped side comes back with the fit."""
+    import numpy as np
+    from . import symmetry
+    out = {"left": [], "right": []}
+    for isl in symmetry.islands(me, budget=budget):
+        if not (isl["significant"] and isl["cls"] in BUMP_CLASSES and isl.get("sticks_out")):
+            continue
+        if ids is not None and len(ids) == len(me.vertices) and \
+                float((np.asarray(ids)[isl["verts"]] > 0).mean()) > IN_PART:
+            continue
+        s = {"+X": "left", "-X": "right"}.get(isl["side"])
+        if s:
+            out[s].append(isl)
+    return out
+
+
 def best_side(me, budget: int | None = None) -> tuple:
-    """Symmetry 'Best': (side, why in plain words). A side whose mirror would copy no cut's lid
-    comes first (cut_lids); then the side with fewer significant one-sided islands (symmetry.
-    islands with no counterpart: mirroring from a side copies its unmatched bumps onto the
-    other, while one the dropped side loses comes back with the fit); then the side with more
-    surface detail (density.pick_side)."""
+    """Symmetry 'Best': (side, why in plain words). Mirroring from a side copies what lies only
+    on it onto the other: its uncut one-sided bumps (one_sided_bumps; the fit does not take a
+    copy back off) and the lids of cuts on it (cut_lids: a dent where no part covers it). The
+    side that copies fewer bumps comes first, then the one that copies fewer lids (a lid-free
+    side), then the side with more surface detail (density.pick_side). A side with a lid is
+    chosen over one with a bump: the run then mirrors from the other side, or - a bump there
+    too - not at all, and says why; a bump copied would go unsaid."""
     from . import density as _dens
     try:
         lids = cut_lids(me)
     except (RuntimeError, ValueError) as exc:          # (a cut Blender refused: the next rules decide)
         print(f"[forge] trial cut for Best failed: {exc}")
         lids = {}
-    clean = [s for s in SIDES if lids and not lids.get(s)]
-    if len(clean) == 1:
-        return clean[0], f"a cut lies on the {OTHER[clean[0]]} side"
     try:
-        from . import symmetry
-        isl = [i for i in symmetry.islands(me, budget=budget) if i["significant"] and i["counterpart"] is None]
-        n = {"left": sum(i["side"] == "+X" for i in isl), "right": sum(i["side"] == "-X" for i in isl)}
-    except Exception as exc:                            # noqa: BLE001 - the detail rule still decides
-        print(f"[forge] one-sided islands not read: {exc}")
-        n = {"left": 0, "right": 0}
-    if n["left"] != n["right"]:
-        s = "left" if n["left"] < n["right"] else "right"
-        return s, f"fewer one-sided bumps on the {s} side"
-    s = _dens.pick_side(me)
-    return s, f"the {s} side keeps more detail"
+        bumps = one_sided_bumps(me, budget, _dens.read_split(me))
+        nb = {s: len(bumps[s]) for s in SIDES}
+    except Exception as exc:                            # noqa: BLE001 - the next rules still decide
+        print(f"[forge] one-sided bumps not read: {exc}")
+        nb = {"left": 0, "right": 0}
+    nl = {s: len(lids.get(s, [])) for s in SIDES}
+    if nb["left"] != nb["right"]:
+        s = "left" if nb["left"] < nb["right"] else "right"
+        o = OTHER[s]
+        if nb[s]:
+            return s, "fewer one-sided bumps"
+        return s, f"a one-sided bump on the {o}" if nb[o] == 1 else f"one-sided bumps on the {o}"
+    if nl["left"] != nl["right"]:
+        s = "left" if nl["left"] < nl["right"] else "right"
+        return s, f"a cut lies on the {OTHER[s]} side"
+    return _dens.pick_side(me), "it keeps more detail"
 
 
 def _symmetric_part(me, ids, k: int) -> bool:
@@ -919,14 +970,39 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
 
                 def said(ks) -> str:
                     return ", ".join(names.get(str(k)) or "a cut-off part" for k in ks)
-                if use is None:
+                bumps: list = []
+                if use is not None and use != side:
+                    # the other half is copied onto the asked one: an uncut one-sided bump on it
+                    # (a pouch) would be copied too, and the fit does not take a copy back off.
+                    # That half is then not clean either (read on the uncut body; its planned
+                    # parts are cut and joined back, never copied). Unread is not clean
+                    try:
+                        bumps = [isl["words"] for isl in one_sided_bumps(full_backup, budget, ids)[use]]
+                    except Exception as exc:                # noqa: BLE001 - a flip is kept only when checked
+                        print(f"[forge] one-sided bumps not read: {exc}")
+                        bumps = [""]
+                if use is None or bumps:
                     mirror = False
                     obj["forge_symmetry_x"] = False
                     mirror_rec = {"asked": side, "used": "", "lids": lids}
-                    split_report.append((0, f"not mirrored: the cut for {said(lids[side])} sits to one side "
-                                            f"of the middle, mirroring would copy it to the other side"))
+                    # (one cut crossing the middle off-centre is listed on both halves: told as
+                    # such, never as a lid on each half)
+                    across = sorted(set(lids["left"]) & set(lids["right"]))
+                    only = {s: [k for k in lids[s] if k not in across] for s in SIDES}
+                    if only[side]:
+                        split_report.append((0, f"not mirrored: the cut for {said(only[side])} sits to one side "
+                                                f"of the middle, mirroring would copy it to the other side"))
+                    if across:
+                        split_report.append((0, f"not mirrored: the cut for {said(across)} crosses the middle "
+                                                f"off-centre, mirroring from either side would copy part of it"))
+                    if bumps:
+                        mirror_rec["bumps"] = {use: [b for b in bumps if b]}
+                        split_report.append((0, f"not mirrored from the {use} either: " + (
+                            f"it would copy its one-sided bump ({'; '.join(bumps)}) onto the {side}" if all(bumps)
+                            else "its one-sided bumps could not be checked")))
                     split_report.append((0, "lids per side: " + ", ".join(
-                        f"{s} {len(lids[s])} ({said(lids[s])})" for s in SIDES)))
+                        f"{s} {len(only[s])}" + (f" ({said(only[s])})" if only[s] else "") for s in SIDES)
+                        + (f", across the middle {len(across)} ({said(across)})" if across else "")))
                 elif use != side:
                     mirror_rec = {"asked": side, "used": use, "lids": lids,
                                   "why": [str(raw.get(str(k)) or "") for k in lids[side]]}

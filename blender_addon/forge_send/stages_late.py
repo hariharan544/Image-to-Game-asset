@@ -184,8 +184,9 @@ ACTIONS = {
     "retopo_side_left": "Preview: the whole model built from its LEFT side (+X), mirrored. Uses it",
     "retopo_side_right": "Preview: the whole model built from its RIGHT side (-X), mirrored. Uses it",
     "retopo_side_off": "Back to the original model (no preview)",
-    "retopo_side_auto": "Pick the side to build from and preview it: one where no cut part's root lies "
-                        "first, then the one with fewer one-sided bumps, then the one with more detail",
+    "retopo_side_auto": "Pick the side to build from and preview it: the one with fewer one-sided bumps "
+                        "(a mirror copies them), then one where no cut part's root lies, then the one "
+                        "with more detail",
     "retopo_map": "Show / hide the detail map on the originals: red = more quads, cyan = fewer, white = normal",
     "retopo_map_reset": "Make the detail map again from the shape (undoes your painting)",
     "retopo_map_paint": "Paint the detail map yourself on the selected part (Vertex Paint)",
@@ -367,9 +368,9 @@ class FORGE_OT_step(bpy.types.Operator):
         self._side(context, st, "")
 
     def do_retopo_side_auto(self, context, st):
-        """Best: a side whose mirror copies no cut's lid first, then the side with fewer
-        one-sided bumps, then the one with more detail (retopo.best_side; a job: it needs the
-        parts plan and a trial cut)."""
+        """Best: the side whose mirror copies fewer one-sided bumps, then one that copies no
+        cut's lid, then the one with more detail (retopo.best_side; a job: it needs the parts
+        plan and a trial cut)."""
         def done(st, res):
             side, why = res
             st["side_why"] = f"Best: {side} ({why})"[:44] if why else ""

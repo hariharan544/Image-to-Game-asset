@@ -682,8 +682,14 @@ def execute(me, ids, side, ledger=None, as_run: bool = False) -> dict:
                 mirror = False
                 why = f"not mirrored: the cut for part(s) {ls[side]} sits to one side of the middle"
             elif use != side:
-                note = f"mirrored from {use}: the cut for part(s) {ls[side]} is on {side}"
-                kept = use
+                bumps = getattr(retopo, "one_sided_bumps", None)
+                copied = bumps(full, None, ids)[use] if bumps is not None else []
+                if copied:              # (the other half would copy an uncut one-sided bump: not clean)
+                    mirror = False
+                    why = f"not mirrored: the cut for part(s) {ls[side]} is on {side}, a bump on {use}"
+                else:
+                    note = f"mirrored from {use}: the cut for part(s) {ls[side]} is on {side}"
+                    kept = use
         else:
             uneven = lids(m2, side) if mirror and pieces and lids is not None else []
             if uneven:
