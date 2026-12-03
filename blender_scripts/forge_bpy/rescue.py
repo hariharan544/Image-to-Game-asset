@@ -1629,10 +1629,12 @@ def _bridge(bm, t_full, before: int, cuts: int, rad: float = 0.0, seat: bool = T
     return why
 
 
-def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None):
+def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None, room: int = JOINT_ROOM,
+          tries=JOINT_TRIES):
     """The weld itself, on bmesh copies: (reason or None, [body loop, part loop]). The target
     mesh is written only when the joint passed every check. `trees` keeps the capped body's
-    tree for the next part (built once per body)."""
+    tree for the next part (built once per body). `room`: rings of faces the body gives up
+    round the root (the part gives up JOINT_ROOM); `tries`: the joints tried in turn."""
     from mathutils import Vector
     pl = list(src_me["forge_plug"]) if "forge_plug" in src_me else []
     if len(pl) < 7:
@@ -1661,8 +1663,9 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None)
         kill_p = _inside_from(bp, trees["cap"], root - out * 1.2 * rad, root, reach, eps)
         if not kill_b or not kill_p:
             return "no overlap", [0, 0]
-        for _ in range(JOINT_ROOM):     # room for the bridge: one more ring of faces on each side
+        for _ in range(room):           # room for the bridge: more rings of faces on the body side
             kill_b |= {g for f in kill_b for v in f.verts for g in v.link_faces}
+        for _ in range(JOINT_ROOM):     # ... and one on the part's
             kill_p |= {g for f in kill_p for v in f.verts for g in v.link_faces}
         lb, why = _open_cut(bb, kill_b, root, 1.5 * reach)
         if why:
@@ -1688,7 +1691,7 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None)
             return "openings", loops
         t_full = _tree_of(full_me, root, 4.0 * reach)      # (the original near the joint)
         why = None
-        for cuts, seat in JOINT_TRIES:                  # the finer joint first
+        for cuts, seat in tries:                        # the finer joint first
             work = bb.copy()
             try:
                 why = _bridge(work, t_full, before, cuts, rad, seat)

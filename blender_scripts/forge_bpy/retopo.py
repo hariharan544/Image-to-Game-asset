@@ -222,6 +222,77 @@ def _lids_mirror_onto_skin(me, side: str) -> list:
     return out
 
 
+SIDES = ("left", "right")
+OTHER = {"left": "right", "right": "left"}
+
+
+def lid_sides(capped) -> dict:
+    """For each side, the cut-off parts whose lid mirroring from that side would copy onto bare
+    skin ({'left': [k...], 'right': [k...]}, _lids_mirror_onto_skin on the capped body)."""
+    return {s: _lids_mirror_onto_skin(capped, s) for s in SIDES}
+
+
+def clean_side(lids: dict, side: str):
+    """The side to mirror from: the asked one when no cut's lid lies on it; else the other one
+    when no lid lies on that (a tail on the chosen side: its lid is dropped with that half and
+    the tail joins the mirrored skin there - the asked side is a preference); None when both
+    halves carry a lid (cuts on both halves that do not mirror onto each other)."""
+    if not lids.get(side):
+        return side
+    other = OTHER[side]
+    return other if not lids.get(other) else None
+
+
+def cut_lids(me, ids=None) -> dict:
+    """lid_sides of a body BEFORE Step 4: its planned parts (forge_split, or `ids`) cut off a copy
+    in the frame of its own mirror plane, as the run cuts them. Empty when nothing is cut or the
+    body does not straddle its middle (nothing is mirrored then)."""
+    from . import density as _dens
+    from . import rescue as _rescue
+    ids = _dens.read_split(me) if ids is None else ids
+    if ids is None or not len(ids) or not (ids > 0).any() or not _dens.straddles_middle(me):
+        return {}
+    cap = me.copy()
+    pieces = []
+    try:
+        shift = _dens.mirror_plane(cap)
+        if abs(shift) > 1e-6:
+            from mathutils import Matrix
+            cap.transform(Matrix.Translation((-shift, 0.0, 0.0)))
+        pieces = _rescue.split_off(cap, ids)
+        return lid_sides(cap) if pieces else {}
+    finally:
+        for _k, pm, _p in pieces:
+            if pm.users == 0:
+                bpy.data.meshes.remove(pm)
+        bpy.data.meshes.remove(cap)
+
+
+def best_side(me, budget: int | None = None) -> tuple:
+    """Symmetry 'Best': (side, why in plain words). A side whose mirror would copy no cut's lid
+    comes first (cut_lids); then the side with fewer significant one-sided islands (symmetry.
+    islands with no counterpart: mirroring from a side copies its unmatched bumps onto the
+    other, while one the dropped side loses comes back with the fit); then the side with more
+    surface detail (density.pick_side)."""
+    from . import density as _dens
+    lids = cut_lids(me)
+    clean = [s for s in SIDES if lids and not lids.get(s)]
+    if len(clean) == 1:
+        return clean[0], f"a cut lies on the {OTHER[clean[0]]} side"
+    try:
+        from . import symmetry
+        isl = [i for i in symmetry.islands(me, budget=budget) if i["significant"] and i["counterpart"] is None]
+        n = {"left": sum(i["side"] == "+X" for i in isl), "right": sum(i["side"] == "-X" for i in isl)}
+    except Exception as exc:                            # noqa: BLE001 - the detail rule still decides
+        print(f"[forge] one-sided islands not read: {exc}")
+        n = {"left": 0, "right": 0}
+    if n["left"] != n["right"]:
+        s = "left" if n["left"] < n["right"] else "right"
+        return s, f"fewer one-sided bumps on the {s} side"
+    s = _dens.pick_side(me)
+    return s, f"the {s} side keeps more detail"
+
+
 def _symmetric_part(me, ids, k: int) -> bool:
     """A part kept with the body (its cut refused) that is its own mirror image (a fin, a crest
     on the middle line): mirroring leaves it as it is. Tested on its own points, within about
@@ -767,6 +838,8 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
         split_report: list = []
         split_names: dict = {}                      # part k -> 'the tail' (for the report)
         side = str(args.get("symmetry", "auto"))
+        kept = side                                 # the side really mirrored from (see clean_side)
+        mirror_rec = None                           # how the side was chosen, when not as asked
         # the director's side applies to parts that straddle the body's middle (body, collar,
         # bell on the chest). A part off to one side (a prop laid out beside the body, an
         # earring) has no mirror twin across X = 0: mirroring it would make a second copy
@@ -830,19 +903,34 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
                     split_report.append((0, f"not mirrored: a one-sided part was not cut ({guard_kept})"))
             elif mirror and split_report:
                 split_report.append((0, "still mirrored: the part kept with the body is symmetric"))
-            uneven = _lids_mirror_onto_skin(backup, side) if mirror and split_pieces else []
-            if uneven:
-                # (the cut would be copied as a lid onto the other side: a dent, and a joint
-                # that no longer fits. Fails safe until mirroring keeps the original skin there)
-                mirror = False
-                obj["forge_symmetry_x"] = False
-                what = ", ".join(names.get(str(k)) or "a cut-off part" for k in uneven)
-                split_report.append((0, f"not mirrored: the cut for {what} sits to one side of the "
-                                        f"middle, mirroring would copy it to the other side"))
+            if mirror and split_pieces:
+                # a cut whose lid lies on the kept half would be copied as a lid onto the other
+                # half: a dent, and a joint that no longer fits. Mirror from the half that holds
+                # no lid (the other half's lid is dropped and its part joins the mirrored skin);
+                # only when both halves hold one is the body not mirrored (until each part can
+                # take its skin from the other half)
+                lids = lid_sides(backup)
+                use = clean_side(lids, side)
+                raw = dict(full_backup.get("forge_split_names") or {})       # (the parts plan's own names)
+
+                def said(ks) -> str:
+                    return ", ".join(names.get(str(k)) or "a cut-off part" for k in ks)
+                if use is None:
+                    mirror = False
+                    obj["forge_symmetry_x"] = False
+                    mirror_rec = {"asked": side, "used": "", "lids": lids}
+                    split_report.append((0, f"not mirrored: the cut for {said(lids[side])} sits to one side "
+                                            f"of the middle, mirroring would copy it to the other side"))
+                    split_report.append((0, "lids per side: " + ", ".join(
+                        f"{s} {len(lids[s])} ({said(lids[s])})" for s in SIDES)))
+                elif use != side:
+                    mirror_rec = {"asked": side, "used": use, "lids": lids,
+                                  "why": [str(raw.get(str(k)) or "") for k in lids[side]]}
+                    kept = use
             if mirror:
-                STATUS["text"] = f"{_short(obj.name)}: making it symmetric from the {side} side"
+                STATUS["text"] = f"{_short(obj.name)}: making it symmetric from the {kept} side"
                 yield 0.05
-                _dens.symmetrize(backup, side)
+                _dens.symmetrize(backup, kept)
                 obj["forge_symmetry_x"] = True
             _replace_mesh(obj, backup.copy())
         if side == "none" or (side in ("left", "right") and not mirror):
@@ -1137,7 +1225,9 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
         r["stacked"] = st
         # what the fix tools need to reproduce the fit: the mirror (the kept side and the plane,
         # x = x0 in the part's own space) and the new mesh exactly as Step 4 left it
-        r["fit_target"] = {"mirror": side if ok and mirror else "", "x0": float(shift), "side": side}
+        r["fit_target"] = {"mirror": kept if ok and mirror else "", "x0": float(shift), "side": side}
+        if mirror_rec is not None:
+            r["mirror_side"] = dict(mirror_rec, used=mirror_rec["used"] if ok and mirror else "")
         r["low_fp"] = _dens.low_fp(obj.data)
         r["separate_parts"] = len(split_pieces)
         if piece_fallbacks:

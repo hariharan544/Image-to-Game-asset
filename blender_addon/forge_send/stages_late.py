@@ -757,6 +757,13 @@ def _retopo_rows(rep):
             if low_side < 80:
                 out += _row("BLANK1", "they are narrower than the quads there: paint them red (Paint) "
                                       "for smaller quads, run again")
+        ms = r.get("mirror_side") or {}
+        if ms.get("used"):
+            # (the asked side held a cut's lid: mirrored from the other one, said in one row)
+            names = [S.part_words(n) for n in ms.get("why", []) if n and not str(n).startswith("part_")]
+            what = ", ".join(names) or "a part's"
+            out += _row("BLANK1", f"Mirrored from {ms['used']}: {what} cut{'s are' if len(names) > 1 else ' is'} "
+                                  f"on {ms.get('asked', '')}")
         if "symmetry" in r:
             if r["symmetry"] and r.get("asymmetry_pct", 0) >= 1:
                 out += _row("BLANK1", f"mirrored, then fitted ({r['asymmetry_pct']}% one-sided)")
