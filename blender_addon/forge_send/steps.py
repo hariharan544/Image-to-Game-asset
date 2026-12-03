@@ -371,6 +371,22 @@ REBUILD_SHARE = 0.05
 REBUILT_ROW = "with the body (no clean cut): rebuilt after the mirror"
 AUTO_REBUILT_ROW = "with the body (no clean cut): rebuilt if the mirror loses it"
 KEPT_ROW = "with the body (no clean cut): the mirror keeps it"
+LID_ROW = "with the body (no clean cut): body NOT mirrored, a cut lies on the other half"
+
+
+def _lid_opposite(me, ids, halves, side: str) -> bool:
+    """A planned cut's lid lies on the half without the parts to rebuild (retopo.cut_lids, read
+    as the run reads it: the body cut in the frame of its own mirror plane): mirroring from
+    that half would copy the lid, from the other the parts - no half is clean (retopo.
+    clean_side). The lid on the parts' own half is dropped with it, as the run drops it."""
+    retopo = _mod("retopo")
+    try:
+        lids = retopo.cut_lids(me, ids)
+    except (RuntimeError, ValueError) as exc:      # (a trial cut Blender refused: the run decides)
+        print(f"[forge] trial cut for the plan failed: {exc}")
+        return False
+    held = {s: list(lids.get(s, [])) + (["part"] if s in halves else []) for s in retopo.SIDES}
+    return retopo.clean_side(held, side) is None
 
 
 def _vertex_area(me):
@@ -405,9 +421,11 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
     - when a side is chosen for mirroring, parts that mirroring would copy or delete (a tail
       curling to one side) are cut the same way; pairs in another pose are not parts;
     - a thin one-sided part with no clean cut stays with the body: its own mirror image (a
-      fin on the middle line) never stops the mirror; a small one on one half (REBUILD_SHARE)
-      is rebuilt from the unmirrored original after the body is mirrored from the other half
-      (forge_rebuild); any other stops the mirror for a side asked. Symmetry 'auto' never
+      fin on the middle line, read across the plane the run mirrors in) never stops the
+      mirror; a small one on one half (REBUILD_SHARE) is rebuilt from the unmirrored original
+      after the body is mirrored from the other half (forge_rebuild) - unless something else
+      stops the mirror, or a planned cut lies on the other half (no half is clean: not
+      mirrored, said so); any other stops the mirror for a side asked. Symmetry 'auto' never
       stops (the remesher decides by the body's asymmetry) and rebuilds the small ones where
       the remesher mirrors;
     - thick rigid parts (horns) get fewer quads, as far as their curve allows (the root keeps
@@ -556,7 +574,11 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
         # blocking the mirror)
         # small one-sided parts with no clean cut, all on one half: rebuilt after the mirror
         # (retopo), never a reason to stop it. Symmetry 'auto' rebuilds them too where the
-        # remesher mirrors the body. The mask is stored like the split ids
+        # remesher mirrors the body. The mask is stored like the split ids. Decided last, once
+        # every other block is known, as the run decides it: anything else that stops the
+        # mirror stops it for them too (their row says so); a planned cut whose lid lies on the
+        # half without them leaves no half to mirror from (the run reads the same lids and says
+        # which half holds what), so the body is not mirrored and their row says why
         rb_ids = np.zeros(len(me.vertices), np.int32)
         rb_names: dict = {}
         rb_cells: dict = {}
@@ -564,12 +586,18 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
             va = _vertex_area(me)
             share = float(sum(va[m].sum() for _n, m, _c, _h in small)) / max(float(va.sum()), 1e-30)
             halves = {s for *_x, held in small for s, v in held.items() if v}
-            if share <= REBUILD_SHARE and len(halves) == 1 and (mirror or auto_mirror(p)[0]):
+            mine = {n for n, *_x in small}
+            others = [n for n, _m in blocked if n not in mine]
+            if share <= REBUILD_SHARE and len(halves) == 1 and (mirror or auto_mirror(p)[0]) \
+                    and not (mirror and others):
+                row = REBUILT_ROW if mirror else AUTO_REBUILT_ROW
+                if mirror and _lid_opposite(me, ids, halves, side):
+                    row = LID_ROW
                 for j, (name, m, cell, _h) in enumerate(small, start=1):
                     rb_ids[m & (rb_ids == 0) & (ids == 0)] = j
                     rb_names[str(j)] = name
                     rb_cells[str(j)] = cell / max(arr.size, 1e-30)      # (a share of the model's size)
-                    out[name] = REBUILT_ROW if mirror else AUTO_REBUILT_ROW
+                    out[name] = row
                 gone = set(rb_names.values())
                 blocked = [(n, m) for n, m in blocked if n not in gone]
         dens.write_rebuild(me, rb_ids, rb_names, rb_cells)

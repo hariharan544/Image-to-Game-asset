@@ -308,6 +308,134 @@ def test_what_stopped_the_mirror_before_still_does(monkeypatch, case):
         bpy.ops.wm.read_homefile(use_empty=True)
 
 
+def _cut_and_strap_bull(side: str):
+    """The strap on the left (+X) and the tail's root moved off the middle to the right (its
+    cut's lid wholly on the right half), planned for `side`, then named as the run sees it."""
+    import bodies
+    import zoo_baseline as ZB
+    ob = bodies.bull(strap=1, tail_side=-0.30, tail_root_dx=-0.25 * bodies.BULL_RUMP)
+    S = ZB.as_forge_body(ob)
+    plan = dict(S.plan_parts(recompute=True, side=side))
+    rows = S.plan_rows()
+    ob.name = "Body_low"
+    ob["forge_role"], ob["forge_part"] = "low", "Body"
+    return ob, S, plan, rows
+
+
+def test_a_cut_on_the_other_half_stops_the_mirror_in_the_plan_and_the_run(monkeypatch):
+    """Review: the strap on the left and a planned cut (the tail's) whose lid lies on the right
+    leave no half to mirror from: the run cannot rebuild the strap. The plan says so ('body NOT
+    mirrored', never 'rebuilt after the mirror'), the run does not mirror, and its rows say what
+    each half holds - never that the strap could not be cut off. The result is, bit for bit,
+    the run of the plan before the rule (the strap stops the mirror)."""
+    from forge_bpy import density, rescue, retopo
+    got = {}
+    for side in ("right", "left", "old"):
+        monkeypatch.setattr(retopo, "_qr_part", _stand_in_qr())
+        ob, S, plan, prows = _cut_and_strap_bull("right" if side == "old" else side)
+        if side == "old":                   # the plan before the rule: the strap stops the mirror
+            density.write_rebuild(ob.data, np.zeros(len(ob.data.vertices), np.int32))
+            ob.data["forge_mirror_blocked"] = "extra_l"
+        else:
+            assert plan["extra_l"] == S.LID_ROW, plan
+            assert "rebuilt after the mirror" not in " ".join(prows), prows
+            assert "forge_mirror_blocked" not in ob.data, ob.data.get("forge_mirror_blocked")
+            assert max(len(t) for t in _wrapped(prows)) <= 44, prows
+        r = _run(dict(ARGS, symmetry="right" if side == "old" else side))["parts"]["Body"]
+        rows = _rows_of(r)
+        got[side] = (r, np.array([v.co[:] for v in ob.data.vertices]), [tuple(p.vertices) for p in ob.data.polygons],
+                     density.read_fit_src(ob.data))
+        if side == "old":
+            continue
+        text = " ".join(" ".join(rows).split())
+        other = {"right": "left", "left": "right"}[side]
+        assert not ob.get("forge_symmetry_x") and not r["fit_target"]["mirror"], rows
+        assert "could not be cut off" not in text and "rebuilt" not in r and "rebuild_refused" not in r, rows
+        assert f"not mirrored from the {other} either:" in text and "the left extra part" in text, rows
+        assert ("not mirrored: the left extra part lies on the left half" in text) == (side == "left"), rows
+        assert rescue.mesh_defects(ob.data) == (0, 0, 0) and max(len(t) for t in rows) <= 44, rows
+    (r, co, faces, fit), (_r0, co0, faces0, fit0) = got["right"], got["old"]
+    assert co.shape == co0.shape and np.array_equal(co, co0) and faces == faces0 and np.array_equal(fit, fit0)
+
+
+def test_another_block_stops_the_mirror_for_a_small_part_too():
+    """Review: a small one-sided part with no clean cut (the tail, beside a thick strap) next to
+    another part that stops the mirror (the strap, joined to the body in two places). The body
+    is not mirrored, so the small part is not planned for a rebuild: its row says 'body NOT
+    mirrored' like the other's, and both are what stops the mirror (the run's input)."""
+    import bodies
+    import zoo_baseline as ZB
+    from forge_bpy import density
+    ob = bodies.bull(strap=1, strap_r=0.05, strap_scale=1.3)
+    try:
+        S = ZB.as_forge_body(ob)
+        plan = dict(S.plan_parts(recompute=True, side="right"))
+        small = [n for n, w in plan.items() if str(w).startswith("with the body (no clean cut)")]
+        assert small and all(plan[n] == "with the body (no clean cut): body NOT mirrored" for n in small), plan
+        blocked = str(ob.data.get("forge_mirror_blocked"))
+        assert all(n in blocked for n in small) and len(blocked.split(",")) > len(small), (blocked, plan)
+        assert density.read_rebuild(ob.data) is None and "rebuilt" not in " ".join(S.plan_rows()), plan
+    finally:
+        bpy.ops.wm.read_homefile(use_empty=True)
+
+
+def _mirroring_qr():
+    """The stand-in remesher that, like Quad Remesher with its symmetry on (forge_symmetry_x),
+    makes the result symmetric: the strap on +X is gone from what it gives back (a rebuilt
+    piece is remeshed as it is)."""
+    from forge_bpy import density
+    base = _stand_in_qr()
+
+    def qr(obj, quads, args, timeout):
+        if obj.get("forge_symmetry_x") and "_rebuild" not in obj.name:
+            density.symmetrize(obj.data, "right")
+        return (yield from base(obj, quads, args, timeout))
+    return qr
+
+
+@pytest.mark.parametrize("case", ["rescued", "lost"])
+def test_auto_says_a_part_is_lost_only_when_it_is(monkeypatch, case):
+    """Review, Symmetry 'auto': the remesher mirrors the body by itself and drops the strap.
+    'rescued': the thin-part rescue puts it back (a single point of a root's crease stands
+    more than a quad edge off): the strap is there, nothing is rebuilt again, no row says it
+    was lost. 'lost': the shape check lets the loss pass (neither the rescue nor the run
+    without the mirror steps in): the strap is rebuilt and kept, or the row says it is lost -
+    and then it really is missing from the result."""
+    import bodies
+    import zoo_baseline as ZB
+    from forge_bpy import rescue, retopo
+    monkeypatch.setattr(retopo, "_qr_part", _mirroring_qr())
+    ob = bodies.bull(strap=1)
+    S = ZB.as_forge_body(ob)
+    plan = dict(S.plan_parts(recompute=True, side=""))
+    assert plan["extra_l"] == S.AUTO_REBUILT_ROW, plan
+    ob.name = "Body_low"
+    ob["forge_role"], ob["forge_part"] = "low", "Body"
+    ob["forge_symmetry_x"] = True                      # (Quad Remesher's own mirror, as for a centred body)
+    src = ob.data.copy()
+    src.use_fake_user = True
+    try:
+        args = dict(ARGS, symmetry="auto", shape_check=True)
+        if case == "lost":
+            args.update(shape_max_lost=1.0, face_max_lost=1.0)
+        r = _run(args)["parts"]["Body"]
+        rows = _rows_of(r)
+        text = " ".join(" ".join(rows).split())
+        off = _strap_off(src, ob.data)
+        there = np.percentile(off, 95) <= 0.5 * STRAP_R
+        said_lost = "the left extra part: lost in the remesh, not rebuilt" in text
+        assert said_lost == (not there), (np.percentile(off, 95) / STRAP_R, rows, r.get("rebuilt"))
+        if case == "rescued":
+            assert there and "rebuilt" not in r, (r.get("rebuilt"), rows)
+        else:
+            (j,) = r["rebuilt"]
+            assert j["was"]["p95"] > retopo.REBUILD_FIT[0] and (j["kept"] == there), j
+        assert rescue.mesh_defects(ob.data) == (0, 0, 0) and max(len(t) for t in rows) <= 44, rows
+    finally:
+        src.use_fake_user = False
+        bpy.data.meshes.remove(src)
+
+
 SEED_RUN = r"""
 import sys, json
 sys.path[:0] = [{wt!r} + "/blender_addon", {wt!r} + "/blender_scripts", {wt!r} + "/tests"]

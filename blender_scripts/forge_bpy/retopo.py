@@ -1438,17 +1438,18 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
             lopsided = [k for k, _w in split_report if k and not _symmetric_part(full_backup, ids, k)]
             # small one-sided parts with no clean cut (the plan's forge_rebuild): the body is
             # mirrored from the half without them and each is rebuilt after, from the unmirrored
-            # original. When anything else stops the mirror, when both halves hold one (or a
-            # cut's lid lies on the half without them), or when a first try's rebuild failed its
-            # checks, they stop the mirror as before (said in the same row)
+            # original. When anything else stops the mirror, or when a first try's rebuild
+            # failed its checks, they stop the mirror as before (said in the same row). A cut's
+            # lid on the half without them is the side choice's (below): no half is clean, the
+            # body is not mirrored, and the rows say which half holds what - never that the
+            # parts could not be cut off
             rb_names = {k: v for k, v in dict(full_backup.get("forge_rebuild_names") or {}).items() if v}
             if rb_ids is not None and mirror:
                 import numpy as np
                 if not (lopsided or blocked or guard_kept) and refused is None:
                     rb_held = rebuild_sides(full_backup, rb_ids)
                     lids = lid_sides(backup) if split_pieces else {s: [] for s in SIDES}
-                    if clean_side({s: list(lids[s]) + rb_held[s] for s in SIDES}, side) is not None:
-                        rebuild = sorted(int(k) for k in np.unique(rb_ids) if k > 0)
+                    rebuild = sorted(int(k) for k in np.unique(rb_ids) if k > 0)
                 if not rebuild:
                     blocked = ", ".join([str(blocked)] * bool(blocked) + [rb_names[k] for k in sorted(rb_names)])
             if mirror and (lopsided or blocked or guard_kept):
@@ -1499,7 +1500,6 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
                     if rb_held[side]:
                         split_report.append((0, f"not mirrored: {_said_parts(rb_names.get(str(k)) for k in rb_held[side])}"
                                                 f" lies on the {side} half, mirroring would copy it"))
-                    rebuild = []
                     # (one cut crossing the middle off-centre is listed on both halves: told as
                     # such, never as a lid on each half)
                     across = sorted(set(lids["left"]) & set(lids["right"]))
@@ -1507,6 +1507,14 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
                     if only[side]:
                         split_report.append((0, f"not mirrored: the cut for {said(only[side])} sits to one side "
                                                 f"of the middle, mirroring would copy it to the other side"))
+                    o = OTHER[side]
+                    if use is None and rebuild and (rb_held[side] or rb_held[o]):
+                        # a part to rebuild on one half, a cut's lid on the other: the other half
+                        # is not clean either, said for it too (what it holds, cut or part)
+                        what = [f"the cut for {said(lids[o])}"] * bool(lids[o]) + \
+                            [_said_parts(rb_names.get(str(k)) for k in rb_held[o])] * bool(rb_held[o])
+                        split_report.append((0, f"not mirrored from the {o} either: {' and '.join(what)} lies on it"))
+                    rebuild = []
                     if across:
                         split_report.append((0, f"not mirrored: the cut for {said(across)} crosses the middle "
                                                 f"off-centre, mirroring from either side would copy part of it"))
