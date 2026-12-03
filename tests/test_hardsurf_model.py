@@ -250,6 +250,12 @@ def test_a4_vehicle_step4_goes_through_hard_surface(addon):
     rows = [t for _icon, t in L._retopo_rows(rep)]
     assert rows and all(len(r) <= 44 for r in rows), rows
     assert any("Triangles:" in r for r in rows) and any("Hard surface" in r for r in rows), rows
+    from test_stage_late import _Layout
+    lay = _Layout()
+    L._draw_retopo(lay, st)                                # the Step 4 box as the panel draws it
+    assert "Player gets in: no" in lay.labels and "Both sides kept (no mirror)" in lay.labels, lay.labels
+    assert all(len(t) <= 44 for t in lay.labels), lay.labels
+    assert lay.pressable("Undo retopology") == [True]
 
     assert bpy.ops.forge.step(action="retopo_undo") == {"FINISHED"}
     assert S.lows() == [] and not car.hide_get() and st.retopo == "todo"
