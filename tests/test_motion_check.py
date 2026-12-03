@@ -719,6 +719,38 @@ def test_faces_inside_another_shell_are_found_by_shells_not_names():
     assert len(plugged) == 2
 
 
+def test_a_sunk_root_that_lifts_off_the_body_is_seen_as_an_opening():
+    """Step 8's opening check for a part kept as its own piece, its root sunk in the body: from
+    8 views round the body, none of the faces hidden at rest (the sunk root, the body's lid
+    under it) is seen while the part stays sunk - at rest, or turned a little - and they are
+    once the part lifts off the body. The same at any scale."""
+    import bmesh
+    from mathutils import Matrix
+    from forge_bpy import motion_check as M
+    for scale in (0.01, 1.0, 100.0):
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=5, use_grid_fill=True)
+        bmesh.ops.create_cube(bm, size=0.3, matrix=Matrix.Translation((0.5, 0, 0)))   # half sunk
+        bmesh.ops.triangulate(bm, faces=bm.faces)
+        bm.verts.ensure_lookup_table()
+        rest = np.array([v.co[:] for v in bm.verts]) * scale
+        tris = np.array([[v.index for v in f.verts] for f in bm.faces])
+        bm.free()
+        hid, shell, _plugged = M.hidden_faces(rest, tris)
+        part = np.unique(tris[shell != shell[0]])
+        assert hid.any()
+        seen, views = M.openings(rest, tris, hid)
+        assert not seen.any()                                                  # sunk: nothing shows
+        posed = rest.copy()
+        posed[part, 1] += 0.02 * scale                                         # a small slide: still sunk
+        assert not M.openings(posed, tris, hid)[0].any()
+        posed = rest.copy()
+        posed[part, 0] += 0.4 * scale                                          # lifted off the body
+        seen, views = M.openings(posed, tris, hid)
+        assert seen.any() and views.max() >= 1 and not seen[~hid].any(), (scale, int(seen.sum()))
+
+
 def test_the_hidden_root_of_a_separate_part_is_told_as_such_never_as_a_touch():
     """A bull whose tail Step 4 kept as its own piece, its root plugged into the body: when the
     tail swings, the plug comes out through the back. That is the part's hidden root (Step 4's
