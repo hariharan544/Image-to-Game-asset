@@ -7,6 +7,7 @@ This file merges four books by topic, for Forge's mobile assets (GTA-like open w
 - **E**: Topology Basics (Elementza).
 - **C**: Mastering Topology and Hard Surface Modeling (ThomasColin3D).
 - **PP**: Pushing Points Topology Workbook Vol 1-2 (William Vaughan).
+- **SC**: Squeaky Clean Topology in Blender (M. Stepping, 2022), section 15.
 
 **Citations:** [E-T3 p.1], [C-T7 p.13], [PP-WA01 V1 p.10].
 - "V1 p.N" is a Vol 1 file page (printed N-5); "V2 p.N" is a Vol 2 printed page.
@@ -1067,3 +1068,92 @@ These are the figures in words, by body area. Counts are approximate cage (SubD)
 | 14.16 | Support loops: all books [E-T7 p.3], [C-T36 p.6], [PP-V22 V1 p.86], [PP-PPE16 V1 p.120], [PP-PPE15 V1 p.124], [PP-W2a-15 V2 p.5]; chamfer [C-T26 p.19] | None; one chamfer row on hero hard surface | No runtime SubD |
 | 14.17 | Hero LOD0: subdivide [PP-WA18 V1 p.15], [PP-PPE6 V2 p.51]; never [PP-W2a-15 V2 p.5] | Offline heroes only, applied | Shares loops at 4:1 |
 | 14.18 | Tolerances: twins 1e-3 [PP-W2a-11 V2 p.7] vs 0.01 [PP-PPE3 V2 p.49]; eye pole 2° vs 5°; edge CV 0.3 [E-T4 p.2] / 0.35 [C-T6 p.12], [E-T11 p.5] / 0.25 [C-T16 p.72]; corners 30-150° [C-T12 p.32]; normals [E-T14 p.3] | Stricter value on export; CVs by scope | Forge places these itself |
+
+## 15. Fifth book: Squeaky Clean Topology in Blender (M. Stepping, 2022)
+
+Cited as [SC-n]. Read in full on 2026-12-03. Most of it confirms the rules above; what it adds
+or sharpens is listed here.
+
+### 15.1 Three geometric rules, checked by walking loops [SC-1]
+- Rule: every edge loop ends at an open border or closes on itself; a loop never crosses
+  itself; a loop never spirals (goes round a tube and comes back one row off). A spiral comes
+  from a face-count mismatch and is fixed by shifting faces where the mismatch starts.
+- Mobile game: Applies. Spirals ruin limb bending, bevels and UVs.
+- Forge applies it: Find problems walks every loop from every quad edge (the book's loop-cut
+  test) and reports spirals and self-crossings by place.
+- Check: a loop walked round a limb returns to its start vertex after one turn; loops
+  revisiting a face = 0; spirals = 0.
+
+### 15.2 A pole marks where two grids meet; at most five edges [SC-2]
+- Rule: every pole sits at a corner where two grids join; never more than five edges.
+  Confirms 4.x. Find a model's grids by finding its poles.
+- Check: valence above 5 = 0 (deforming), as in section 4.
+
+### 15.3 Deformation rule 1: edges follow the bend axis [SC-3]
+- Rule: ring edges lie along the axis of deformation (rings round a limb sit across the
+  bone). Confirms the joint rules of section 7.
+- Check: as section 7 (ring plane against the bone axis).
+
+### 15.4 Hinge joints: more geometry on the stretched side [SC-4]
+- Rule: on an elbow or knee the outside of the bend stretches and the inside crease
+  compresses, while the sides barely change. Put the small faces on the outside, the large
+  faces in the crease, and the transition on the sides: about half way round the limb, with at
+  least one row of faces above and below the crease loop. Adding loops evenly only crowds the
+  crease.
+- Mobile game: Applies with changes: the same face count, redistributed (no extra budget).
+- Forge applies it: joint bands (design IA8) grade ring spacing round a hinge from the bend
+  direction the brief and markers give.
+- Check: on a hinge joint, mean edge length along the limb on the stretch side <= 0.75 x the
+  crease side (proposed); Step 8 strain at the peak pose no worse than an even layout.
+
+### 15.5 Deformation rule 2: twist runs along the edge flow; enough loops [SC-5]
+- Rule: the twist axis lies along the loops running down a limb; too few loops between the
+  fixed and turning ends gives candy-wrappering, fixed by more loops and by spreading the
+  twist across them (forearm, upper arm, neck).
+- Check: loops between wrist and elbow >= the twist ring count of section 7 (proposed);
+  Step 8 twist test without collapse.
+
+### 15.6 Deformation rule 3: one row of faces between a pole and a bend [SC-6]
+- Rule: always at least one row of faces between a pole and an area of deformation; move
+  the armpit and hip poles away from the joint (a 5-edge pole has no edges lined up and
+  cannot bend cleanly in more than one direction).
+- Check: poles inside a joint band or within one face row of its crease loop = 0.
+
+### 15.7 Cloth: even, near-square quads, enough of them [SC-7]
+- Rule: cloth and soft bodies need evenly sized, close to square quads, enough for the detail,
+  and the three deformation rules. Confirms section 3.
+
+### 15.8 UVs as a topology test [SC-8]
+- Rule: seams go on corners, creases or grid joins; where a grid join has no crease, move the
+  seam to the nearest crease or joint. If an unwrap still warps with good seams, a topology
+  rule was broken earlier. Texel density is controlled by island scale.
+- Forge applies it: UV stretch after Step 5 feeds back to Find problems as a topology finding
+  at that place.
+- Check: islands with stretch above the Step 5 limit report the topology rule they break.
+
+### 15.9 Start where the detail is [SC-9]
+- Rule: retopology starts at the areas of detail and connects outward: on a head the eyes,
+  nose and mouth (loops round every hole first), then the face, then the rest; on a body the
+  hand, then the shoulder, then the hip, then the joins. Confirms section 12.
+
+### 15.10 Hard-surface normals: smooth by angle plus marked sharp edges [SC-10]
+- Rule: shade smooth by angle and mark sharp every edge that must stay crisp but falls under
+  the angle. Confirms section 9 and E-T2.
+
+### 15.11 Cutting triangles without hurting shape or bending [SC-11]
+- Rule: after a clean quad mesh exists, remove faces that do not add to the shape: merge
+  edge loops (vertex slide) in flat areas between the detailed ones. On a deforming mesh,
+  leave detail areas and deforming areas alone and merge loops where little bends (side and
+  back of the head, back, the front of the neck from chin to chest). Put the triangles a merge
+  leaves away from bends (above the brow, before the wrist and the shoulder). Never make a
+  pole with more than five edges. On arms and legs never remove loops that go round the limb
+  (they carry the twist and the bend); merge every other pair of loops running along it
+  instead. Stop when the saving no longer justifies the work (the book's character went from
+  11,976 to 10,240 triangles, 14.5%, with no visible change).
+- Mobile game: Applies: this is the rule for reaching a tier budget and for LODs.
+- Forge applies it: a loop-merge reducer after Step 4 and for LODs: merges loops in
+  low-bend, low-detail zones (from the brief, joint bands and the face map), places the merge
+  triangles outside bands, keeps every ring round a limb, refuses a merge that makes a pole
+  above five edges or moves the shape beyond tolerance.
+- Check: rings round each limb unchanged in count; poles above 5 = 0; merge triangles inside
+  joint bands or face rings = 0; shape distance to the original within Step 4's tolerance.
