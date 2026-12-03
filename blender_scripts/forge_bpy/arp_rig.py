@@ -619,6 +619,31 @@ def piece_root(co, edges, piece, faces) -> tuple:
     return use, rad
 
 
+def sunk_zone(co, piece, faces):
+    """The points of a part kept as its own piece that lie inside the body (its sunk root):
+    (how deep each lies under the body's nearest face, as a share of the deepest one - 0 at the
+    skin and outside, 1 at the bottom; the body point nearest each, -1 elsewhere). `faces`: the
+    body's triangles."""
+    import numpy as np
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    depth = np.zeros(len(co))
+    near = np.full(len(co), -1, np.int64)
+    pts = np.flatnonzero(piece)
+    if not len(pts) or not len(faces):
+        return depth, near
+    tree = BVHTree.FromPolygons([Vector(c) for c in co], [tuple(map(int, t)) for t in faces])
+    for i in pts.tolist():
+        hit = tree.find_nearest(Vector(co[i]))
+        if hit[0] is not None and float((Vector(co[i]) - hit[0]).dot(hit[1])) < 0.0:
+            t = faces[hit[2]]
+            depth[i] = hit[3]
+            near[i] = int(t[np.argmin(np.linalg.norm(co[t] - co[i], axis=1))])
+    if depth.max() > 0:
+        depth /= depth.max()
+    return depth, near
+
+
 def _space_distance(co, src, dst, rmax: float):
     """Distance in space from the points `src` to each point of `dst` (bool), inf past rmax."""
     import numpy as np
@@ -733,12 +758,25 @@ def settle_appendages(obj, rig, rings: int = ROOT_RINGS) -> dict:
         W[:, cols] -= moved
         W[:, pj] += moved.sum(axis=1)
         changed |= set(cols) | {pj}
+        sunk = None
+        if piece is not None:
+            # its sunk root (the part's points inside the body) moves with the body round it:
+            # from the skin down it takes on the weights of the nearest body point, all of
+            # them at the bottom, so a swing bends it under the skin instead of levering it out
+            # (a step at the skin itself would tear the faces crossing it)
+            t, near = sunk_zone(co, piece, body_f)
+            sunk = t > 0
+            if sunk.any():
+                old_rows = W[sunk].copy()
+                W[sunk] = (1.0 - t[sunk, None]) * W[sunk] + t[sunk, None] * W[near[sunk]]
+                changed |= set(np.flatnonzero(np.abs(W[sunk] - old_rows).max(axis=0) > 0).tolist())
         out[app] = {"chain": chain, "parent": parent, "root_share": round(share, 2), "root_owner": owner,
                     "fade_mm": round(width * 1000.0, 1),
                     "root_ok": share >= ROOT_SHARE_WARN, "moved_points": int((drag > 0.01).sum()),
                     "moved_max": round(float(drag.max()), 2)}
         if piece is not None:
             out[app]["own_piece"] = True
+            out[app]["sunk_points"] = int(sunk.sum()) if sunk is not None else 0
         if tot.sum() <= 0:                          # no body skin round the root to read
             out[app]["root_ok"] = None
     if changed:

@@ -118,11 +118,16 @@ def coords(me) -> np.ndarray:
     return co.reshape(-1, 3).astype(np.float64)
 
 
+BULL_RUMP = 0.27                             # bull()'s rump (belly ball): its half-width along X
+
+
 def bull(voxel: float = 0.008, tail_side: float = 0.30, leg_x: float = 0.15, leg_r: float = 0.075,
-         ear_z: float = 0.76, tail_r: float = 0.022):
+         ear_z: float = 0.76, tail_r: float = 0.022, tail_root_dx: float = 0.0):
     """A round cartoon bull (fat belly, big neckless head with a muzzle, short legs, T-pose arms
     with hand balls, horns going sideways then up, flat ears under them, thin tail with a tuft
-    curling to +X by tail_side; tail_r: the tail's radius at its root)."""
+    curling to +X by tail_side; tail_r: the tail's radius at its root; tail_root_dx: the whole
+    tail moved that far along +X, its root off the middle line - the director's bull, whose tail
+    sits on one side; a quarter of BULL_RUMP puts its cut wholly on that side)."""
     import bmesh
     from mathutils import Matrix, Vector
     bpy.ops.wm.read_homefile(use_empty=True)
@@ -143,7 +148,7 @@ def bull(voxel: float = 0.008, tail_side: float = 0.30, leg_x: float = 0.15, leg
         for (a, b), (r1, r2) in zip(zip(pts, pts[1:]), zip(radii, radii[1:])):
             tube(a, b, r1, r2)
             ball(b, r2)
-    ball((0, 0, 0.42), 0.27, (1.0, 0.95, 1.05))
+    ball((0, 0, 0.42), BULL_RUMP, (1.0, 0.95, 1.05))
     ball((0, -0.02, 0.74), 0.17, (1.05, 1.0, 0.95))
     ball((0, -0.17, 0.70), 0.09, (1.1, 0.8, 0.7))
     for x in (1, -1):
@@ -156,11 +161,11 @@ def bull(voxel: float = 0.008, tail_side: float = 0.30, leg_x: float = 0.15, leg
         m = Matrix.Translation((0.24 * x, 0.0, ear_z)) @ Matrix.Rotation(-0.25 * x, 4, "Y") @ \
             Matrix.Diagonal((0.09, 0.012, 0.04, 1))
         bmesh.ops.create_uvsphere(bm, u_segments=16, v_segments=12, radius=1.0, matrix=m)
-    s = tail_side
+    s, dx = tail_side, tail_root_dx
     k = tail_r / 0.022
-    path([(0, 0.24, 0.30), (0.02, 0.33, 0.20), (s * 0.4, 0.37, 0.11), (s, 0.36, 0.09)],
+    path([(dx, 0.24, 0.30), (0.02 + dx, 0.33, 0.20), (s * 0.4 + dx, 0.37, 0.11), (s + dx, 0.36, 0.09)],
          [0.022 * k, 0.018 * k, 0.016 * k, 0.016 * k])
-    ball((s + 0.05, 0.36, 0.11), 0.05, (1.3, 0.8, 0.9))
+    ball((s + 0.05 + dx, 0.36, 0.11), 0.05, (1.3, 0.8, 0.9))
     me = bpy.data.meshes.new("b")
     bm.to_mesh(me)
     bm.free()

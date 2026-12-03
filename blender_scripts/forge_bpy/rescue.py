@@ -1258,6 +1258,23 @@ JOINT_ROOM = 1                 # rings of faces each side gives up so the bridge
 JOINT_CUTS = 1                 # rings put back across the bridge (tried first; then none)
 # the joints tried in turn: (rings put back, the middle ring seated on the fold)
 JOINT_TRIES = ((JOINT_CUTS, True), (JOINT_CUTS, False), (0, False))
+# the weld ladder, each rung a transaction on copies (the body is written only by a rung that
+# passes every joint check), as (rings of faces the body gives up, rings the part gives up, how
+# the two loops are joined): W1 at the planned root ring, the loops evened by splitting edges;
+# W2 with the root re-cut one body ring further out - the same room for the bridge, all of it
+# now on the body, the part keeping its ring where it meets the skin (measured on the bull: the
+# part's own first ring sits on the steep fold at its root, and taking it off moved the part's
+# loop up the tail, where the bridge crossed the fold) - joined by the row-join rule (P3.6:
+# insets on the smaller loop, all quads) and kept only when it passes P3.6's check
+WELD_RUNGS = ((JOINT_ROOM, JOINT_ROOM, "even"), (JOINT_ROOM + 1, JOINT_ROOM - 1, "rows"))
+ROW_RATIO = 1.5                # P3.6: loops whose counts differ by more than 1.5x are not joined in one row
+POLE_GAP = 3                   # P3.6: the poles of a row join stand at least 3 edges apart
+INSET_SHARE = 0.35             # an inset's width: this share of the loop edges it starts from
+# a part not joined is kept as its own shell, its root sunk in the body (W3) when the shell
+# reaches at least this many of the body's quad edges inside the skin and its plug stays hidden
+# (at most PLUG_SHOWS of it outside the body); otherwise W4: a decision for the director
+SUNK_RINGS = 1.0
+PLUG_OUT_EDGE = 0.25           # a plug point farther outside the body than this x its quad edge shows
 JOINT_RELAX = (4, 8, 16)       # relax + lay-on-the-original rounds for the joint band (checked after each)
 MIN_JOINT_ANGLE = 5.0          # degrees: a smaller corner is a needle that shades and skins badly
 JOINT_FIT = 0.1                # joint faces may stand off the original by this much of the part's radius
@@ -1461,6 +1478,148 @@ def _even_loops(bm, lay) -> set:
     return grown
 
 
+def _loop_order(edges) -> list:
+    """The edges of one simple closed loop in walking order, from the first edge given (callers
+    pass them in mesh order), on along its second vertex."""
+    at: dict = {}
+    for e in edges:
+        for v in e.verts:
+            at.setdefault(v, []).append(e)
+    out, e, v = [edges[0]], edges[0], edges[0].verts[1]
+    while len(out) < len(edges):
+        nxt = [x for x in at.get(v, []) if x is not e]
+        if len(nxt) != 1 or nxt[0] is edges[0]:
+            break
+        e = nxt[0]
+        v = e.other_vert(v)
+        out.append(e)
+    return out
+
+
+def _row_join(bm, lay) -> tuple:
+    """P3.6, join rows with different counts: on the side of the smaller loop, inset groups of
+    the faces along it and delete the insets' front faces - each group gives the loop two more
+    edges and makes a 3/5 pole pair at each of its ends - until both loops have as many edges,
+    so the bridge is one ring of quads. The groups are spread evenly round the loop, each at
+    least POLE_GAP edges long and POLE_GAP edges from the next. Returns (why it cannot join, or
+    None; the faces it made). Not joined: loops more than ROW_RATIO apart in count, an odd
+    difference (a quad ring needs an even one: P3.6's hidden vertex goes elsewhere, not in the
+    joint), or groups that would crowd their poles."""
+    loops = {m: _in_order(bm, [e for e in bm.edges if e[lay] == m]) for m in (1, 2)}
+    short = 1 if len(loops[1]) < len(loops[2]) else 2
+    m_, b_ = len(loops[short]), len(loops[3 - short])
+    if m_ < 3 or b_ > ROW_RATIO * m_:
+        return "rows differ", set()
+    d = b_ - m_
+    if d == 0:
+        return None, set()
+    if d % 2:
+        return "odd count", set()
+    order = _loop_order(loops[short])
+    if len(order) != m_ or any(len(e.link_faces) != 1 for e in order):
+        return "openings", set()
+    # the faces along the loop, in its order, each with its edges on the loop (a corner face
+    # holds two): a group is a run of whole faces, its front all their loop edges
+    along: list = []
+    for e in order:
+        f = e.link_faces[0]
+        if along and along[-1][0] is f:
+            along[-1][1].append(e)
+        elif len(along) > 1 and along[0][0] is f and e is order[-1]:
+            along[0][1].append(e)
+        else:
+            along.append((f, [e]))
+    if len({id(f) for f, _es in along}) != len(along):
+        return "rows differ", set()                 # (a face on the loop twice)
+    g = d // 2
+    n = len(along)
+    step = n / g
+    k = int(step // 2)
+    if k < POLE_GAP or step - k < POLE_GAP:
+        return "rows differ", set()
+    # the pattern turned round the loop so its poles (each run's two ends) stand farthest from
+    # the loop's own irregular points (on other than 3 edges: a pole once bridged); the first
+    # such turn in loop order
+    at = {e: i for i, e in enumerate(order)}
+    lv = [next(v for v in e.verts if v in order[i - 1].verts) for i, e in enumerate(order)]   # (each edge's first point)
+    pos = [at[es[0]] for _f, es in along]           # (where each face's run along the loop starts)
+    odd = [i for i, v in enumerate(lv) if len(v.link_edges) != 3]
+
+    def clear(t0: int) -> int:
+        """How far, in loop edges, the poles of the pattern turned by t0 faces stand from the
+        nearest irregular loop point."""
+        if not odd:
+            return m_
+        ends = [pos[(t0 + int(round(j * step)) + c) % n] for j in range(g) for c in (0, k)]
+        return min(min(abs(x - o), m_ - abs(x - o)) for x in ends for o in odd)
+    turn = max(range(n), key=lambda t0: (clear(t0), -t0))
+    groups, used = [], set()
+    for j in range(g):
+        run = [along[(turn + int(round(j * step)) + i) % n] for i in range(k)]
+        es = [e for _f, fes in run for e in fes]
+        fs = [f for f, _fes in run]
+        # (and every face round the run's inner loop points - a fan touching the loop at one
+        # point only: left out, the inset would go round it and the loop would gain more)
+        inner = [v for a, b in zip(es, es[1:]) for v in a.verts if v in b.verts]
+        fs += [f for f in _in_order(bm, {f for v in inner for f in v.link_faces}) if f not in fs]
+        if used & set(fs):
+            return "rows differ", set()             # (groups would meet)
+        used |= set(fs)
+        groups.append((es, fs))
+    made: set = set()
+    for es, fs in groups:
+        width = INSET_SHARE * float(np.median([e.calc_length() for e in es]))
+        front_old = set(es)
+        try:
+            res = bmesh.ops.inset_region(bm, faces=fs, use_boundary=True, use_even_offset=True,
+                                         thickness=width, depth=0.0)
+        except (RuntimeError, ValueError) as ex:
+            return f"inset: {str(ex)[:40]}", set()
+        new = [f for f in res.get("faces", []) if f.is_valid]
+        front = [f for f in new if any(e in front_old for e in f.edges)]
+        bmesh.ops.delete(bm, geom=front, context="FACES")
+        keep = [f for f in new + fs if f.is_valid]
+        made.update(keep)
+        for f in keep:                              # (the loop now runs round the inset)
+            for e in f.edges:
+                if e.is_boundary and not e[lay]:
+                    e[lay] = short
+    now = [e for e in bm.edges if e[lay] == short]
+    if len(now) != b_ or not _one_loop(now):
+        return "openings", set()
+    return None, made
+
+
+def _rows_faults(bm, faces) -> str | None:
+    """P3.6's check of a row join: no triangles (nor n-gons) in the joint, and its poles (inner
+    points not on 4 edges; a 3/5 pair side by side is one) at least POLE_GAP edges apart."""
+    faces = [f for f in faces if f.is_valid]
+    if any(len(f.verts) != 4 for f in faces):
+        return "triangles"
+    poles = _in_order(bm, {v for f in faces for v in f.verts if not v.is_boundary and len(v.link_edges) != 4})
+    pole_set = set(poles)
+    unit: dict = {}                                 # pole -> the first pole of its unit
+    for p in poles:
+        if p in unit:
+            continue
+        unit[p], stack = p, [p]
+        while stack:
+            v = stack.pop()
+            for e in v.link_edges:
+                w = e.other_vert(v)
+                if w in pole_set and w not in unit:
+                    unit[w] = p
+                    stack.append(w)
+    for p in poles:
+        seen, ring = {p}, [p]
+        for _ in range(POLE_GAP - 1):
+            ring = [w for w in (e.other_vert(v) for v in ring for e in v.link_edges) if w not in seen]
+            seen.update(ring)
+            if any(w in unit and unit[w] is not unit[p] for w in ring):
+                return "poles too close"
+    return None
+
+
 def _seat_on_fold(mids, rim_b, rim_p, t_full) -> int:
     """Put the ring across the middle of the joint ON the fold of the original between the
     body and the part: for each middle vertex, the point of the original that lies deepest
@@ -1555,15 +1714,24 @@ def _joint_faults(bm, band: set, t_full, before: int, rad: float = 0.0):
     return None
 
 
-def _bridge(bm, t_full, before: int, cuts: int, rad: float = 0.0, seat: bool = True):
+def _bridge(bm, t_full, before: int, cuts: int, rad: float = 0.0, seat: bool = True, join: str = "even"):
     """Bridge the two marked cut loops of `bm` (as many edges on both: a ring of quads), put
     `cuts` rings back across the bridge (the room given up for it: the joint keeps about the
     body's quad size and follows the fillet), relax the band and lay it on the ORIGINAL
     surface, which has the real fillet, the middle ring seated on the fold - relaxing further
-    only while the one fault left is a needle corner or a face off the original. Returns why
-    the joint is not acceptable, or None."""
+    only while the one fault left is a needle corner or a face off the original. The loops get
+    as many edges by splitting the shorter one's edges ('even'), or by P3.6's row join
+    ('rows': insets on the smaller side, then its check too). Returns why the joint is not
+    acceptable, or None."""
     lay = bm.edges.layers.int.get(OPEN_LAYER)
-    grown = _even_loops(bm, lay)
+    made: set = set()
+    if join == "rows":
+        why, made = _row_join(bm, lay)
+        if why:
+            return why
+        grown: set = set()
+    else:
+        grown = _even_loops(bm, lay)
     rim = [e for e in bm.edges if e[lay]]
     mids: list = []
     try:
@@ -1617,6 +1785,8 @@ def _bridge(bm, t_full, before: int, cuts: int, rad: float = 0.0, seat: bool = T
         why = _joint_faults(bm, band, t_full, before, rad)
         if why not in ("thin faces", "off the surface"):
             break
+    if why is None and join == "rows":
+        why = _rows_faults(bm, list(joint) + _in_order(bm, [f for f in made if f.is_valid]))
     # the band was laid on the uncut original: that is the surface its points were fitted to
     # (forge_fit_src). Written here, not left to the copy: subdivide_edges gives new points a
     # neighbour's value, which would call the band body or part
@@ -1629,10 +1799,13 @@ def _bridge(bm, t_full, before: int, cuts: int, rad: float = 0.0, seat: bool = T
     return why
 
 
-def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None):
+def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None, room: int = JOINT_ROOM,
+          part_room: int = JOINT_ROOM, join: str = "even"):
     """The weld itself, on bmesh copies: (reason or None, [body loop, part loop]). The target
     mesh is written only when the joint passed every check. `trees` keeps the capped body's
-    tree for the next part (built once per body)."""
+    tree for the next part (built once per body). `room`, `part_room`: rings of faces the body
+    and the part give up round the root for the bridge; `join`: how the loops are joined
+    (WELD_RUNGS)."""
     from mathutils import Vector
     pl = list(src_me["forge_plug"]) if "forge_plug" in src_me else []
     if len(pl) < 7:
@@ -1661,8 +1834,9 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None)
         kill_p = _inside_from(bp, trees["cap"], root - out * 1.2 * rad, root, reach, eps)
         if not kill_b or not kill_p:
             return "no overlap", [0, 0]
-        for _ in range(JOINT_ROOM):     # room for the bridge: one more ring of faces on each side
+        for _ in range(room):           # room for the bridge: rings of faces on the body side...
             kill_b |= {g for f in kill_b for v in f.verts for g in v.link_faces}
+        for _ in range(part_room):      # ... and on the part's
             kill_p |= {g for f in kill_p for v in f.verts for g in v.link_faces}
         lb, why = _open_cut(bb, kill_b, root, 1.5 * reach)
         if why:
@@ -1691,7 +1865,7 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None)
         for cuts, seat in JOINT_TRIES:                  # the finer joint first
             work = bb.copy()
             try:
-                why = _bridge(work, t_full, before, cuts, rad, seat)
+                why = _bridge(work, t_full, before, cuts, rad, seat, join)
                 if why is None:
                     work.edges.layers.int.remove(work.edges.layers.int.get(OPEN_LAYER))
                     work.to_mesh(target.data)
@@ -1703,6 +1877,9 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None)
     finally:
         bb.free()
         bp.free()
+
+
+NO_JOINT = ("no plug", "no overlap", "inside")          # nothing to weld: the part does not reach into the body
 
 
 def weld(target, piece_obj, src_me, cap_me, full_me, info: dict | None = None, trees: dict | None = None) -> str:
@@ -1721,20 +1898,78 @@ def weld(target, piece_obj, src_me, cap_me, full_me, info: dict | None = None, t
         info = {}
     seal(piece_obj.data)
     tidy(piece_obj.data)                 # a clean piece: nothing stacked, nothing open
-    try:
-        why, loops = _weld(target, piece_obj, src_me, cap_me, full_me, trees)
-    except (RuntimeError, ValueError) as ex:            # (bmesh refused something: never half a weld)
-        why, loops = "error", []
-        info["error"] = str(ex)[:120]
-    info["loops"] = loops
+    first = None
+    for rung, (room, part_room, join) in enumerate(WELD_RUNGS, 1):
+        try:
+            why, loops = _weld(target, piece_obj, src_me, cap_me, full_me, trees, room, part_room, join)
+        except (RuntimeError, ValueError) as ex:        # (bmesh refused something: never half a weld)
+            why, loops = "error", []
+            info.setdefault("error", str(ex)[:120])
+        if first is None:
+            first = (why, loops)
+        if why is None or why in NO_JOINT:
+            break                                       # (welded; or nothing to weld at any ring)
+        info.setdefault("tried", []).append(f"W{rung}: {why}")
+    info["loops"] = loops if why is None else first[1]
     if why is None:
         info["joint"] = "welded"
+        info["rung"] = f"W{rung}"
         pl = list(src_me["forge_plug"])
         from mathutils import Vector
         folds = _folds_near(target.data, Vector(pl[0:3]), 2.5 * float(pl[6]))
         if folds:
             info["folds_near"] = folds
         return "welded"
+    why = first[0]                                      # (the planned root's reason is the one told)
+    if why not in NO_JOINT and "forge_plug" in src_me:
+        # its own shell inside the same mesh: a sunk-root shell when it reaches deep enough into
+        # the body and its plug stays hidden (W3), else not joined - the director decides (W4)
+        pl = list(src_me["forge_plug"])
+        sunk, shows = sunk_root(target, piece_obj, pl)
+        info["sunk"] = round(sunk, 2)
+        info["rung"] = "W3" if sunk >= SUNK_RINGS and shows <= PLUG_SHOWS else "W4"
+        if shows > PLUG_SHOWS:
+            info["plug_out"] = round(shows, 3)
     attach(target, piece_obj)
     info["joint"] = f"attached: {why}"
     return info["joint"]
+
+
+def sunk_root(target, piece_obj, plug) -> tuple:
+    """How a part kept as its own shell sits in the body round its root: (how deep its shell
+    reaches inside the body, in the body's quad edges there; the share of its plug - its points
+    fitted to nothing, density.FIT_NONE - that lies outside the body). Read on the body as it
+    is now (the mirrored skin when the part's half was dropped), by ray parity, within 4 of
+    the part's radii of its root (a tuft resting on a leg is not its root)."""
+    from mathutils import Vector
+    from .density import FIT_NONE, read_fit_src
+    root, rad = Vector(plug[0:3]), float(plug[6])
+    reach = 4.0 * rad
+    me = target.data
+    tmp = piece_obj.data.copy()
+    try:
+        tmp.transform(target.matrix_world.inverted() @ piece_obj.matrix_world)
+        co = np.empty(len(tmp.vertices) * 3, np.float64)
+        tmp.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        fit = read_fit_src(tmp)
+    finally:
+        bpy.data.meshes.remove(tmp)
+    near = np.flatnonzero(np.linalg.norm(co - np.array(root[:]), axis=1) < reach)
+    if not len(near) or not len(me.polygons):
+        return 0.0, 1.0
+    tree = _tree_of(me)
+    eps = 1e-6 * max(rad, 1e-3)
+    depth = np.zeros(len(near))                  # signed: above 0 inside the body
+    for j, i in enumerate(near.tolist()):
+        p = Vector(co[i])
+        hit = tree.find_nearest(p)
+        d = hit[3] if hit[0] is not None else 0.0
+        depth[j] = d if _parity_inside(tree, p, eps) else -d
+    from .retopo import _local_edge
+    edge = _local_edge(me, plug) or rad
+    plugged = (fit[near] == FIT_NONE) if fit is not None and len(fit) == len(co) else np.zeros(len(near), bool)
+    # (a plug point within PLUG_OUT_EDGE of the body's quad edge outside it lies in the body's
+    # own chord error, part of the skin to the eye; farther out it is a collar that shows)
+    shows = float((plugged & (depth < -PLUG_OUT_EDGE * edge)).sum()) / max(int(plugged.sum()), 1)
+    return float(max(depth.max(), 0.0)) / max(edge, 1e-12), shows

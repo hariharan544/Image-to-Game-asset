@@ -285,7 +285,7 @@ def test_a_part_kept_as_its_own_piece_is_measured_from_where_it_enters_the_body(
     Read by connectivity, not by name."""
     import arp_like
     import bodies
-    from forge_bpy import parts, rescue
+    from forge_bpy import arp_rig, parts, rescue
     bpy.ops.wm.read_homefile(use_empty=True)
     ob = bodies.bull(voxel=0.012)
     cap = ob.data.copy()
@@ -299,10 +299,27 @@ def test_a_part_kept_as_its_own_piece_is_measured_from_where_it_enters_the_body(
     bpy.data.objects.remove(ob)
     bpy.context.view_layer.update()
     target["forge_role"], target["forge_part"], target["forge_kind"] = "low", "Body", "body"
-    _arm, _J, _apps, rep = arp_like.build(target)
+    arm, _J, _apps, rep = arp_like.build(target)
     a = rep["appendages"]["tail"]
     assert a.get("own_piece") and a["root_ok"] and a["root_owner"] == a["parent"] == "spine_01.x", a
     assert 25.0 < a["fade_mm"] < 70.0 and a["moved_max"] < 0.95, a           # (welded: 41 mm, 0.68)
+    # its sunk root moves with the body round it (after the hand-off): from the skin down it takes
+    # on the body's weights, all of them at the bottom (a swing bends it under the skin)
+    from forge_bpy.skin import weight_matrix
+    me = target.data
+    co = np.array([v.co[:] for v in me.vertices])
+    E = np.array([e.vertices[:] for e in me.edges])
+    reg = np.zeros(len(co), bool)
+    me.attributes["forge_app_tail"].data.foreach_get("value", reg)
+    piece = arp_rig.own_piece(E, reg, len(co))
+    me.calc_loop_triangles()
+    tris = np.array([t.vertices[:] for t in me.loop_triangles])
+    t, near = arp_rig.sunk_zone(co, piece, tris[~piece[tris].any(axis=1)])
+    assert a["sunk_points"] == int((t > 0).sum()) > 0, a
+    names, W = weight_matrix(target, {b.name for b in arm.data.bones if b.use_deform})
+    deep = int(np.argmax(t))
+    assert np.allclose(W[deep], W[near[deep]], atol=1e-4), (W[deep].max(), W[near[deep]].max())
+    assert np.allclose(W.sum(axis=1)[piece], 1.0, atol=1e-4)                 # nothing renormalised away
     L = importlib.import_module("forge_send.stages_late")
     text = " ".join(t for _i, t in L._chain_rows({"appendages": {"tail": a}}))
     assert "tail hangs from spine 01" in text and "tear" not in text, text

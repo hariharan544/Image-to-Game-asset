@@ -559,6 +559,24 @@ def prepare_maps(detail: float, recompute: bool = False, side: str = "", budget:
     return n
 
 
+def best_side_job(detail: float, budget: int = 0):
+    """Symmetry 'Best' as a job: the parts plan for a mirrored body first (its cuts decide which
+    side holds a cut part's root), then retopo.best_side -> (side, why in plain words)."""
+    body = G.body_of(parts())
+    if body is None:
+        return "left", ""
+    if plan_needed("left"):
+        STATUS["text"] = "finding the extra parts (tail, horns, ears...)"
+        yield 0.1
+        prepare_maps(detail, side="left", budget=budget)
+    STATUS["text"] = "trying the cuts from each side"
+    yield 0.1
+    try:
+        return _mod("retopo").best_side(body.data, budget=int(budget) or None)
+    finally:
+        STATUS["text"] = ""
+
+
 def plan_needed(side: str) -> bool:
     """The parts plan has to be (re)made: no plan yet, or the mirroring choice changed."""
     for p in parts():

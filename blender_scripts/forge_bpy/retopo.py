@@ -183,7 +183,11 @@ def _lids_mirror_onto_skin(me, side: str) -> list:
     the other side, its lid is dropped and the part later joins real skin there. Anywhere else
     the copied lid lands where no part covers it - a dent - and the body's opening no longer
     matches the part's ring. Read from the cut's ring on the capped body (forge_rim, the lid's
-    and the first faces round it): every ring point on the kept side must mirror onto them."""
+    and the first faces round it): every ring point on the kept side must mirror onto them -
+    in space, or as seen along the lid's normal and within the depth the ring itself spans.
+    (The lid is a flat chord across a curved root: the skin's mirror image passes above or
+    below it by as much as the ring bends, while still landing on it - a cut that crosses the
+    middle a little off-centre, mirrored from the side holding less of it.)"""
     import numpy as np
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
@@ -214,12 +218,134 @@ def _lids_mirror_onto_skin(me, side: str) -> list:
             tree = BVHTree.FromPolygons([Vector(c) for c in co], faces)
             far = [tree.find_nearest(Vector((-x, y, z)))[3] for x, y, z in kept]
             far = np.array([np.inf if f is None else f for f in far])
+            if (far > 2.0 * h).any():
+                # seen along the lid's normal (the ring's least-spread axis), within the depth
+                # band the ring spans along it (a part off to the side, its ring facing along
+                # X, mirrors far outside that band: never flattened onto its own lid)
+                c0 = P.mean(axis=0)
+                n = np.linalg.svd(P - c0, full_matrices=False)[2][2]
+                flat = co - np.outer((co - c0) @ n, n)
+                ftree = BVHTree.FromPolygons([Vector(c) for c in flat], faces)
+                m = kept * np.array([-1.0, 1.0, 1.0])
+                dep = (m - c0) @ n
+                band = (P - c0) @ n
+                off = np.maximum(dep - band.max(), band.min() - dep)
+                for j in np.flatnonzero(far > 2.0 * h).tolist():
+                    hit = ftree.find_nearest(Vector(m[j] - dep[j] * n))[3]
+                    if hit is not None and hit <= 2.0 * h and off[j] <= 2.0 * h:
+                        far[j] = 0.0
         else:
             m = kept * np.array([-1.0, 1.0, 1.0])
             far = np.sqrt(((m[:, None, :] - P[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
         if (far > 2.0 * h).any():
             out.append(int(k))
     return out
+
+
+SIDES = ("left", "right")
+OTHER = {"left": "right", "right": "left"}
+
+
+def lid_sides(capped) -> dict:
+    """For each side, the cut-off parts whose lid mirroring from that side would copy onto bare
+    skin ({'left': [k...], 'right': [k...]}, _lids_mirror_onto_skin on the capped body)."""
+    return {s: _lids_mirror_onto_skin(capped, s) for s in SIDES}
+
+
+def clean_side(lids: dict, side: str):
+    """The side to mirror from: the asked one when no cut's lid lies on it; else the other one
+    when no lid lies on that (a tail on the chosen side: its lid is dropped with that half and
+    the tail joins the mirrored skin there - the asked side is a preference); None when both
+    halves carry a lid (cuts on both halves that do not mirror onto each other)."""
+    if not lids.get(side):
+        return side
+    other = OTHER[side]
+    return other if not lids.get(other) else None
+
+
+def cut_lids(me, ids=None) -> dict:
+    """lid_sides of a body BEFORE Step 4: its planned parts (forge_split, or `ids`) cut off a copy
+    in the frame of its own mirror plane, as the run cuts them. Empty when nothing is cut or the
+    body does not straddle its middle (nothing is mirrored then)."""
+    from . import density as _dens
+    from . import rescue as _rescue
+    ids = _dens.read_split(me) if ids is None else ids
+    if ids is None or not len(ids) or not (ids > 0).any() or not _dens.straddles_middle(me):
+        return {}
+    cap = me.copy()
+    pieces = []
+    try:
+        shift = _dens.mirror_plane(cap)
+        if abs(shift) > 1e-6:
+            from mathutils import Matrix
+            cap.transform(Matrix.Translation((-shift, 0.0, 0.0)))
+        pieces = _rescue.split_off(cap, ids)
+        return lid_sides(cap) if pieces else {}
+    finally:
+        for _k, pm, _p in pieces:
+            if pm.users == 0:
+                bpy.data.meshes.remove(pm)
+        bpy.data.meshes.remove(cap)
+
+
+BUMP_CLASSES = ("add-on", "loose")    # one side only: a pad, a pouch, a loose piece beside the body
+IN_PART = 0.5                        # an island mostly on a planned part is that part (cut, joined back)
+
+
+def one_sided_bumps(me, budget: int | None = None, ids=None) -> dict:
+    """The uncut one-sided bumps that mirroring from each side would copy onto the other:
+    {'left': [island...], 'right': [island...]}. symmetry.islands that matter at this budget
+    (significant), of one side only (BUMP_CLASSES) and sticking out past the other side - the
+    bare place facing a bump sinks in and is never one. An island lying mostly on a planned
+    part (ids > 0) is that part: it is cut off and joined back, never copied. Mirroring from a
+    side copies its bumps (the fit to the original does not take a copy back off); a bump on
+    the dropped side comes back with the fit."""
+    import numpy as np
+    from . import symmetry
+    out = {"left": [], "right": []}
+    for isl in symmetry.islands(me, budget=budget):
+        if not (isl["significant"] and isl["cls"] in BUMP_CLASSES and isl.get("sticks_out")):
+            continue
+        if ids is not None and len(ids) == len(me.vertices) and \
+                float((np.asarray(ids)[isl["verts"]] > 0).mean()) > IN_PART:
+            continue
+        s = {"+X": "left", "-X": "right"}.get(isl["side"])
+        if s:
+            out[s].append(isl)
+    return out
+
+
+def best_side(me, budget: int | None = None) -> tuple:
+    """Symmetry 'Best': (side, why in plain words). Mirroring from a side copies what lies only
+    on it onto the other: its uncut one-sided bumps (one_sided_bumps; the fit does not take a
+    copy back off) and the lids of cuts on it (cut_lids: a dent where no part covers it). The
+    side that copies fewer bumps comes first, then the one that copies fewer lids (a lid-free
+    side), then the side with more surface detail (density.pick_side). A side with a lid is
+    chosen over one with a bump: the run then mirrors from the other side, or - a bump there
+    too - not at all, and says why; a bump copied would go unsaid."""
+    from . import density as _dens
+    try:
+        lids = cut_lids(me)
+    except (RuntimeError, ValueError) as exc:          # (a cut Blender refused: the next rules decide)
+        print(f"[forge] trial cut for Best failed: {exc}")
+        lids = {}
+    try:
+        bumps = one_sided_bumps(me, budget, _dens.read_split(me))
+        nb = {s: len(bumps[s]) for s in SIDES}
+    except Exception as exc:                            # noqa: BLE001 - the next rules still decide
+        print(f"[forge] one-sided bumps not read: {exc}")
+        nb = {"left": 0, "right": 0}
+    nl = {s: len(lids.get(s, [])) for s in SIDES}
+    if nb["left"] != nb["right"]:
+        s = "left" if nb["left"] < nb["right"] else "right"
+        o = OTHER[s]
+        if nb[s]:
+            return s, "fewer one-sided bumps"
+        return s, f"a one-sided bump on the {o}" if nb[o] == 1 else f"one-sided bumps on the {o}"
+    if nl["left"] != nl["right"]:
+        s = "left" if nl["left"] < nl["right"] else "right"
+        return s, f"a cut lies on the {OTHER[s]} side"
+    return _dens.pick_side(me), "it keeps more detail"
 
 
 def _symmetric_part(me, ids, k: int) -> bool:
@@ -767,6 +893,8 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
         split_report: list = []
         split_names: dict = {}                      # part k -> 'the tail' (for the report)
         side = str(args.get("symmetry", "auto"))
+        kept = side                                 # the side really mirrored from (see clean_side)
+        mirror_rec = None                           # how the side was chosen, when not as asked
         # the director's side applies to parts that straddle the body's middle (body, collar,
         # bell on the chest). A part off to one side (a prop laid out beside the body, an
         # earring) has no mirror twin across X = 0: mirroring it would make a second copy
@@ -830,19 +958,62 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
                     split_report.append((0, f"not mirrored: a one-sided part was not cut ({guard_kept})"))
             elif mirror and split_report:
                 split_report.append((0, "still mirrored: the part kept with the body is symmetric"))
-            uneven = _lids_mirror_onto_skin(backup, side) if mirror and split_pieces else []
-            if uneven:
-                # (the cut would be copied as a lid onto the other side: a dent, and a joint
-                # that no longer fits. Fails safe until mirroring keeps the original skin there)
-                mirror = False
-                obj["forge_symmetry_x"] = False
-                what = ", ".join(names.get(str(k)) or "a cut-off part" for k in uneven)
-                split_report.append((0, f"not mirrored: the cut for {what} sits to one side of the "
-                                        f"middle, mirroring would copy it to the other side"))
+            if mirror and split_pieces:
+                # a cut whose lid lies on the kept half would be copied as a lid onto the other
+                # half: a dent, and a joint that no longer fits. Mirror from the half that holds
+                # no lid (the other half's lid is dropped and its part joins the mirrored skin);
+                # only when both halves hold one is the body not mirrored (until each part can
+                # take its skin from the other half)
+                lids = lid_sides(backup)
+                use = clean_side(lids, side)
+                raw = dict(full_backup.get("forge_split_names") or {})       # (the parts plan's own names)
+
+                def said(ks) -> str:
+                    return ", ".join(names.get(str(k)) or "a cut-off part" for k in ks)
+                bumps: list = []
+                if use is not None and use != side:
+                    # the other half is copied onto the asked one: an uncut one-sided bump on it
+                    # (a pouch) would be copied too, and the fit does not take a copy back off.
+                    # That half is then not clean either (read on the uncut body; its planned
+                    # parts are cut and joined back, never copied). Unread is not clean
+                    try:
+                        bumps = [isl["words"] for isl in one_sided_bumps(full_backup, budget, ids)[use]]
+                    except Exception as exc:                # noqa: BLE001 - a flip is kept only when checked
+                        print(f"[forge] one-sided bumps not read: {exc}")
+                        bumps = [""]
+                if use is None or bumps:
+                    mirror = False
+                    obj["forge_symmetry_x"] = False
+                    mirror_rec = {"asked": side, "used": "", "lids": lids}
+                    # (one cut crossing the middle off-centre is listed on both halves: told as
+                    # such, never as a lid on each half)
+                    across = sorted(set(lids["left"]) & set(lids["right"]))
+                    only = {s: [k for k in lids[s] if k not in across] for s in SIDES}
+                    if only[side]:
+                        split_report.append((0, f"not mirrored: the cut for {said(only[side])} sits to one side "
+                                                f"of the middle, mirroring would copy it to the other side"))
+                    if across:
+                        split_report.append((0, f"not mirrored: the cut for {said(across)} crosses the middle "
+                                                f"off-centre, mirroring from either side would copy part of it"))
+                    if bumps:
+                        mirror_rec["bumps"] = {use: [b for b in bumps if b]}
+                        split_report.append((0, f"not mirrored from the {use} either: " + (
+                            f"it would copy its one-sided bump ({'; '.join(bumps)}) onto the {side}" if all(bumps)
+                            else "its one-sided bumps could not be checked")))
+                    # one row per half, so a short count never wraps onto a row of its own
+                    for s in SIDES:
+                        split_report.append((0, f"cuts on the {s} half: {len(only[s])}"
+                                                + (f" ({said(only[s])})" if only[s] else "")))
+                    if across:
+                        split_report.append((0, f"cuts across the middle: {len(across)} ({said(across)})"))
+                elif use != side:
+                    mirror_rec = {"asked": side, "used": use, "lids": lids,
+                                  "why": [str(raw.get(str(k)) or "") for k in lids[side]]}
+                    kept = use
             if mirror:
-                STATUS["text"] = f"{_short(obj.name)}: making it symmetric from the {side} side"
+                STATUS["text"] = f"{_short(obj.name)}: making it symmetric from the {kept} side"
                 yield 0.05
-                _dens.symmetrize(backup, side)
+                _dens.symmetrize(backup, kept)
                 obj["forge_symmetry_x"] = True
             _replace_mesh(obj, backup.copy())
         if side == "none" or (side in ("left", "right") and not mirror):
@@ -1088,6 +1259,14 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
                 _rescue.weld(obj, piece, src, backup, full_backup or backup, info, trees)
                 joints.append({"part": k, "joint": info.get("joint", "attached"), "loops": info.get("loops", []),
                                "name": str(part_names.get(str(k), ""))})
+                for key in ("rung", "tried", "sunk", "plug_out"):         # (the weld ladder's outcome)
+                    if info.get(key):
+                        joints[-1][key] = info[key]
+                if info.get("rung") == "W4":
+                    # not joined, and its own shell would show: the director's decision. Twice the
+                    # triangles make every quad edge 1/sqrt(2) as long - the joint band's chord
+                    # across the root's fold half as deep, the body's opening nearer the part's ring
+                    joints[-1]["raise_to"] = int(-(-2 * int(args["target_tris"]) // 1000) * 1000)
                 if info.get("folds_near"):
                     joints[-1]["folds_near"] = int(info["folds_near"])
                 shows = float(src.get("forge_plug_shows", 0.0))
@@ -1137,7 +1316,9 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
         r["stacked"] = st
         # what the fix tools need to reproduce the fit: the mirror (the kept side and the plane,
         # x = x0 in the part's own space) and the new mesh exactly as Step 4 left it
-        r["fit_target"] = {"mirror": side if ok and mirror else "", "x0": float(shift), "side": side}
+        r["fit_target"] = {"mirror": kept if ok and mirror else "", "x0": float(shift), "side": side}
+        if mirror_rec is not None:
+            r["mirror_side"] = dict(mirror_rec, used=mirror_rec["used"] if ok and mirror else "")
         r["low_fp"] = _dens.low_fp(obj.data)
         r["separate_parts"] = len(split_pieces)
         if piece_fallbacks:

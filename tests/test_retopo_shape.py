@@ -3,6 +3,7 @@
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 bpy = pytest.importorskip("bpy")
@@ -950,14 +951,38 @@ def test_tail_root_is_one_skin_or_a_clean_attach(monkeypatch, case, budget, defa
         assert shells == 1 and cross <= 2, (shells, cross)          # one skin, nothing crossing
 
 
-def test_a_cut_to_one_side_of_the_middle_is_never_mirrored_onto_bare_skin(monkeypatch):
+def _curl_body(dx: float):
+    """The curled-tail humanoid with its tail moved dx along +X, planned as the run sees it."""
+    import bodies
+    from forge_bpy import density, parts
+    path = [(p[0] + dx, p[1], p[2]) for p in bodies.CURL]
+    ob = bodies.curled_tail(1.0, r=0.035, path=path)[0]
+    ob.name = "Body_low"
+    ob["forge_role"], ob["forge_part"] = "low", "Body"
+    me = ob.data
+    density.write_split(me, parts.one_sided_parts(me))
+    me["forge_onesided_planned"] = True
+    me["forge_split_names"] = {"1": "tail"}
+    return ob
+
+
+def _rows_of(r) -> list:
+    """Step 4's panel rows for a report of the body (plain text)."""
+    import importlib
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "blender_addon"))
+    late = importlib.import_module("forge_send.stages_late")
+    return [t for _i, t in late._retopo_rows({"parts": {"Body": r}})]
+
+
+def test_a_cut_to_one_side_of_the_middle_is_mirrored_from_the_other_side(monkeypatch):
     """A tail whose root sits across the mirror plane unevenly (x -0.01..+0.07), mirrored from
-    the left: mirroring copied the lid closing the cut to the right side, where no part covers
-    it - a 3.7 cm dent - and the body's opening no longer matched the tail's ring (the weld
-    failed: 13-21 faces facing the wrong way at the root). Until mirroring keeps the original
-    skin there, such a body is not mirrored, the panel says why, and the root is clean. The
-    same tail mirrored from the right (its lid is dropped with that side), or a tail on the
-    middle line, mirrors as before."""
+    the left: mirroring would copy the lid closing the cut to the right side, where no part
+    covers it - a 3.7 cm dent - and the body's opening would no longer match the tail's ring
+    (the weld failed: 13-21 faces facing the wrong way at the root). The lid lies on the left
+    half only, so the body is mirrored from the right instead (its lid is dropped with the left
+    half and the tail joins the mirrored skin there), the panel says so in one row, and the root
+    is clean. Mirrored from the right as asked, or with the tail on the middle line, it mirrors
+    as before: from the side asked, with no such row."""
     from mathutils import Vector
 
     import bodies
@@ -968,15 +993,14 @@ def test_a_cut_to_one_side_of_the_middle_is_never_mirrored_onto_bare_skin(monkey
         cap = ob.data.copy()
         rescue.split_off(cap, parts.one_sided_parts(ob.data))
         assert retopo._lids_mirror_onto_skin(cap, side) == want, (dx, side)
-    path = [(p[0] + 0.025, p[1], p[2]) for p in bodies.CURL]
-    ob = bodies.curled_tail(1.0, r=0.035, path=path)[0]
-    ob.name = "Body_low"
-    ob["forge_role"], ob["forge_part"] = "low", "Body"
-    me = ob.data
-    density.write_split(me, parts.one_sided_parts(me))
-    me["forge_onesided_planned"] = True
-    me["forge_split_names"] = {"1": "tail"}
-    orig = me.copy()
+        lids = retopo.lid_sides(cap)
+        assert retopo.clean_side(lids, side) == ("right" if want else side), (dx, side, lids)
+        if want:                                       # the same choice at any scale
+            from mathutils import Matrix
+            for k in (0.01, 100.0):
+                big = cap.copy()
+                big.transform(Matrix.Scale(k, 4))
+                assert retopo.lid_sides(big) == lids, (k, retopo.lid_sides(big))
     plugs = []
     real_extract = rescue.extract
 
@@ -987,16 +1011,310 @@ def test_a_cut_to_one_side_of_the_middle_is_never_mirrored_onto_bare_skin(monkey
         return out
     monkeypatch.setattr(rescue, "extract", extract)
     monkeypatch.setattr(retopo, "_qr_part", _stand_in_qr())
-    r = _run({"target_tris": 30000, "qr_timeout": 5, "symmetry": "left", "carve": False,
-              "shape_check": False})["parts"]["Body"]
-    assert not ob.get("forge_symmetry_x")
-    kept = " ".join(r.get("split_kept", []))
-    assert "not mirrored: the cut for the tail sits to one side of the middle" in kept, kept
-    fin = ob.data
-    assert rescue.mesh_defects(fin) == (0, 0, 0), r
-    root, rad = Vector(plugs[-1][0:3]), float(plugs[-1][6])
-    n, wrong, p95, _shells, _cross = _root_faces(fin, orig, root, rad)
-    assert n > 50 and wrong <= 2 and p95 < 0.1, (r.get("joint"), n, wrong, p95)
+    got = {}
+    for dx, side in ((0.025, "left"), (0.025, "right"), (0.0, "left")):
+        ob = _curl_body(dx)
+        orig = ob.data.copy()
+        r = _run({"target_tris": 30000, "qr_timeout": 5, "symmetry": side, "carve": False,
+                  "shape_check": False})["parts"]["Body"]
+        rows = _rows_of(r)
+        assert ob.get("forge_symmetry_x") and not any("not mirrored" in t.lower() for t in rows), rows
+        assert max(len(t) for t in rows) <= 44, rows
+        fin = ob.data
+        assert rescue.mesh_defects(fin) == (0, 0, 0), r
+        root = Vector(plugs[-1][0:3]) + Vector((density.mirror_plane(orig), 0.0, 0.0))
+        n, wrong, p95, _shells, _cross = _root_faces(fin, orig, root, float(plugs[-1][6]))
+        assert n > 50 and wrong <= 2 and p95 < 0.1, (r.get("joint"), n, wrong, p95)
+        got[(dx, side)] = (r, rows, bodies.coords(fin))
+    r, rows, co_l = got[(0.025, "left")]
+    assert r["fit_target"]["mirror"] == "right" and r["mirror_side"]["used"] == "right", r.get("mirror_side")
+    assert "    Mirrored from right: tail cut is on left" in rows, rows
+    r2, rows2, co_r = got[(0.025, "right")]
+    assert r2["fit_target"]["mirror"] == "right" and "mirror_side" not in r2
+    assert not any(t.strip().startswith("Mirrored from") for t in rows2), rows2
+    assert co_l.shape == co_r.shape and np.array_equal(co_l, co_r)       # the very same run as 'right'
+    r3, rows3, _co = got[(0.0, "left")]
+    assert r3["fit_target"]["mirror"] == "left" and "mirror_side" not in r3, r3.get("mirror_side")
+
+
+def _off_centre_bull():
+    """The director's bull: its tail root off the middle line by a quarter of the rump's half-width
+    (its cut wholly on the left half, +X), planned as the run sees it."""
+    import bodies
+    from forge_bpy import density, parts
+    ob = bodies.bull(tail_r=0.035, tail_root_dx=0.25 * bodies.BULL_RUMP)
+    ob.name = "Body_low"
+    ob["forge_role"], ob["forge_part"] = "low", "Body"
+    me = ob.data
+    density.write_split(me, parts.one_sided_parts(me))
+    me["forge_onesided_planned"] = True
+    me["forge_split_names"] = {"1": "tail"}
+    return ob
+
+
+RUNG_ROW = {"W1": "joined into the body as one skin", "W2": "re-cut one ring further out",
+            "W3": "own piece, root"}
+
+
+def test_the_bulls_tail_on_the_chosen_side_mirrors_from_the_other_side(monkeypatch):
+    """IA2a, the director's bull: the tail sits on the side chosen to mirror from, so the lid of
+    its cut lies on the kept half. Before, the body came out NOT mirrored. Now: mirrored from
+    the right, said in one row, no 'not mirrored' row, the tail joined back by the weld ladder
+    (W1 at the planned root, W2 one ring further out) or kept as its own piece with its root
+    sunk in the body (W3), with its row - never a broken skin. The same body with the right
+    side asked, and with Best (which prefers the side with no lid), gives the same result: the
+    very same mesh."""
+    import bodies
+    from forge_bpy import rescue, retopo
+    monkeypatch.setattr(retopo, "_qr_part", _stand_in_qr())
+    best = _off_centre_bull()
+    side, why = retopo.best_side(best.data)
+    assert side == "right" and "left" in why, (side, why)
+    got = {}
+    for asked in ("left", "right"):
+        ob = _off_centre_bull()
+        r = _run({"target_tris": 12000, "qr_timeout": 5, "symmetry": asked, "carve": False,
+                  "shape_check": False})["parts"]["Body"]
+        rows = _rows_of(r)
+        text = " ".join(" ".join(rows).split())                          # (rows wrap)
+        assert ob.get("forge_symmetry_x") and r["fit_target"]["mirror"] == "right", r["fit_target"]
+        assert "not mirrored" not in text.lower(), rows
+        assert rescue.mesh_defects(ob.data) == (0, 0, 0) and not r["stacked"], r
+        (j,) = r["joints"]
+        assert j["rung"] in ("W1", "W2", "W3") and RUNG_ROW[j["rung"]] in text, (j, rows)
+        # (a W2 joint is P3.6's row join: its loops within 1.5x in count - its root's 24 body
+        # edges were once bridged to the tail's 10, with 30 triangles)
+        assert j["rung"] != "W2" or max(j["loops"]) <= 1.5 * min(j["loops"]), j
+        assert max(len(t) for t in rows) <= 44, rows
+        got[asked] = (r, rows, bodies.coords(ob.data))
+    (rl, rows_l, co_l), (rr, rows_r, co_r) = got["left"], got["right"]
+    assert rl["mirror_side"] == {"asked": "left", "used": "right", "lids": {"left": [1], "right": []},
+                                 "why": ["tail"]}, rl["mirror_side"]
+    assert "    Mirrored from right: tail cut is on left" in rows_l, rows_l
+    assert "mirror_side" not in rr and not any("Mirrored from" in t for t in rows_r), rows_r
+    assert rl["joints"][0]["rung"] == rr["joints"][0]["rung"] and np.array_equal(co_l, co_r)
+
+
+def test_lids_on_both_halves_stay_unmirrored_with_numbers_per_side(monkeypatch):
+    """Cuts on both halves that do not mirror onto each other (a tail curling off each side):
+    from either side the mirror would copy a lid onto bare skin, so the body is not mirrored -
+    as before, the result bit for bit what the old rule (refuse on the asked side's lid) made -
+    and the panel gives the cuts on each half."""
+    import bodies
+    import bodies_zoo as Z
+    from forge_bpy import density, parts, rescue, retopo
+    monkeypatch.setattr(retopo, "_qr_part", _stand_in_qr())
+    out = []
+    for rule in ("new", "old"):
+        if rule == "old":
+            monkeypatch.setattr(retopo, "clean_side", lambda lids, side: None if lids.get(side) else side)
+        ob, _info = Z.two_tails(voxel=0.008)
+        ob.name = "Body_low"
+        ob["forge_role"], ob["forge_part"] = "low", "Body"
+        me = ob.data
+        density.write_split(me, parts.one_sided_parts(me))
+        me["forge_onesided_planned"] = True
+        me["forge_split_names"] = {"1": "tail", "2": "tail2"}
+        r = _run({"target_tris": 12000, "qr_timeout": 5, "symmetry": "left", "carve": False,
+                  "shape_check": False})["parts"]["Body"]
+        assert not ob.get("forge_symmetry_x") and r["fit_target"]["mirror"] == "", r["fit_target"]
+        assert rescue.mesh_defects(ob.data) == (0, 0, 0), r
+        out.append((r, bodies.coords(ob.data)))
+    (r, co), (_r0, co0) = out
+    assert r["mirror_side"]["lids"] == {"left": [2], "right": [1]} and r["mirror_side"]["used"] == "", r["mirror_side"]
+    kept = r["split_kept"]
+    assert any("not mirrored: the cut for the second tail sits to one side" in k for k in kept), kept
+    assert "cuts on the left half: 1 (the second tail)" in kept and "cuts on the right half: 1 (the tail)" in kept, kept
+    assert co.shape == co0.shape and np.array_equal(co, co0)               # the hash unchanged
+    rows = _rows_of(r)
+    assert max(len(t) for t in rows) <= 44 and not any("Mirrored from" in t for t in rows), rows
+
+
+def _planned(ob, names):
+    """A test body planned as the run sees it (its one-sided parts cut, named)."""
+    from forge_bpy import density, parts
+    ob.name = "Body_low"
+    ob["forge_role"], ob["forge_part"] = "low", "Body"
+    me = ob.data
+    density.write_split(me, parts.one_sided_parts(me))
+    me["forge_onesided_planned"] = True
+    me["forge_split_names"] = names
+    return ob
+
+
+def test_the_other_side_is_not_taken_when_it_would_copy_a_one_sided_bump(monkeypatch):
+    """A tail on the left (the lid of its cut on the left half) and a pouch on the right hip
+    that the parts plan does not cut, mirrored from the left as asked. Mirroring from the right
+    would drop the tail's lid but copy the pouch onto the left hip - and the fit to the original
+    does not take a copy back off (it stood 36 mm off the original). So the right side is not
+    clean either: the body is not mirrored, the mesh bit for bit what the old rule made, and the
+    rows say why, naming the bump and the cuts on each half."""
+    import bodies
+    import bodies_zoo as Z
+    from forge_bpy import rescue, retopo
+    monkeypatch.setattr(retopo, "_qr_part", _stand_in_qr())
+    out = []
+    for rule in ("new", "old"):
+        if rule == "old":
+            monkeypatch.setattr(retopo, "clean_side", lambda lids, side: None if lids.get(side) else side)
+        ob, _info = Z.compose("tp", "humanoid", [("tail", {"side": "l", "style": "out", "name": "tail"}),
+                                                 ("pouch", {"side": "r", "name": "pouch"})], 0.008, 1.0, 0, True)
+        _planned(ob, {"1": "tail"})
+        r = _run({"target_tris": 12000, "qr_timeout": 5, "symmetry": "left", "carve": False,
+                  "shape_check": False})["parts"]["Body"]
+        assert not ob.get("forge_symmetry_x") and r["fit_target"]["mirror"] == "", r["fit_target"]
+        assert rescue.mesh_defects(ob.data) == (0, 0, 0), r
+        out.append((r, bodies.coords(ob.data)))
+    (r, co), (_r0, co0) = out
+    ms = r["mirror_side"]
+    assert ms["used"] == "" and ms["lids"] == {"left": [1], "right": []} and len(ms["bumps"]["right"]) == 1, ms
+    text = " ".join(r["split_kept"])
+    assert "not mirrored: the cut for the tail sits to one side" in text, text
+    assert "not mirrored from the right either: it would copy its one-sided bump (" in text, text
+    assert "right side" in ms["bumps"]["right"][0] and ") onto the left" in text, text
+    assert "cuts on the left half: 1 (the tail)" in r["split_kept"], r["split_kept"]
+    assert "cuts on the right half: 0" in r["split_kept"], r["split_kept"]
+    assert co.shape == co0.shape and np.array_equal(co, co0)               # the mesh as the old rule left it
+    rows = _rows_of(r)
+    assert max(len(t) for t in rows) <= 44 and not any("Mirrored from" in t for t in rows), rows
+
+
+def test_best_takes_the_side_without_a_one_sided_bump():
+    """Best on a body with an uncut pouch on one hip: mirroring from the pouch's side would copy
+    it onto the other (the fit does not take it back off); from the other side the pouch comes
+    back with the fit. The part finder lists the pouch and the bare place facing it as each
+    other's counterpart - only the pouch sticks out. Best takes the side without it, and says
+    so, at any scale."""
+    from mathutils import Matrix
+
+    import bodies_zoo as Z
+    from forge_bpy import retopo
+    for side, want in (("l", "right"), ("r", "left")):
+        for k in (0.01, 1.0, 100.0):
+            ob = Z.pouch_small(voxel=0.008, side=side)[0]
+            ob.data.transform(Matrix.Scale(k, 4))                  # (the same mesh at another scale)
+            got = retopo.best_side(ob.data)
+            assert got == (want, f"a one-sided bump on the {retopo.OTHER[want]}"), (side, k, got)
+            assert len(f"Best: {got[0]} ({got[1]})") <= 44
+
+
+def test_one_cut_crossing_the_middle_off_centre_is_one_lid(monkeypatch):
+    """The curled tail's root 1 cm off the middle line: its cut crosses the middle unevenly
+    (x -0.031 .. +0.047). Mirrored from the right, the right part of the lid lands on the lid's
+    own left part - seen along the lid's normal, as the lid is a flat chord across a curved root
+    and the skin's mirror image passes above or below it by as much as the ring itself bends;
+    from the left, the wider part lands on bare skin past the ring. So the one lid lies on the
+    left half only, at any scale, and the body is mirrored from the right with its row - never
+    'not mirrored' with the one cut counted as a lid on each half. Should one cut still read on
+    both halves, it is told as one cut across the middle."""
+    from mathutils import Matrix
+
+    from forge_bpy import rescue, retopo
+    ob = _curl_body(0.01)
+    for k in (0.01, 1.0, 100.0):
+        me = ob.data.copy()
+        me.transform(Matrix.Scale(k, 4))
+        assert retopo.cut_lids(me) == {"left": [1], "right": []}, (k, retopo.cut_lids(me))
+    monkeypatch.setattr(retopo, "_qr_part", _stand_in_qr())
+    args = {"target_tris": 12000, "qr_timeout": 5, "symmetry": "left", "carve": False, "shape_check": False}
+    r = _run(args)["parts"]["Body"]
+    rows = _rows_of(r)
+    assert ob.get("forge_symmetry_x") and r["fit_target"]["mirror"] == "right", r["fit_target"]
+    assert "    Mirrored from right: tail cut is on left" in rows and not r.get("split_kept"), (rows, r.get("split_kept"))
+    assert rescue.mesh_defects(ob.data) == (0, 0, 0) and max(len(t) for t in rows) <= 44, rows
+    monkeypatch.setattr(retopo, "lid_sides", lambda capped: {"left": [1], "right": [1]})
+    ob = _curl_body(0.01)
+    r = _run(args)["parts"]["Body"]
+    assert not ob.get("forge_symmetry_x"), r["fit_target"]
+    kept = r["split_kept"]
+    assert any("the cut for the tail crosses the middle off-centre" in t for t in kept), kept
+    assert not any("sits to one side" in t for t in kept), kept
+    assert "cuts on the left half: 0" in kept and "cuts on the right half: 0" in kept, kept
+    assert "cuts across the middle: 1 (the tail)" in kept, kept
+
+
+def test_weld_ladder_rows_name_each_outcome():
+    """Each outcome of the weld ladder has its rows, each at most 44 characters: one skin (W1),
+    one skin with the root re-cut further out (W2), its own piece with its root sunk in the body
+    (W3: a finished outcome, no warning), and not joined with the decision to make (W4: the
+    triangle count that would join it)."""
+    import importlib
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "blender_addon"))
+    late = importlib.import_module("forge_send.stages_late")
+    base = {"tris_before": 40000, "tris_after": 12000, "method": "quadremesher+1 part(s) separate",
+            "separate_parts": 1}
+
+    def rows(j):
+        return late._retopo_rows({"parts": {"Body": {**base, "joint": j["joint"], "joints": [j]}}})
+    w1 = rows({"part": 1, "joint": "welded", "rung": "W1", "name": "tail"})
+    w2 = rows({"part": 1, "joint": "welded", "rung": "W2", "name": "tail", "tried": ["W1: flipped faces"]})
+    w3 = rows({"part": 1, "joint": "attached: off the surface", "rung": "W3", "sunk": 1.76, "name": "tail"})
+    w4 = rows({"part": 1, "joint": "attached: off the surface", "rung": "W4", "sunk": 0.99, "name": "tail",
+               "raise_to": 24000})
+    t1, t2, t3, t4 = (" ".join(" ".join(t for _i, t in r).split()) for r in (w1, w2, w3, w4))   # (rows wrap)
+    assert "the tail: joined into the body as one skin" in t1 and "re-cut" not in t1, t1
+    assert "re-cut one ring further out" in t2, t2
+    assert "Tail: own piece, root 1 ring inside body" in t3 and late.WARN not in [i for i, _t in w3], w3
+    assert "Tail: not joined, kept as its own piece" in t4 and "Raise Triangles to 24,000 for one skin" in t4, t4
+    assert "less than one ring inside the body" in t4 and late.WARN in [i for i, _t in w4], w4
+    for r in (w1, w2, w3, w4):
+        assert max(len(t) for _i, t in r) <= 44, r
+
+
+def _two_loops(hole: int, sides: int, k: float = 1.0):
+    """A bmesh with two marked open loops, as a weld has them before the bridge: a short wide
+    tube open at its top, `hole` edges round (the body's opening, mark 2), and above it a
+    capped tube open at its bottom, `sides` edges round (the part's loop, mark 1); each with
+    rows of quads along it, scaled by k."""
+    import bmesh
+    from mathutils import Matrix
+    from forge_bpy import rescue
+    bm = bmesh.new()
+    for n, z, drop in ((hole, -0.2, "top"), (sides, 0.5, "bottom")):
+        made = set(bmesh.ops.create_cone(bm, cap_ends=True, segments=n, radius1=0.3, radius2=0.3, depth=0.4,
+                                         matrix=Matrix.Translation((0, 0, z)))["verts"])
+        caps = sorted((f for f in bm.faces if len(f.verts) == n and set(f.verts) <= made),
+                      key=lambda f: f.calc_center_median().z)
+        bmesh.ops.delete(bm, geom=[caps[-1] if drop == "top" else caps[0]], context="FACES_ONLY")
+        bmesh.ops.subdivide_edges(bm, edges=[e for e in bm.edges if set(e.verts) <= made and
+                                             abs(e.verts[0].co.z - e.verts[1].co.z) > 0.3], cuts=3)
+    bm.transform(Matrix.Scale(k, 4))
+    lay = bm.edges.layers.int.new(rescue.OPEN_LAYER)
+    for e in bm.edges:
+        if e.is_boundary:
+            e[lay] = 1 if min(v.co.z for v in e.verts) > 0.1 * k else 2         # (the part stands above)
+    return bm, lay
+
+
+def test_row_join_makes_one_ring_of_quads_with_its_poles_apart():
+    """P3.6, join rows with different counts, on a body opening of 12 edges and a part loop of
+    16: the smaller loop gets two insets (each two more edges, a 3/5 pole pair at each end),
+    so both loops have 16 edges and the bridge is one ring of quads - no triangles, the poles
+    at least 3 edges apart. The same mesh at x0.01 and x100. Not joined: loops more than 1.5x
+    apart in count (12 and 20), or an odd difference (12 and 15: a ring of quads needs an even
+    one)."""
+    import bmesh
+
+    from forge_bpy import rescue
+    got = []
+    for k in (0.01, 1.0, 100.0):
+        bm, lay = _two_loops(12, 16, k)
+        why, made = rescue._row_join(bm, lay)
+        assert why is None and made, why
+        assert [sum(1 for e in bm.edges if e[lay] == m) for m in (1, 2)] == [16, 16]
+        res = bmesh.ops.bridge_loops(bm, edges=[e for e in bm.edges if e[lay]])
+        joint = list(res["faces"])
+        assert len(joint) == 16 and rescue._rows_faults(bm, joint + list(made)) is None
+        bm.verts.index_update()
+        got.append((sorted(len(f.verts) for f in bm.faces), sorted(len(v.link_edges) for v in bm.verts)))
+        bm.free()
+    assert got[0] == got[1] == got[2]                                      # the same at any scale
+    for hole, sides, want in ((12, 20, "rows differ"), (12, 15, "odd count")):
+        bm, lay = _two_loops(hole, sides)
+        before = sorted(len(f.verts) for f in bm.faces)
+        assert rescue._row_join(bm, lay)[0] == want
+        assert sorted(len(f.verts) for f in bm.faces) == before                # (refused: nothing made)
+        bm.free()
 
 
 def test_weld_rolls_back_and_attaches_when_the_bridge_fails(monkeypatch):
@@ -1023,6 +1341,8 @@ def test_weld_rolls_back_and_attaches_when_the_bridge_fails(monkeypatch):
     info: dict = {}
     assert rescue.weld(target, piece, src, cap, full, info) == "attached: bridge"
     assert info["joint"] == "attached: bridge" and min(info["loops"]) >= 3, info
+    assert info["tried"] == ["W1: bridge", "W2: bridge"], info            # every rung, each on copies
+    assert info["rung"] == "W3" and info["sunk"] >= rescue.SUNK_RINGS, info  # its root sunk in the body
     after = bodies.coords(target.data)
     assert len(after) == len(body0) + len(piece.data.vertices)          # body + the part's shell
     assert np.array_equal(after[:len(body0)], body0)                     # the body untouched

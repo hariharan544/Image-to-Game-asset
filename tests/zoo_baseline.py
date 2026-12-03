@@ -662,6 +662,7 @@ def execute(me, ids, side, ledger=None, as_run: bool = False) -> dict:
     pieces = rescue.split_off(m2, ids, rep) if ids is not None else []
     blocked = me.get("forge_mirror_blocked")
     why = note = ""
+    kept = side                                    # the side mirrored from (the run may take the other)
     if as_run:
         from forge_bpy import retopo
         symmetric = getattr(retopo, "_symmetric_part", None)
@@ -672,16 +673,34 @@ def execute(me, ids, side, ledger=None, as_run: bool = False) -> dict:
             why = f"not mirrored: {blocked or 'a one-sided part could not be cut off'}"
         elif mirror and rep:
             note = "still mirrored: the part kept with the body is its own mirror image"
-        uneven = lids(m2, side) if mirror and pieces and lids is not None else []
-        if uneven:
-            mirror = False
-            why = f"not mirrored: the cut for part(s) {uneven} sits to one side of the middle"
+        both, clean = getattr(retopo, "lid_sides", None), getattr(retopo, "clean_side", None)
+        if mirror and pieces and both is not None and clean is not None:
+            # (a product that mirrors from the side whose cut lid is not on the kept half)
+            ls = both(m2)
+            use = clean(ls, side)
+            if use is None:
+                mirror = False
+                why = f"not mirrored: the cut for part(s) {ls[side]} sits to one side of the middle"
+            elif use != side:
+                bumps = getattr(retopo, "one_sided_bumps", None)
+                copied = bumps(full, None, ids)[use] if bumps is not None else []
+                if copied:              # (the other half would copy an uncut one-sided bump: not clean)
+                    mirror = False
+                    why = f"not mirrored: the cut for part(s) {ls[side]} is on {side}, a bump on {use}"
+                else:
+                    note = f"mirrored from {use}: the cut for part(s) {ls[side]} is on {side}"
+                    kept = use
+        else:
+            uneven = lids(m2, side) if mirror and pieces and lids is not None else []
+            if uneven:
+                mirror = False
+                why = f"not mirrored: the cut for part(s) {uneven} sits to one side of the middle"
         bpy_remove(full)
     elif mirror and (rep or blocked):
         mirror = False
         why = f"not mirrored: {blocked or 'a cut failed'}"
     if mirror:
-        density.symmetrize(m2, side)
+        density.symmetrize(m2, kept)
     fps = {"body": fingerprint(m2), "pieces": {str(int(k)): fingerprint(pm) for k, pm, _p in pieces}}
     if abs(shift) > 1e-6:
         m2.transform(Matrix.Translation((shift, 0, 0)))
@@ -690,7 +709,8 @@ def execute(me, ids, side, ledger=None, as_run: bool = False) -> dict:
     return {"body": m2, "qr_input": None, "pieces": [(int(k), pm) for k, pm, _p in pieces],
             "refused": [(int(k), w) for k, w in rep], "mirrored": bool(mirror), "mode": None, "why_not": why,
             "shift": float(shift), "fps": fps, "allow": None, "qr_symmetry": None, "tau": None, "spare": [],
-            "executor": "shim, deciding as the run" if as_run else "shim", "note": note}
+            "executor": "shim, deciding as the run" if as_run else "shim", "note": note,
+            "kept_side": kept if mirror else ""}
 
 
 def _free(ex) -> None:
@@ -775,6 +795,8 @@ def dry_run(me, ids, side, lab, labels, voxel, qr_sym_auto, O=None, ledger=None)
                 if bool(run["mirrored"]) != bool(ex["mirrored"]):
                     pd["why"] = (f"the run {'mirrors' if run['mirrored'] else 'does not mirror'}: "
                                  f"{run['why_not'] or run.get('note') or 'its own mirror decision'}")[:120]
+                elif run.get("kept_side") and run["kept_side"] != ex.get("kept_side"):
+                    pd["why"] = f"the run {run.get('note') or 'mirrors from the other side'}"[:120]
                 elif run["fps"] != ex["fps"]:
                     pd["why"] = "the same decisions made another mesh (the executor does not repeat itself)"
                 _free(run)
