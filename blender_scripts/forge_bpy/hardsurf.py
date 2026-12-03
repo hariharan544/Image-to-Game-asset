@@ -1689,6 +1689,20 @@ def share(V, F, L, scale=None) -> int:
     return int(round((A / sc ** 2).sum() / (EQ_TRI * L * L)))
 
 
+def dense_edge(V, F, scale=None) -> float:
+    """The target edge at which the piece's share is its own triangle count: no rebuild goes
+    finer than its source."""
+    sc = np.ones(len(F)) if scale is None else np.asarray(scale, np.float64)
+    _N, A = _cross_area(V, F)
+    return math.sqrt(float((A / sc ** 2).sum()) / (EQ_TRI * max(len(F), 1)))
+
+
+def is_light(V, F, L, scale=None) -> bool:
+    """Whether the piece has no more triangles than its share at edge L: a rebuild could only
+    add triangles (6.1 pass-through: it is kept as it is when it passes the sliver gate)."""
+    return len(F) <= share(V, F, L, scale)
+
+
 def blender_collapse(V, F, target: int):
     """Blender's own quadric collapse of a triangle mesh to about `target` triangles:
     (points, triangles). (Run on Blender's own thread.)"""
@@ -2056,9 +2070,10 @@ def check(V, F, res: Result, L: float, size: float = 1.0, seen=None, rough: bool
     g["flipped"] = flipped_faces(V, F, res.V, res.tris, L) if len(res.tris) else 0
     if g["flipped"]:
         why.append(f"{g['flipped']} faces turned over")
-    if not rough and len(res.tris):
+    if len(res.tris):
         s = sliver_counts(res)
-        g.update(s)
+        g.update(s)              # (counted on every rung: the rows say every thin corner kept)
+    if not rough and len(res.tris):
         if s["under8"]:
             why.append(f"{s['under8']} corners under {SLIVER_DEG:g} degrees")
         if s["curved_under15_share"] > CURVE_SHARE:
@@ -2172,16 +2187,19 @@ def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scal
     target = None
     Vs, Fs, scs = seeded if seeded is not None else (V, F, scale)
     px = 0.5 * sz / PIXELS
+    # a piece already lighter than its share is never rebuilt finer than its own source
+    light = is_light(V, F, L, scale)
+    L = max(L, dense_edge(V, F, scale))
     # R0: a piece with fewer triangles than its rebuild would have is kept as it is, when its own
     # triangles pass the sliver gate (6.1 pass-through)
-    if first is None:
+    if first is None and not light:
         try:
             if Vs is V:
                 Vs, Fs, scs = seed(V, F, L, scale)
             first = r1(Vs, Fs, L, scs, px)
         except Exception as exc:     # (said by R1's own rung below)
             first = exc
-    n1 = len(first.tris) if isinstance(first, Result) else share(V, F, L, scale)
+    n1 = len(F) + 1 if light else len(first.tris) if isinstance(first, Result) else share(V, F, L, scale)
     if len(F) < n1:
         res = finish(Result(V, F, np.zeros(len(F), np.int64), np.zeros(1, bool), _open_edges(F, len(V)), "R0"))
         g = check(V, F, res, L, sz, seen)
@@ -2635,6 +2653,11 @@ class Piece:
         self.dense = len(F)
 
 
+def _dense_edge_of(p: Piece) -> float:
+    """Piece p's dense edge in model units (the edge at which its share is its own count)."""
+    return dense_edge(p.fr.to(p.V), p.F, p.scale) * p.fr.s
+
+
 def _compact(V, F):
     used, inv = np.unique(F, return_inverse=True)
     return V[used], inv.reshape(-1, 3).astype(np.int64)
@@ -2657,6 +2680,7 @@ class Model:
         self.budget = 0
         self.results: list = []  # per source: Result in world units (or None: nothing left)
         self.tris = 0
+        self.dense = 0           # triangles of the pieces as they came (after chips and unseen)
         self.gates: dict = {}
         self.times: dict = {}
         self.solve: list = []    # (edge, measured total)
@@ -2692,8 +2716,11 @@ class Model:
                 out.append(("ok", "Outline: within 1 pixel from 8 views"))
             else:
                 out.append(("bad", _fit(f"Outline: {px:.1f} pixels off from 8 views")))
-        lvl = "ok" if abs(self.tris / max(self.budget, 1) - 1.0) <= BUDGET_TOL else "warn"
+        within = 0 < self.dense <= self.budget and self.tris <= self.budget
+        lvl = "ok" if within or abs(self.tris / max(self.budget, 1) - 1.0) <= BUDGET_TOL else "warn"
         out.append((lvl, _fit(f"Triangles: {self.tris:,} of {self.budget:,}")))
+        if within:
+            out.append(("", "  (under the budget as it came)"))
         if lvl == "warn" and self.tris > self.budget:
             if any(p.out is not None and p.out.result is None for p in self.pieces):
                 out.append(("", "  (pieces kept as they were count in full)"))
@@ -2851,19 +2878,28 @@ def _model_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: N
     t2 = time.time()
     area = sum(float((_cross_area(p.V, p.F)[1] / (1.0 if p.scale is None else p.scale ** 2)).sum()) for p in pieces)
     L = L_even = math.sqrt(area / (EQ_TRI * max(M.budget, 1)))
+    M.dense = sum(len(p.F) for p in pieces)
+    if M.dense <= M.budget and pieces:
+        # within the budget as it came: every piece is tried as it is, none rebuilt finer
+        L = min(_dense_edge_of(p) for p in pieces)
+        M.solve.append((L * fr.s, M.dense))
     pts = []
-    for k in range(SOLVE_TRIES):
+    for k in range(0 if M.dense <= M.budget else SOLVE_TRIES):
         n = 0
         for j, p in enumerate(pieces):
             say(f"Hard surface: sizing ({k + 1}), piece {j + 1} of {len(pieces)}")
             n += _r1_count(p, L)
         n = max(n, 1)
-        pts.append((abs(math.log(n / M.budget)), L, n))
+        pts.append((abs(math.log(n / M.budget)), -L, n))
         M.solve.append((L * fr.s, n))
         if abs(n / M.budget - 1.0) <= SOLVE_TOL:
             break
-        if len(pts) >= 2 and pts[-1][2] != pts[-2][2] and pts[-1][1] != pts[-2][1]:
-            kk = (math.log(pts[-1][2]) - math.log(pts[-2][2])) / (math.log(pts[-1][1]) - math.log(pts[-2][1]))
+        if n < M.budget and all(_light(p, L) for p in pieces):
+            break                    # every piece is as light as it comes: a finer edge adds nothing
+        if len(pts) >= 2 and pts[-1][2] == pts[-2][2]:
+            break                    # the count no longer follows the edge
+        if len(pts) >= 2 and pts[-1][1] != pts[-2][1]:
+            kk = (math.log(pts[-1][2]) - math.log(pts[-2][2])) / (math.log(-pts[-1][1]) - math.log(-pts[-2][1]))
             kk = min(-0.5, max(-4.0, kk))
         else:
             kk = -2.0
@@ -2871,7 +2907,8 @@ def _model_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: N
         if L_next == L:
             break
         L = L_next
-    L = min(pts)[1]
+    if pts:
+        L = -min(pts)[1]             # the closest total; on a tie the longer edge (fewer triangles)
     M.edge = L * fr.s
     M.times["solve"] = time.time() - t2
     # 4. the ladder, piece by piece
@@ -2901,12 +2938,14 @@ def _model_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: N
         M.results.append(r)
     M.tris = sum(len(r.tris) for r in M.results if r is not None)
     under8 = 0
-    for p in pieces:
+    for p in pieces:              # every thin corner kept, whatever the rung (R3 and as it was too)
         g = p.out.tried[-1][1] if p.out.tried and p.out.result is not None else None
-        if g is not None:
-            under8 += int(g.get("under8", 0))
-        elif p.out.result is None:
-            under8 += int((corner_angles(p.V, p.F) < SLIVER_DEG).sum())
+        if g is not None and "under8" in g:
+            under8 += int(g["under8"])
+        else:
+            r = p.out.result
+            V_, F_ = (p.V, p.F) if r is None else (r.V, r.tris)
+            under8 += int((np.round(corner_angles(V_, F_), 3) < SLIVER_DEG).sum())
     M.gates["under8"] = under8
     newV = [fr.to(r.V) for r in M.results if r is not None]
     newF = [r.tris for r in M.results if r is not None]
@@ -2924,13 +2963,21 @@ def _model_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: N
     return M
 
 
+def _light(p: Piece, L: float) -> bool:
+    """Whether piece p has no more triangles than its share at model edge L."""
+    return is_light(p.fr.to(p.V), p.F, L / p.fr.s, p.scale)
+
+
 def _r1_count(p: Piece, L: float) -> int:
     """R1's triangles for piece p at model edge L (cached; a rebuild that breaks counts its
-    share). The piece is seeded once, again only when the edge has come down so far that the
-    seed is under half of SEED times the share."""
+    share). A piece already lighter than its share counts its own triangles and is not rebuilt
+    (the ladder tries it as it is first). The piece is seeded once, again only when the edge has
+    come down so far that the seed is under half of SEED times the share."""
     if L in p.r1:
         r = p.r1[L]
         return len(r.tris) if isinstance(r, Result) else int(p.r1.get(("n", L), 0))
+    if _light(p, L):
+        return len(p.F)
     V = p.fr.to(p.V)
     Lp = L / p.fr.s
     px = 0.5 / p.fr.s / PIXELS
