@@ -1,0 +1,1891 @@
+"""Hard surface: one piece of a machine rebuilt along its panel lines (design 6.1).
+
+A generated car is hundreds of loose shells: body panels, wheels, glass, trim. Each shell is a
+piece, rebuilt here on its own at one target edge (a length; the caller solves it from the
+triangle budget). The dense piece is split into regions:
+
+- flat regions (P1.2: the normals within a 3 degree cone), rebuilt by a constrained Delaunay
+  triangulation of their outline with interior points only where a corner would fall under 20
+  degrees;
+- curved regions (the rest), reduced by a guarded collapse that never makes a corner under 15
+  degrees or turns a face over.
+
+Region borders are the panel lines. They are traced on the dense mesh, given a vertex on every
+corner (P9.4) and one every target edge, near-straight and near-round runs are snapped (P9.7),
+and both regions on a border are built on the very same vertices, so the pieces join without a
+gap. Open borders of the source stay open borders. Edges of about 60 degrees and more are marked
+sharp and seam (P9.5, P11.6), with no support loops (P9.2); flat panels shade flat.
+
+Every rebuild is checked before it is kept (gates: slivers, outline from 8 views, surface
+distance, turned faces, open borders, mesh defects). A piece that fails falls down a ladder:
+R1 region rebuild, R2 guarded collapse of the whole piece, R3 a plain reduction, flagged. A
+refused rung changes nothing.
+
+All lengths are ratios of the target edge or of the piece's size: the same piece at any scale
+gives the same result. Work is done on numpy arrays in the piece's own unit frame (its bounding
+box centre, its largest extent 1); Blender is only touched to read and write a mesh.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+# ---------------------------------------------------------------------------------- thresholds
+FEATURE_DEG = 30.0     # a smoothed dihedral at or above this is a feature line (6.1 step 1)
+FLAT_DEG = 3.0         # p95 normal spread of a flat region (P1.2)
+CORE_DEG = 1.0         # a flat region's core turns less than this over half a target edge
+SHARP_DEG = 60.0       # hard edge: sharp and seam (P9.5, P11.6)
+CDT_DEG = 20.0         # flats are refined until no corner is under this
+GUARD_DEG = 15.0       # the guarded collapse never makes a corner under this (P14.4)
+SLIVER_DEG = 8.0       # no corner under this anywhere (P2.8)
+CURVE_SHARE = 0.01     # at most this share of curved triangles with a corner under GUARD_DEG
+FOLD_DEG = 60.0        # a collapse turning a face more than this folds the surface
+BEND_DEG = 11.25       # a curved face tilts at most this from the surface at its corners:
+                       # a curve keeps a vertex every 22.5 degrees, 16 a circle (P9.8)
+LONG = 2.0             # a collapse makes no edge longer than this many target edges
+FLIP_DEG = 10.0        # an edge is flipped only where its two faces turn less than this
+THIN = 0.5             # a region narrower than this many target edges is a crease line
+TINY = 0.25            # ... or smaller than this many target edges squared
+FLAT_MIN = 1.0         # a flat region holds at least this many target edges squared
+CORNER_DEG = 35.0      # a border turning this much over one target edge has a corner (P9.4)
+SNAP = 0.03            # a border run within 3% of its length of a line or arc is snapped (P9.7)
+SNAP_MOVE = 0.2        # ... moving no point more than this many target edges
+QUAD_LO, QUAD_HI = 45.0, 135.0   # corners of a quad made of two flat triangles (P2.16)
+PIXELS = 512           # outline check: pixels across the model's largest size
+OUTLINE_PX = 1.0       # p99 outline difference, in pixels (P9.3)
+SURFACE = 0.25         # p99 two-sided surface distance, in target edges
+CHAIN_W = 10.0         # weight of a border's own quadric against the surface's
+EQ_TRI = math.sqrt(3.0) / 4.0    # area of an equilateral triangle of edge 1
+
+RUNGS = ("R1", "R2", "R3")
+
+
+# ------------------------------------------------------------------------------- small helpers
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    n = np.linalg.norm(v, axis=-1, keepdims=True)
+    return v / np.where(n > 0, n, 1.0)
+
+
+def _cross_area(V: np.ndarray, F: np.ndarray):
+    """(unit normals, areas) of triangles F."""
+    c = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    a = np.linalg.norm(c, axis=1)
+    return c / np.where(a > 0, a, 1.0)[:, None], 0.5 * a
+
+
+def corner_angles(V: np.ndarray, F: np.ndarray) -> np.ndarray:
+    """Corner angles (m, 3) in degrees of triangles F, robust for thin ones (atan2)."""
+    P = V[F]
+    out = np.empty((len(F), 3))
+    for k in range(3):
+        u = P[:, (k + 1) % 3] - P[:, k]
+        w = P[:, (k + 2) % 3] - P[:, k]
+        out[:, k] = np.degrees(np.arctan2(np.linalg.norm(np.cross(u, w), axis=1), (u * w).sum(1)))
+    return out
+
+
+class Topo:
+    """Edges of a triangle mesh: unique edges E (sorted pairs), each face's edges (corner k is
+    the edge from F[:, k] to F[:, k+1]), each edge's face count and, for edges with exactly two
+    faces, the face across each face edge (-1 for open and non-manifold edges)."""
+
+    def __init__(self, F: np.ndarray, nv: int):
+        m = len(F)
+        a = F.ravel()
+        b = np.roll(F, -1, axis=1).ravel()
+        key = np.minimum(a, b).astype(np.int64) * nv + np.maximum(a, b)
+        uk, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+        self.E = np.stack([uk // nv, uk % nv], 1)
+        self.fe = inv.reshape(m, 3)
+        self.count = cnt
+        order = np.argsort(inv, kind="stable")
+        start = np.concatenate([[0], np.cumsum(cnt)])
+        nbr = np.full(m * 3, -1, np.int64)
+        two = np.flatnonzero(cnt == 2)
+        h0, h1 = order[start[two]], order[start[two] + 1]
+        nbr[h0] = h1 // 3
+        nbr[h1] = h0 // 3
+        self.nbr = nbr.reshape(m, 3)
+        self.key = uk
+        self.nv = nv
+
+    def edge_ids(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        """Edge id of each (a, b) pair, -1 where there is no such edge."""
+        k = np.minimum(a, b).astype(np.int64) * self.nv + np.maximum(a, b)
+        i = np.searchsorted(self.key, k)
+        i = np.minimum(i, len(self.key) - 1)
+        return np.where(self.key[i] == k, i, -1)
+
+
+def _components(n: int, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Connected component label (smallest member) of each of n elements joined by pairs (a, b)."""
+    par = np.arange(n)
+    a, b = np.asarray(a, np.int64), np.asarray(b, np.int64)
+    if not len(a):
+        return par
+
+    def root(x):
+        while True:
+            p = par[x]
+            q = par[p]
+            if np.array_equal(p, q):
+                return p
+            par[x] = q
+            x = q
+    while True:
+        ra, rb = root(a), root(b)
+        diff = ra != rb
+        if not diff.any():
+            break
+        lo, hi = np.minimum(ra[diff], rb[diff]), np.maximum(ra[diff], rb[diff])
+        np.minimum.at(par, hi, lo)
+    return root(np.arange(n))
+
+
+class Frame:
+    """The piece's unit frame: centre of its bounding box, its largest extent as 1."""
+
+    def __init__(self, co: np.ndarray):
+        lo, hi = co.min(0), co.max(0)
+        self.c = 0.5 * (lo + hi)
+        self.s = float((hi - lo).max()) or 1.0
+
+    def to(self, co):
+        return (np.asarray(co, np.float64) - self.c) / self.s
+
+    def back(self, V):
+        return np.asarray(V, np.float64) * self.s + self.c
+
+
+# ----------------------------------------------------------------------------------- regions
+
+def smoothed_normals(N: np.ndarray, A: np.ndarray, nbr: np.ndarray, iters: int) -> np.ndarray:
+    """Face normals averaged with their neighbours (by area) a few times, never across a turn
+    of FEATURE_DEG or more: noise goes, creases stay."""
+    s = N.copy()
+    cf = math.cos(math.radians(FEATURE_DEG))
+    g = np.maximum(nbr, 0)
+    for _ in range(iters):
+        acc = s * A[:, None]
+        for k in range(3):
+            ng = s[g[:, k]]
+            w = (nbr[:, k] >= 0) & ((ng * s).sum(1) >= cf)
+            acc += np.where(w[:, None], ng * A[g[:, k]][:, None], 0.0)
+        s = _unit(acc)
+    return s
+
+
+def _spread(s: np.ndarray, nbr: np.ndarray, link: np.ndarray, hops: int) -> np.ndarray:
+    """How far (radians, about) the normals turn within `hops` faces of each face, not across
+    feature lines: the range of each normal component over the neighbourhood."""
+    lo, hi = s.copy(), s.copy()
+    g = np.maximum(nbr, 0)
+    for _ in range(hops):
+        nlo, nhi = lo.copy(), hi.copy()
+        for k in range(3):
+            ok = link[:, k][:, None]
+            nlo = np.where(ok, np.minimum(nlo, lo[g[:, k]]), nlo)
+            nhi = np.where(ok, np.maximum(nhi, hi[g[:, k]]), nhi)
+        lo, hi = nlo, nhi
+    return np.linalg.norm(hi - lo, axis=1)
+
+
+class Regions:
+    """The dense piece split into flat and curved regions (6.1 step 1).
+
+    label (m,) region of each face; flat (k,) whether each region is flat; normal (k, 3) and
+    origin (k, 3) of each flat region's plane."""
+
+    def __init__(self, V, F, L, topo: Topo | None = None, curved=()):
+        self.V, self.F, self.L = V, F, L
+        T = topo or Topo(F, len(V))
+        self.topo = T
+        m = len(F)
+        N, A = _cross_area(V, F)
+        self.N, self.A = N, A
+        el = np.linalg.norm(V[T.E[:, 0]] - V[T.E[:, 1]], axis=1)
+        e = float(np.median(el)) if len(el) else L
+        it = int(np.clip(round((0.25 * L / max(e, 1e-12)) ** 2), 1, 25))
+        s = smoothed_normals(N, A, T.nbr, it)
+        self.S = s
+        g = np.maximum(T.nbr, 0)
+        cf = math.cos(math.radians(FEATURE_DEG))
+        link = (T.nbr >= 0) & ((s[g] * s[:, None, :]).sum(2) > cf)          # not across a feature
+        self.link = link
+        hops = int(np.clip(math.ceil(0.5 * L / max(e, 1e-12)), 1, 12))
+        core = _spread(s, T.nbr, link, hops) <= math.radians(CORE_DEG)
+        label = np.full(m, -1, np.int64)
+        cen = V[F].mean(1)
+        # flat cores: joined across links where both faces are core
+        fa = np.repeat(np.arange(m), 3)
+        fb = T.nbr.ravel()
+        ok = link.ravel() & core[fa] & core[np.maximum(fb, 0)]
+        comp = _components(m, fa[ok], fb[ok])
+        comp = np.where(core, comp, -1)
+        ids, inv, cnt = np.unique(comp[core], return_inverse=True, return_counts=True)
+        carea = np.bincount(inv, weights=A[core], minlength=len(ids))
+        order = np.lexsort((ids, -carea))
+        cosf = math.cos(math.radians(FLAT_DEG))
+        flats_n, flats_o = [], []
+        faces_of = {}
+        corei = np.flatnonzero(core)
+        sidx = np.argsort(inv, kind="stable")
+        starts = np.concatenate([[0], np.cumsum(cnt)])
+        for j in order.tolist():
+            if carea[j] < FLAT_MIN * L * L * 0.25:
+                continue
+            mem = corei[sidx[starts[j]:starts[j + 1]]]
+            if (label[mem] >= 0).any():
+                mem = mem[label[mem] < 0]
+            if not len(mem):
+                continue
+            n0 = _unit((s[mem] * A[mem, None]).sum(0))
+            o0 = (cen[mem] * A[mem, None]).sum(0) / max(A[mem].sum(), 1e-300)
+            # grow from the core over the faces within the cone of its plane
+            reg = np.zeros(m, bool)
+            reg[mem] = True
+            front = mem
+            while len(front):
+                nb = T.nbr[front][link[front]]
+                nb = np.unique(nb[(nb >= 0)])
+                nb = nb[~reg[nb] & (label[nb] < 0)]
+                nb = nb[((s[nb] @ n0) >= cosf) & (np.abs((cen[nb] - o0) @ n0) <= 0.1 * L)]
+                reg[nb] = True
+                front = nb
+            rf = np.flatnonzero(reg)
+            ra = A[rf].sum()
+            if ra < FLAT_MIN * L * L:
+                continue
+            n1 = _unit((s[rf] * A[rf, None]).sum(0))
+            ang = np.degrees(np.arccos(np.clip(s[rf] @ n1, -1, 1)))
+            if _wpct(ang, A[rf], 95) > FLAT_DEG:
+                continue
+            k = len(flats_n)
+            label[rf] = k
+            flats_n.append(n1)
+            flats_o.append((cen[rf] * A[rf, None]).sum(0) / ra)
+            faces_of[k] = rf
+        nflat = len(flats_n)
+        # curved regions: what is left, joined across links
+        rest = label < 0
+        ok = link.ravel() & rest[fa] & rest[np.maximum(fb, 0)]
+        comp = _components(m, fa[ok], fb[ok])
+        u, inv2 = np.unique(comp[rest], return_inverse=True)
+        label[rest] = nflat + inv2
+        nreg = nflat + len(u)
+        flat = np.zeros(nreg, bool)
+        flat[:nflat] = True
+        self.label, self.flat = label, flat
+        self.normal = np.array(flats_n).reshape(-1, 3)
+        self.origin = np.array(flats_o).reshape(-1, 3)
+        self._dissolve()
+        if len(curved):
+            self.make_curved(curved)
+
+    # thin strips (a rounded crease) and tiny islands are given to the regions round them
+    def _dissolve(self):
+        T, L = self.topo, self.L
+        for _ in range(6):
+            lab = self.label
+            nreg = len(self.flat)
+            area = np.bincount(lab, weights=self.A, minlength=nreg)
+            el = np.linalg.norm(self.V[T.E[:, 0]] - self.V[T.E[:, 1]], axis=1)
+            fl = np.repeat(lab, 3)
+            other = np.where(T.nbr.ravel() >= 0, lab[np.maximum(T.nbr.ravel(), 0)], -1)
+            border = other != fl
+            perim = np.bincount(fl[border], weights=el[T.fe.ravel()[border]], minlength=nreg)
+            width = 2.0 * area / np.maximum(perim, 1e-300)
+            has_nb = np.bincount(fl[border & (other >= 0)], minlength=nreg) > 0
+            weak = ((width < THIN * L) | (area < TINY * L * L)) & has_nb
+            if not weak.any():
+                break
+            gone = weak[lab]
+            lab = np.where(gone, -1, lab)
+            g = np.maximum(T.nbr, 0)
+            while (lab < 0).any():
+                todo = np.flatnonzero(lab < 0)
+                cand = lab[g[todo]]
+                cand = np.where(T.nbr[todo] >= 0, cand, -1)
+                # each face takes the neighbouring region whose surface it faces most alike
+                best = np.full(len(todo), -1, np.int64)
+                bestd = np.full(len(todo), -2.0)
+                for k in range(3):
+                    c = cand[:, k]
+                    d = np.where(c >= 0, (self.S[todo] * self.S[g[todo, k]]).sum(1), -3.0)
+                    better = (d > bestd) | ((d == bestd) & (c >= 0) & ((best < 0) | (c < best)))
+                    best = np.where(better & (c >= 0), c, best)
+                    bestd = np.where(better & (c >= 0), d, bestd)
+                if not (best >= 0).any():
+                    lab[todo] = self.label[todo]          # cut off from every other region
+                    break
+                lab[todo] = best
+            self.label = self._renumber(lab)
+
+    def _renumber(self, lab):
+        """Regions numbered 0.. again (flat ones first, in their old order)."""
+        used = np.unique(lab)
+        new = np.full(len(self.flat), -1, np.int64)
+        new[used] = np.arange(len(used))
+        fl = used[self.flat[used]]
+        self.normal, self.origin = self.normal[fl], self.origin[fl]
+        self.flat = self.flat[used]
+        return new[lab]
+
+    def make_curved(self, regs):
+        """Treat the given flat regions as curved (their outline cannot be laid flat)."""
+        regs = [r for r in regs if r < len(self.flat) and self.flat[r]]
+        if not regs:
+            return
+        f = self.flat.copy()
+        f[regs] = False
+        keep = np.flatnonzero(f)
+        self.normal, self.origin = self.normal[keep], self.origin[keep]
+        order = np.concatenate([keep, np.flatnonzero(~f)])
+        new = np.empty(len(f), np.int64)
+        new[order] = np.arange(len(f))
+        self.label = new[self.label]
+        self.flat = f[order]
+
+
+def _wpct(x: np.ndarray, w: np.ndarray, q: float) -> float:
+    if not len(x):
+        return 0.0
+    o = np.argsort(x, kind="stable")
+    c = np.cumsum(w[o])
+    if c[-1] <= 0:
+        return float(np.percentile(x, q))
+    return float(x[o][min(np.searchsorted(c, q / 100.0 * c[-1]), len(x) - 1)])
+
+
+# ------------------------------------------------------------------------------------ chains
+
+def _edge_faces(T: Topo, m: int):
+    """First and second face of each edge (-1 when it has fewer)."""
+    eid = T.fe.ravel()
+    order = np.argsort(eid, kind="stable")
+    start = np.concatenate([[0], np.cumsum(T.count)])
+    f0 = order[start[:-1]] // 3
+    f1 = np.where(T.count >= 2, order[np.minimum(start[:-1] + 1, len(order) - 1)] // 3, -1)
+    return f0, f1
+
+
+def _interp(P: np.ndarray, s: np.ndarray, t: np.ndarray) -> np.ndarray:
+    return np.stack([np.interp(t, s, P[:, k]) for k in range(3)], 1)
+
+
+class Chain:
+    """One region border between two junctions (or a closed loop): its dense vertices in order,
+    the regions on its sides (b = -1 for an open border), its picked vertices (a vertex on every
+    corner and one every target edge) and where each picked vertex snaps to."""
+
+    def __init__(self, verts, edges, a, b, closed):
+        self.verts = np.asarray(verts, np.int64)
+        self.edges = np.asarray(edges, np.int64)
+        self.a, self.b, self.closed = int(a), int(b), bool(closed)
+        self.picks = np.zeros(0, np.int64)       # positions in verts that are pinned
+        self.snap = {}                           # dense vertex -> snapped position
+        self.final = None                        # output vertices in order, after the rebuild
+
+
+def trace_chains(V, F, R: Regions, L: float, reg_scale=None) -> tuple:
+    """(chains, junction mask, border edge mask) of the region borders and open borders of the
+    dense piece (6.1 step 2)."""
+    T = R.topo
+    nv, m = len(V), len(F)
+    lab = R.label
+    nreg = len(R.flat)
+    f0, f1 = _edge_faces(T, m)
+    l0 = lab[f0]
+    l1 = np.where(f1 >= 0, lab[np.maximum(f1, 0)], -1)
+    cnt = T.count
+    border = (cnt != 2) | (l0 != l1)
+    # what kind of border each edge is: the pair of regions, an open border of one region, or
+    # an edge of more than two faces
+    lo, hi = np.minimum(l0, l1), np.maximum(l0, l1)
+    kind = np.where(cnt == 2, lo * (nreg + 2) + hi, np.where(cnt == 1, l0 * (nreg + 2) + nreg + 1, -1))
+    be = np.flatnonzero(border)
+    ends = T.E[be]
+    deg = np.bincount(ends.ravel(), minlength=nv)
+    # incident border edges per vertex (sorted by edge id)
+    vv = ends.ravel()
+    ee = np.repeat(be, 2)
+    o = np.lexsort((ee, vv))
+    vv, ee = vv[o], ee[o]
+    ptr = np.searchsorted(vv, np.arange(nv + 1))
+    junction = np.zeros(nv, bool)
+    junction[deg > 2] = True
+    junction[(deg == 1)] = True
+    two = np.flatnonzero(deg == 2)
+    k0, k1 = kind[ee[ptr[two]]], kind[ee[ptr[two] + 1]]
+    junction[two[(k0 != k1) | (k0 < 0)]] = True
+    visited = np.zeros(len(cnt), bool)
+    E = T.E
+    chains = []
+    eel = ee.tolist()
+    ptrl = ptr.tolist()
+    jl = junction
+
+    def other(e, v):
+        return int(E[e, 1]) if int(E[e, 0]) == v else int(E[e, 0])
+
+    def side(e):
+        if cnt[e] == 2:
+            return int(lo[e]), int(hi[e])
+        return int(l0[e]), -1
+
+    for v in np.flatnonzero(junction).tolist():
+        for e in eel[ptrl[v]:ptrl[v + 1]]:
+            if visited[e]:
+                continue
+            pv, pe = [v], []
+            cur, ce = v, e
+            while True:
+                visited[ce] = True
+                pe.append(ce)
+                nx = other(ce, cur)
+                pv.append(nx)
+                if jl[nx]:
+                    break
+                inc = eel[ptrl[nx]:ptrl[nx + 1]]
+                e2 = inc[0] if inc[0] != ce else inc[1]
+                if visited[e2]:
+                    break
+                cur, ce = nx, e2
+            a, b = side(pe[0])
+            chains.append(Chain(pv, pe, a, b, False))
+    # closed loops with no junction: start at their lowest vertex, towards its lower neighbour
+    for e in be.tolist():
+        if visited[e]:
+            continue
+        pv, pe = [int(E[e, 0])], []
+        cur, ce = int(E[e, 0]), e
+        while not visited[ce]:
+            visited[ce] = True
+            pe.append(ce)
+            nx = other(ce, cur)
+            inc = eel[ptrl[nx]:ptrl[nx + 1]]
+            pv.append(nx)
+            cur, ce = nx, (inc[0] if inc[0] != ce else inc[1])
+        pv = pv[:-1]
+        i = int(np.argmin(pv))
+        pv = pv[i:] + pv[:i]
+        pe = pe[i:] + pe[:i]
+        if pv[-1] < pv[1]:          # go round towards the lower neighbour
+            pv = [pv[0]] + pv[1:][::-1]
+            pe = pe[::-1]
+        a, b = side(pe[0])
+        ch = Chain(pv + [pv[0]], pe, a, b, True)
+        chains.append(ch)
+    return chains, junction, border
+
+
+def _turning(P: np.ndarray, s: np.ndarray, h: float, closed: bool) -> np.ndarray:
+    """Turning angle (degrees) of a polyline at each point, measured over h each way."""
+    S = s[-1]
+    if closed:
+        ext = np.concatenate([P[:-1] - 0, P[:-1], P[:-1]])
+        se = np.concatenate([s[:-1] - S, s[:-1], s[:-1] + S])
+        back = _interp(ext, se, s - h)
+        fwd = _interp(ext, se, s + h)
+    else:
+        back = _interp(P, s, np.maximum(s - h, 0.0))
+        fwd = _interp(P, s, np.minimum(s + h, S))
+    u, w = P - back, fwd - P
+    nu, nw = np.linalg.norm(u, axis=1), np.linalg.norm(w, axis=1)
+    c = (u * w).sum(1) / np.maximum(nu * nw, 1e-300)
+    ang = np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
+    return np.where((nu > 0) & (nw > 0), ang, 0.0)
+
+
+def _fit_run(P: np.ndarray, L: float):
+    """Where the points of a border run go when it is snapped (P9.7): onto the chord between its
+    ends when it is near-straight, onto its circle when it is near-round, else None."""
+    S = float(np.linalg.norm(np.diff(P, axis=0), axis=1).sum())
+    if S <= 0 or len(P) < 3:
+        return None
+    tol = min(SNAP * S, SNAP_MOVE * L)
+    a, b = P[0], P[-1]
+    d = b - a
+    dd = float(d @ d)
+    if dd > 0:
+        t = np.clip(((P - a) @ d) / dd, 0.0, 1.0)
+        on = a + t[:, None] * d
+        if np.linalg.norm(P - on, axis=1).max() <= tol:
+            return on
+    # circle: plane of the run, then a least-squares circle in it
+    c0 = P.mean(0)
+    _u, sv, vt = np.linalg.svd(P - c0)
+    if sv[0] <= 0:
+        return None
+    ex, ey, nz = vt[0], vt[1], vt[2]
+    if np.abs((P - c0) @ nz).max() > tol:
+        return None
+    x, y = (P - c0) @ ex, (P - c0) @ ey
+    M = np.stack([x, y, np.ones_like(x)], 1)
+    try:
+        sol, *_ = np.linalg.lstsq(M, x * x + y * y, rcond=None)
+    except np.linalg.LinAlgError:
+        return None
+    cx, cy = sol[0] / 2, sol[1] / 2
+    r2 = sol[2] + cx * cx + cy * cy
+    if r2 <= 0:
+        return None
+    r = math.sqrt(r2)
+    if r > 50 * S:
+        return None
+    dx, dy = x - cx, y - cy
+    rr = np.hypot(dx, dy)
+    if np.abs(rr - r).max() > tol or (rr <= 0).any():
+        return None
+    k = r / rr
+    return c0 + (cx + dx * k)[:, None] * ex + (cy + dy * k)[:, None] * ey
+
+
+def plan_chain(ch: Chain, V: np.ndarray, L: float, junction: np.ndarray) -> None:
+    """Pick the chain's pinned vertices: its ends, a vertex on every corner (P9.4) and one every
+    target edge between them; and where each snaps to (P9.7)."""
+    P = V[ch.verts]
+    seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    S = float(s[-1])
+    n = len(P)
+    h = 0.5 * L
+    ang = _turning(P, s, h, ch.closed)
+    cand = [i for i in np.lexsort((np.arange(n), -ang)).tolist()
+            if ang[i] >= CORNER_DEG and 0 < i < n - 1]
+    corners = []
+    for i in cand:
+        if all(abs(s[i] - s[j]) >= h and (not ch.closed or S - abs(s[i] - s[j]) >= h) for j in corners):
+            if ch.closed or (s[i] >= h and S - s[i] >= h):
+                corners.append(i)
+    corners.sort()
+    if ch.closed and corners:
+        # start the loop on its first corner
+        i0 = corners[0]
+        verts = np.concatenate([ch.verts[i0:-1], ch.verts[:i0 + 1]])
+        ch.verts = verts
+        ch.edges = np.concatenate([ch.edges[i0:], ch.edges[:i0]])
+        P = V[verts]
+        seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+        s = np.concatenate([[0.0], np.cumsum(seg)])
+        corners = sorted((c - i0) % (n - 1) for c in corners)
+    stops = sorted(set([0, n - 1] + corners))
+    picks = []
+    for i0, i1 in zip(stops, stops[1:]):
+        Sr = s[i1] - s[i0]
+        nseg = max(1, int(round(Sr / L)))
+        if ch.closed and len(stops) == 2:
+            nseg = max(3, nseg)
+        prev = i0
+        run = [i0]
+        for j in range(1, nseg):
+            t = s[i0] + j * Sr / nseg
+            k = int(np.clip(np.searchsorted(s, t), 1, len(s) - 1))
+            k = k if abs(s[k] - t) <= abs(s[k - 1] - t) else k - 1
+            k = max(k, prev + 1)
+            if k >= i1:
+                break
+            run.append(k)
+            prev = k
+        run.append(i1)
+        picks.extend(run[:-1])
+        fit = _fit_run(P[i0:i1 + 1], L)
+        if fit is not None:
+            for k in run[1:-1]:
+                ch.snap[int(ch.verts[k])] = fit[k - i0]
+    picks.append(n - 1)
+    ch.picks = np.array(sorted(set(picks)), np.int64)
+
+
+# ---------------------------------------------------------------------------- guarded collapse
+
+def _ranges(starts: np.ndarray, counts: np.ndarray) -> np.ndarray:
+    """Concatenated aranges starts[i] .. starts[i] + counts[i]."""
+    if not len(counts):
+        return np.zeros(0, np.int64)
+    tot = int(counts.sum())
+    if tot == 0:
+        return np.zeros(0, np.int64)
+    rep = np.repeat(starts - np.concatenate([[0], np.cumsum(counts)[:-1]]), counts)
+    return rep + np.arange(tot)
+
+
+def _quadrics(V, F, cons):
+    n = len(V)
+    N, A = _cross_area(V, F)
+    d = -(N * V[F[:, 0]]).sum(1)
+    pl = np.concatenate([N, d[:, None]], 1)
+    K = A[:, None, None] * pl[:, :, None] * pl[:, None, :]
+    Q = np.zeros((n, 4, 4))
+    for k in range(3):
+        np.add.at(Q, F[:, k], K)
+    if len(cons):
+        # a border's own planes: through each border edge, square to its faces
+        T = Topo(F, n)
+        ids = T.edge_ids(cons[:, 0], cons[:, 1])
+        f0, f1 = _edge_faces(T, len(F))
+        for ff in (f0, f1):
+            ok = ids >= 0
+            f = ff[np.maximum(ids, 0)]
+            ok &= f >= 0
+            if not ok.any():
+                continue
+            u, w = V[cons[ok, 0]], V[cons[ok, 1]]
+            e = w - u
+            mpl = _unit(np.cross(e, N[f[ok]]))
+            dd = -(mpl * u).sum(1)
+            p = np.concatenate([mpl, dd[:, None]], 1)
+            K2 = (CHAIN_W * (e * e).sum(1))[:, None, None] * p[:, :, None] * p[:, None, :]
+            np.add.at(Q, cons[ok, 0], K2)
+            np.add.at(Q, cons[ok, 1], K2)
+    return Q
+
+
+def _cons_keys(cons, n):
+    ck = np.minimum(cons[:, 0], cons[:, 1]) * n + np.maximum(cons[:, 0], cons[:, 1])
+    o = np.argsort(ck, kind="stable")
+    return ck[o], cons[o, 2]
+
+
+def _independent(fv, fr, count, n, rounds: int = 4) -> np.ndarray:
+    """Which of `count` operations (ranked 0.. by preference) to take together: each touches the
+    vertices fv (pairs fv, fr = operation); an operation is taken when no better one still in
+    the running touches any of its vertices. A few passes, each taking the best of what is
+    left (a maximal set, almost)."""
+    taken = np.zeros(count, bool)
+    out = np.zeros(count, bool)
+    blocked = np.zeros(n, bool)
+    alive = np.ones(count, bool)
+    for _ in range(rounds):
+        hit = np.bincount(fr[blocked[fv]], minlength=count) > 0
+        alive &= ~hit & ~taken
+        if not alive.any():
+            break
+        m = alive[fr]
+        mr = np.full(n, count, np.int64)
+        np.minimum.at(mr, fv[m], fr[m])
+        lost = np.bincount(fr[m & (mr[fv] != fr)], minlength=count) > 0
+        new = alive & ~lost
+        if not new.any():
+            break
+        out |= new
+        taken |= new
+        blocked[fv[new[fr]]] = True
+    return out
+
+
+def _flip_pass(V, F, flab, ck, n, cosf) -> int:
+    """Delaunay edge flips on edges inside one region whose faces lie almost in one plane: a
+    flip that raises the smallest corner and turns neither face over. Returns how many."""
+    m = len(F)
+    if m < 2:
+        return 0
+    T = Topo(F, n)
+    f0, f1 = _edge_faces(T, m)
+    e = np.flatnonzero((T.count == 2) & ~np.isin(T.key, ck))
+    e = e[flab[f0[e]] == flab[f1[e]]]
+    if not len(e):
+        return 0
+    a, b = f0[e], f1[e]
+    N, _A = _cross_area(V, F)
+    e = e[(N[a] * N[b]).sum(1) >= math.cos(math.radians(FLIP_DEG))]
+    a, b = f0[e], f1[e]
+    if not len(e):
+        return 0
+    p, q = T.E[e, 0], T.E[e, 1]
+    Fa = F[a]
+    ka = np.argmax(Fa == p[:, None], axis=1)
+    fwd = Fa[np.arange(len(e)), (ka + 1) % 3] == q
+    p, q = np.where(fwd, p, q), np.where(fwd, q, p)
+    r = Fa.sum(1) - p - q
+    s = F[b].sum(1) - p - q
+    ok = (r != s) & (T.edge_ids(r, s) < 0)
+    na = np.stack([p, s, r], 1)
+    nb = np.stack([s, q, r], 1)
+    ang_old = np.minimum(corner_angles(V, F[a]).min(1), corner_angles(V, F[b]).min(1))
+    ang_new = np.minimum(corner_angles(V, na).min(1), corner_angles(V, nb).min(1))
+    ok &= ang_new > ang_old + 1e-6
+    n1, a1 = _cross_area(V, na)
+    n2, a2 = _cross_area(V, nb)
+    ok &= (a1 > 0) & (a2 > 0) & ((n1 * N[a]).sum(1) >= cosf) & ((n2 * N[b]).sum(1) >= cosf)
+    idx = np.flatnonzero(ok)
+    if not len(idx):
+        return 0
+    gain = ang_new[idx] - ang_old[idx]
+    o = np.lexsort((T.key[e[idx]], -np.round(gain, 9)))
+    idx = idx[o]
+    rk = np.arange(len(idx))
+    fv = np.concatenate([a[idx], b[idx]])
+    fr = np.concatenate([rk, rk])
+    take = _independent(fv, fr, len(idx), m)
+    idx = idx[take]
+    # two flips never make the same new edge
+    nk = np.minimum(r[idx], s[idx]) * n + np.maximum(r[idx], s[idx])
+    _u, first = np.unique(nk, return_index=True)
+    idx = idx[np.sort(first)]
+    F[a[idx]] = na[idx]
+    F[b[idx]] = nb[idx]
+    return int(len(idx))
+
+
+def _surface_normals(V, F, flab, S):
+    """Each vertex's surface normal on each region round it (region-local, so a crease vertex
+    has one per side): sorted keys vertex * k + region and their unit normals."""
+    _N, A = _cross_area(V, F)
+    k = int(flab.max()) + 1 if len(flab) else 1
+    key = F.ravel() * k + np.repeat(flab, 3)
+    u, inv = np.unique(key, return_inverse=True)
+    acc = np.zeros((len(u), 3))
+    np.add.at(acc, inv, np.repeat(S * A[:, None], 3, axis=0))
+    return u, _unit(acc), k
+
+
+def guarded_collapse(V, F, flab, pinned, cv, cons, target: int, L: float, guard: float = GUARD_DEG,
+                     S=None):
+    """Forge's guarded quadric collapse (6.1 step 4). Vertices are removed into a neighbour
+    (half-edge collapses: no point moves) cheapest first, in rounds of collapses far enough
+    apart not to touch each other, with Delaunay flips of near-flat edges between rounds. A
+    collapse is refused when it would make a corner under `guard` degrees (unless the face had a
+    smaller one already), an edge longer than LONG target edges, turn a face more than FOLD_DEG
+    or break the surface (link condition), or tilt a face more than BEND_DEG from the surface
+    normals at its corners (S: the dense faces' smoothed normals). Pinned vertices stay; a
+    vertex on a border (cv >= 0)
+    only goes along its own border (cons rows: u, w, border id). Stops at `target` faces, then
+    keeps removing border vertices that are not pinned until none can go.
+
+    Returns (faces, their labels, border edges, rounds)."""
+    n = len(V)
+    F = np.asarray(F, np.int64).copy()
+    flab = np.asarray(flab, np.int64).copy()
+    cons = np.asarray(cons, np.int64).reshape(-1, 3).copy()
+    Q = _quadrics(V, F, cons)
+    qstep = 1e-9 * L ** 4
+    cosf = math.cos(math.radians(FOLD_DEG))
+    area_eps = 1e-10 * L * L
+    bend = None if S is None else _surface_normals(V, F, flab, np.asarray(S, np.float64))
+    phase = 0
+    rounds = 0
+    while rounds < 1000 and len(F):
+        rounds += 1
+        m = len(F)
+        if phase == 0 and m <= target:
+            phase = 1
+        ck, cch = _cons_keys(cons, n)
+        flips = _flip_pass(V, F, flab, ck, n, cosf)
+        sel = _collapse_round(V, F, flab, Q, pinned, cv, ck, cch, n, phase, target, guard, cosf,
+                              area_eps, LONG * L, qstep, bend)
+        if sel is None:
+            if flips:
+                continue
+            if phase == 0:
+                phase = 1
+                continue
+            break
+        a_s, b_s = sel
+        remap = np.arange(n)
+        remap[a_s] = b_s
+        Q[b_s] += Q[a_s]
+        F = remap[F]
+        live = (F[:, 0] != F[:, 1]) & (F[:, 1] != F[:, 2]) & (F[:, 2] != F[:, 0])
+        F, flab = F[live], flab[live]
+        if len(cons):
+            cons[:, :2] = remap[cons[:, :2]]
+            cons = cons[cons[:, 0] != cons[:, 1]]
+    ck, _c = _cons_keys(cons, n)
+    for _ in range(4):
+        if not _flip_pass(V, F, flab, ck, n, cosf):
+            break
+    return F, flab, cons, rounds
+
+
+def _collapse_round(V, F, flab, Q, pinned, cv, ck, cch, n, phase, target, guard, cosf, area_eps, longest,
+                    qstep, bend):
+    """One round of collapses far enough apart not to touch: (removed, kept) or None."""
+    m = len(F)
+    T = Topo(F, n)
+    E, cnt = T.E, T.count
+    nE = len(E)
+    bnd = np.zeros(n, bool)
+    bnd[E[cnt == 1].ravel()] = True
+    ca = np.concatenate([E[:, 0], E[:, 1]])
+    cb = np.concatenate([E[:, 1], E[:, 0]])
+    ce = np.concatenate([np.arange(nE), np.arange(nE)])
+    ok = ~pinned[ca] & (cnt[ce] <= 2)
+    if len(ck):
+        pos = np.minimum(np.searchsorted(ck, T.key[ce]), len(ck) - 1)
+        chain_e = np.where(ck[pos] == T.key[ce], cch[pos], -1)
+    else:
+        chain_e = np.full(len(ce), -1)
+    isch = cv[ca] >= 0
+    ok &= np.where(isch, chain_e == cv[ca], chain_e < 0)
+    ok &= ~(bnd[ca] & bnd[cb] & (cnt[ce] == 2))
+    if phase == 1:
+        ok &= isch
+    idx = np.flatnonzero(ok)
+    if not len(idx):
+        return None
+    # link condition: a and b share exactly the vertices opposite their edge
+    o = np.lexsort((cb, ca))
+    A_s, B_s = ca[o], cb[o]
+    ptr = np.searchsorted(A_s, np.arange(n + 1))
+    adjkey = A_s * n + B_s
+    a_i, b_i = ca[idx], cb[idx]
+    dega = ptr[a_i + 1] - ptr[a_i]
+    rep = np.repeat(np.arange(len(idx)), dega)
+    q = b_i[rep] * n + B_s[_ranges(ptr[a_i], dega)]
+    pos = np.minimum(np.searchsorted(adjkey, q), len(adjkey) - 1)
+    common = np.bincount(rep[adjkey[pos] == q], minlength=len(idx))
+    idx = idx[common == cnt[ce[idx]]]
+    if not len(idx):
+        return None
+    a_i, b_i = ca[idx], cb[idx]
+    vh = np.concatenate([V[b_i], np.ones((len(idx), 1))], 1)
+    cost = np.einsum("ki,kij,kj->k", vh, Q[a_i] + Q[b_i], vh)
+    cq = np.round(np.maximum(cost, 0.0) / qstep)
+    # each vertex's cheapest way out that passes the guard
+    o = np.lexsort((b_i, cq, a_i))
+    idx, a_i, b_i, cq = idx[o], a_i[o], b_i[o], cq[o]
+    bad = _guard_bad(V, F, a_i, b_i, guard, cosf, area_eps, longest, flab, bend)
+    idx, a_i, b_i, cq = idx[~bad], a_i[~bad], b_i[~bad], cq[~bad]
+    if not len(idx):
+        return None
+    first = np.concatenate([[True], a_i[1:] != a_i[:-1]])
+    idx, a_i, b_i, cq = idx[first], a_i[first], b_i[first], cq[first]
+    rem = cnt[ce[idx]]
+    o = np.lexsort((a_i, cq))
+    a_i, b_i, cq, rem = a_i[o], b_i[o], cq[o], rem[o]
+    if phase == 0:
+        # only the cheapest of what is still needed is open this round
+        k = int(np.searchsorted(np.cumsum(rem), m - target, side="right"))
+        keep = cq <= cq[max(1, min(len(cq), k)) - 1]
+        a_i, b_i, rem = a_i[keep], b_i[keep], rem[keep]
+    r = np.arange(len(a_i))
+    dega = ptr[a_i + 1] - ptr[a_i]
+    fv = np.concatenate([a_i, b_i, B_s[_ranges(ptr[a_i], dega)]])
+    fr = np.concatenate([r, r, np.repeat(r, dega)])
+    take = _independent(fv, fr, len(a_i), n)
+    a_s, b_s, rem_s = a_i[take], b_i[take], rem[take]
+    if phase == 0:
+        k = max(1, int(np.searchsorted(np.cumsum(rem_s), m - target, side="right")))
+        a_s, b_s = a_s[:k], b_s[:k]
+    if not len(a_s):
+        return None
+    return a_s, b_s
+
+
+def _longest(V, F):
+    P = V[F]
+    return np.max(np.stack([np.linalg.norm(P[:, k] - P[:, (k + 1) % 3], axis=1) for k in range(3)], 1), axis=1)
+
+
+def _tilt(V, Fx, nx, lab, bend):
+    """Smallest cosine between each face's normal and the surface normals at its corners."""
+    u, un, k = bend
+    out = np.ones(len(Fx))
+    for c in range(3):
+        key = Fx[:, c] * k + lab
+        pos = np.minimum(np.searchsorted(u, key), len(u) - 1)
+        hit = u[pos] == key
+        out = np.where(hit, np.minimum(out, (un[pos] * nx).sum(1)), out)
+    return out
+
+
+def _guard_bad(V, F, a_i, b_i, guard, cosf, area_eps, longest=np.inf, flab=None, bend=None) -> np.ndarray:
+    """Whether each collapse a -> b would fold a face, flatten one, make a new thin corner, a
+    new edge longer than `longest` or a face tilted from the surface more than BEND_DEG."""
+    n = len(V)
+    m = len(F)
+    vf = F.ravel()
+    o = np.argsort(vf, kind="stable")
+    fid = o // 3
+    ptr = np.searchsorted(vf[o], np.arange(n + 1))
+    deg = ptr[a_i + 1] - ptr[a_i]
+    bad = np.zeros(len(a_i), bool)
+    rep_all = np.repeat(np.arange(len(a_i)), deg)
+    fs_all = fid[_ranges(ptr[a_i], deg)]
+    step = 1_000_000
+    for s0 in range(0, len(rep_all), step):
+        rep = rep_all[s0:s0 + step]
+        fs = fs_all[s0:s0 + step]
+        Fo = F[fs]
+        bb = b_i[rep][:, None]
+        keep = ~(Fo == bb).any(1)
+        rep, Fo = rep[keep], Fo[keep]
+        Fn = np.where(Fo == a_i[rep][:, None], b_i[rep][:, None], Fo)
+        no, _ao = _cross_area(V, Fo)
+        nn, an = _cross_area(V, Fn)
+        ango = corner_angles(V, Fo).min(1)
+        angn = corner_angles(V, Fn).min(1)
+        b = (an <= area_eps) | ((nn * no).sum(1) < cosf) | ((angn < guard) & (angn < ango - 1e-9))
+        b |= (_longest(V, Fn) > longest) & (_longest(V, Fn) > _longest(V, Fo) + 1e-12)
+        if bend is not None:
+            lab = flab[fs[keep]]
+            cb = math.cos(math.radians(BEND_DEG))
+            tn, to = _tilt(V, Fn, nn, lab, bend), _tilt(V, Fo, no, lab, bend)
+            b |= (tn < cb) & (tn < to - 1e-9)
+        bad |= np.bincount(rep[b], minlength=len(a_i)) > 0
+    del m
+    return bad
+
+
+# ------------------------------------------------------------------------------- flat regions
+
+def _basis(n: np.ndarray):
+    """Two unit vectors square to n and to each other (u x v = n), chosen the same way always."""
+    a = np.zeros(3)
+    a[int(np.argmin(np.abs(n)))] = 1.0
+    u = _unit(np.cross(a, n))
+    return u, np.cross(n, u)
+
+
+def _even_odd(P: np.ndarray, A: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """Whether each 2D point P lies inside the outline made of segments A-B (even-odd rule)."""
+    if not len(P) or not len(A):
+        return np.zeros(len(P), bool)
+    inside = np.zeros(len(P), bool)
+    step = max(1, 4_000_000 // max(len(A), 1))
+    for s0 in range(0, len(P), step):
+        p = P[s0:s0 + step]
+        y = p[:, 1][:, None]
+        ay, by = A[:, 1][None, :], B[:, 1][None, :]
+        cross = (ay > y) != (by > y)
+        t = (y - ay) / np.where(by != ay, by - ay, 1.0)
+        x = A[:, 0][None, :] + t * (B[:, 0] - A[:, 0])[None, :]
+        inside[s0:s0 + step] = ((cross & (x > p[:, 0][:, None])).sum(1) % 2) == 1
+    return inside
+
+
+def _signed2(P: np.ndarray, T: np.ndarray) -> np.ndarray:
+    a, b, c = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+    return (b - a)[:, 0] * (c - a)[:, 1] - (b - a)[:, 1] * (c - a)[:, 0]
+
+
+def _angles2(P: np.ndarray, T: np.ndarray) -> np.ndarray:
+    P3 = np.concatenate([P, np.zeros((len(P), 1))], 1)
+    return corner_angles(P3, T)
+
+
+class FlatFail(Exception):
+    """A flat region whose outline cannot be laid flat (it crosses itself in its plane)."""
+
+
+def _seg_dist(P: np.ndarray, A: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """Distance from each 2D point P to the nearest segment A-B."""
+    if not len(P):
+        return np.zeros(0)
+    out = np.full(len(P), np.inf)
+    d = B - A
+    dd = np.maximum((d * d).sum(1), 1e-300)
+    step = max(1, 2_000_000 // max(len(A), 1))
+    for s0 in range(0, len(P), step):
+        p = P[s0:s0 + step][:, None, :]
+        t = np.clip(((p - A[None]) * d[None]).sum(2) / dd[None], 0.0, 1.0)
+        q = A[None] + t[:, :, None] * d[None]
+        out[s0:s0 + step] = np.linalg.norm(p - q, axis=2).min(1)
+    return out
+
+
+def _circle(P: np.ndarray, T: np.ndarray):
+    """Circumcentres (t, 2) and radii of 2D triangles."""
+    a, b, c = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+    d = 2.0 * (a[:, 0] * (b[:, 1] - c[:, 1]) + b[:, 0] * (c[:, 1] - a[:, 1]) + c[:, 0] * (a[:, 1] - b[:, 1]))
+    d = np.where(np.abs(d) > 1e-300, d, 1e-300)
+    aa, bb, cc = (a * a).sum(1), (b * b).sum(1), (c * c).sum(1)
+    ux = (aa * (b[:, 1] - c[:, 1]) + bb * (c[:, 1] - a[:, 1]) + cc * (a[:, 1] - b[:, 1])) / d
+    uy = (aa * (c[:, 0] - b[:, 0]) + bb * (a[:, 0] - c[:, 0]) + cc * (b[:, 0] - a[:, 0])) / d
+    cen = np.stack([ux, uy], 1)
+    return cen, np.linalg.norm(a - cen, axis=1)
+
+
+def _inside(T: np.ndarray, seg: np.ndarray, n: int) -> np.ndarray:
+    """Which triangles (counter-clockwise) of a triangulation lie inside an outline whose
+    segments seg (a, b) each have the inside on their left: the triangle holding a -> b is inside,
+    and so is every triangle reached from one without crossing the outline. Purely by who
+    touches whom: no point-in-polygon test, which slivers along a straight outline would fool."""
+    if not len(T):
+        return np.zeros(0, bool)
+    Tp = Topo(T, n)
+    sk = np.minimum(seg[:, 0], seg[:, 1]) * n + np.maximum(seg[:, 0], seg[:, 1])
+    f0, f1 = _edge_faces(Tp, len(T))
+    join = (Tp.count == 2) & ~np.isin(Tp.key, sk)
+    comp = _components(len(T), f0[join], f1[join])
+    he = np.stack([T.ravel(), np.roll(T, -1, axis=1).ravel()], 1)
+    hk = he[:, 0] * n + he[:, 1]
+    seed = np.isin(hk, seg[:, 0] * n + seg[:, 1]).reshape(-1, 3).any(1)
+    return np.isin(comp, comp[seed])
+
+
+def rebuild_flat(P3: np.ndarray, seg: np.ndarray, normal: np.ndarray, origin: np.ndarray, L: float,
+                 surface=None):
+    """Constrained Delaunay triangulation of a flat region's outline (6.1 step 3).
+
+    P3 (k, 3): the outline's points; seg (s, 2): its segments (indices into P3) with the region
+    on their left seen along `normal`, any number of loops (holes kept). Where a corner falls under CDT_DEG, or a triangle strays from
+    the dense surface (`surface`: a BVH of the region, or None), points of a triangular grid at
+    the target edge L (half a target edge clear of the outline) are added inside that triangle's
+    circumcircle, and the outline is triangulated again (a short loop). Every outline segment
+    must stay an edge. Returns (points (k + i, 3): the outline's then the new ones, lifted onto
+    the dense surface; triangles (t, 3); corners still under CDT_DEG)."""
+    from mathutils import Vector
+    from mathutils.geometry import delaunay_2d_cdt
+    u, v = _basis(normal)
+    P2 = np.stack([(P3 - origin) @ u, (P3 - origin) @ v], 1)
+    k0 = len(P2)
+    SA, SB = P2[seg[:, 0]], P2[seg[:, 1]]
+    skey = set((min(a, b), max(a, b)) for a, b in seg.tolist())
+    # the grid: equilateral rows at the target edge, anchored on the region's own centre
+    h = L * math.sqrt(3.0) / 2.0
+    lo, hi = P2.min(0), P2.max(0)
+    j = np.arange(math.floor(lo[1] / h) - 1, math.ceil(hi[1] / h) + 2)
+    i = np.arange(math.floor(lo[0] / L) - 1, math.ceil(hi[0] / L) + 2)
+    gi, gj = np.meshgrid(i, j)
+    G = np.stack([(gi + 0.5 * (gj % 2)) * L, gj * h], -1).reshape(-1, 2)
+    G = G[_even_odd(G, SA, SB)]
+    G = G[_seg_dist(G, SA, SB) >= 0.5 * L]
+    used = np.zeros(len(G), bool)
+    pts = P2.copy()
+    tol = 0.5 * SURFACE * L
+    lifted = [p for p in P3]
+
+    def lift(p2):
+        p = origin + p2[0] * u + p2[1] * v
+        if surface is not None:
+            hit = surface.find_nearest(Vector(p))
+            if hit[0] is not None:
+                return np.array(hit[0])
+        return p
+
+    tris = np.zeros((0, 3), np.int64)
+    left = 0
+    for _it in range(12):
+        out = delaunay_2d_cdt([Vector((float(x), float(y))) for x, y in pts],
+                              [tuple(map(int, e)) for e in seg], [], 0, 1e-9 * L, True)
+        verts, edges, faces, ov = out[0], out[1], out[2], out[3]
+        if len(verts) != len(pts) or any(len(x) != 1 for x in ov):
+            raise FlatFail("a flat panel's outline crosses itself")
+        perm = np.array([x[0] for x in ov], np.int64)
+        got = set((min(perm[a], perm[b]), max(perm[a], perm[b])) for a, b in edges)
+        if not skey <= got:
+            raise FlatFail("a flat panel lost part of its outline")
+        T = perm[np.array(faces, np.int64).reshape(-1, 3)] if faces else np.zeros((0, 3), np.int64)
+        sa = _signed2(pts, T)
+        T = T[np.abs(sa) > 1e-12 * L * L]          # slivers of three points on one line
+        sa = sa[np.abs(sa) > 1e-12 * L * L]
+        T[sa < 0] = T[sa < 0][:, ::-1]
+        T = T[_inside(T, seg, len(pts))]
+        he = set(zip(T.ravel().tolist(), np.roll(T, -1, axis=1).ravel().tolist()))
+        if not all((a, b) in he and (b, a) not in he for a, b in seg.tolist()):
+            raise FlatFail("a flat panel's outline is not one clean border")
+        tris = T
+        ang = _angles2(pts, T)
+        # the outline's own sharp corners: a boundary point whose whole inside angle is small
+        tot = np.zeros(len(pts))
+        np.add.at(tot, T.ravel(), ang.ravel())
+        forced = (T < k0) & (tot[T] < CDT_DEG + 1e-6)
+        todo = np.where(forced, 180.0, ang).min(1) < CDT_DEG
+        if surface is not None and len(T):
+            c3 = np.array(lifted)[T].mean(1)
+            dev = np.array([surface.find_nearest(Vector(p))[3] or 0.0 for p in c3])
+            todo |= dev > tol
+        todo = np.flatnonzero(todo)
+        left = len(todo)
+        if not left:
+            break
+        cen, rad = _circle(pts, T[todo])
+        free = np.flatnonzero(~used)
+        add = np.zeros(len(G), bool)
+        for s0 in range(0, len(todo), 256):
+            d = np.linalg.norm(G[free][:, None, :] - cen[None, s0:s0 + 256], axis=2)
+            add[free[(d < rad[None, s0:s0 + 256]).any(1)]] = True
+        if not add.any():
+            break
+        used |= add
+        new = G[add]
+        pts = np.concatenate([pts, new])
+        lifted.extend(lift(p) for p in new)
+    return np.array(lifted), tris, left
+
+
+# ------------------------------------------------------------------------------------ result
+
+class Result:
+    """A rebuilt piece in its unit frame: points V, triangles (the exported diagonals), the region
+    of each triangle and whether each region is flat, the border edges it was built on, the
+    triangle pairs that are quads and the sharp (= seam) edges."""
+
+    def __init__(self, V, tris, region, flat, chain, rung):
+        self.V = np.asarray(V, np.float64)
+        self.tris = np.asarray(tris, np.int64).reshape(-1, 3)
+        self.region = np.asarray(region, np.int64)
+        self.flat = np.asarray(flat, bool)
+        self.chain = np.asarray(chain, np.int64).reshape(-1, 2)
+        self.rung = rung
+        self.quads = np.zeros((0, 2), np.int64)
+        self.sharp = np.zeros((0, 2), np.int64)
+        self.info: dict = {}
+
+    def curved_tris(self) -> np.ndarray:
+        return ~self.flat[self.region] if len(self.flat) else np.ones(len(self.tris), bool)
+
+
+def _walk(rows: np.ndarray, start: int, end: int, closed: bool, toward: int = -1) -> list:
+    """The vertices of one border after the collapse, from start to end along its edges (a
+    closed border goes round from start the way that meets `toward` first)."""
+    nb: dict = {}
+    for u, w in rows.tolist():
+        nb.setdefault(u, []).append(w)
+        nb.setdefault(w, []).append(u)
+
+    def go(first):
+        seq = [start, first]
+        prev, cur = start, first
+        for _ in range(len(rows) + 1):
+            if cur == end:
+                return seq
+            nxt = [x for x in nb.get(cur, []) if x != prev]
+            if len(nxt) != 1:
+                return None
+            prev, cur = cur, nxt[0]
+            seq.append(cur)
+        return None
+    for first in sorted(nb.get(start, [])):
+        seq = go(first)
+        if seq is not None and (not closed or toward < 0 or toward in seq[:len(seq) // 2 + 1]):
+            return seq
+    raise FlatFail("a border broke in the collapse")
+
+
+def _move_guarded(Vn, F, moves: dict, guard: float) -> int:
+    """Move border vertices to where they snap, each only if no face round it folds or gets a
+    new thin corner. Returns how many moved."""
+    if not moves or not len(F):
+        return 0
+    vf: dict = {}
+    for f, tri in enumerate(F.tolist()):
+        for v in tri:
+            if v in moves:
+                vf.setdefault(v, []).append(f)
+    cosf = math.cos(math.radians(30.0))
+    moved = 0
+    for v in sorted(moves):
+        fs = np.array(vf.get(v, []), np.int64)
+        if not len(fs):
+            Vn[v] = moves[v]
+            moved += 1
+            continue
+        old = Vn[v].copy()
+        no, _ = _cross_area(Vn, F[fs])
+        ao = corner_angles(Vn, F[fs]).min(1)
+        Vn[v] = moves[v]
+        nn, an = _cross_area(Vn, F[fs])
+        angn = corner_angles(Vn, F[fs]).min(1)
+        if ((nn * no).sum(1) < cosf).any() or (an <= 0).any() or ((angn < guard) & (angn < ao - 1e-9)).any():
+            Vn[v] = old
+        else:
+            moved += 1
+    return moved
+
+
+def _left_of(ch: Chain, r: int, F, label, f0, f1) -> bool:
+    """Whether region r lies on the left of the chain going forward (its own faces wind the
+    chain's first edge forward)."""
+    e = int(ch.edges[0])
+    u, w = int(ch.verts[0]), int(ch.verts[1])
+    for f in (f0[e], f1[e]):
+        if f >= 0 and label[f] == r:
+            t = F[f].tolist()
+            i = t.index(u)
+            return t[(i + 1) % 3] == w
+    raise FlatFail("a border lost its region")
+
+
+def region_rebuild(V, F, L, *, scale=None, curved=()) -> Result:
+    """R1: the region rebuild of one dense piece (6.1 steps 1-5) at target edge L (unit frame).
+    `scale` (per face, default 1) widens the target edge where faces are never seen."""
+    from mathutils.bvhtree import BVHTree
+    V = np.asarray(V, np.float64)
+    F = np.asarray(F, np.int64)
+    nv = len(V)
+    sc = np.ones(len(F)) if scale is None else np.asarray(scale, np.float64)
+    R = Regions(V, F, L, curved=curved)
+    nreg = len(R.flat)
+    rs = np.bincount(R.label, weights=R.A * sc, minlength=nreg) / np.maximum(
+        np.bincount(R.label, weights=R.A, minlength=nreg), 1e-300)
+    chains, junction, _border = trace_chains(V, F, R, L)
+    pinned = junction.copy()
+    curved_reg = ~R.flat
+    touch = []
+    for ch in chains:
+        lc = L * min(rs[ch.a], rs[ch.b] if ch.b >= 0 else rs[ch.a])
+        plan_chain(ch, V, lc, junction)
+        pinned[ch.verts[ch.picks]] = True
+        touch.append(bool(curved_reg[ch.a] or (ch.b >= 0 and curved_reg[ch.b])))
+    fc = curved_reg[R.label]
+    cv = np.full(nv, -1, np.int64)
+    cons = []
+    T = R.topo
+    for i, ch in enumerate(chains):
+        if not touch[i]:
+            continue
+        inner = ch.verts[1:-1]
+        cv[inner[~pinned[inner]]] = i
+        e = T.E[ch.edges]
+        cons.append(np.concatenate([e, np.full((len(e), 1), i)], 1))
+    cons = np.concatenate(cons) if cons else np.zeros((0, 3), np.int64)
+    target = int(round((R.A[fc] / sc[fc] ** 2).sum() / (EQ_TRI * L * L)))
+    Fc, lc_, cons_o, rounds = guarded_collapse(V, F[fc], R.label[fc], pinned, cv, cons, target, L,
+                                               S=R.S[fc])
+    Vn = V.copy()
+    moves = {}
+    for i, ch in enumerate(chains):
+        if touch[i]:
+            rows = cons_o[cons_o[:, 2] == i, :2]
+            ch.final = np.array(_walk(rows, int(ch.verts[0]), int(ch.verts[-1]), ch.closed,
+                                      int(ch.verts[ch.picks[1]])), np.int64)
+        else:
+            ch.final = ch.verts[ch.picks]
+        for v in ch.final.tolist():
+            if v in ch.snap:
+                moves[v] = ch.snap[v]
+    _move_guarded(Vn, Fc, moves, GUARD_DEG)
+    faces = [Fc]
+    labels = [lc_]
+    newP = []
+    nxt = nv
+    unfixed = 0
+    failed = []
+    f0, f1 = _edge_faces(T, len(F))
+    for r in np.flatnonzero(R.flat).tolist():
+        pairs = []
+        for ch in chains:
+            if ch.a == r or ch.b == r:
+                f = ch.final
+                pr = np.stack([f[:-1], f[1:]], 1)
+                pairs.append(pr if _left_of(ch, r, F, R.label, f0, f1) else pr[::-1, ::-1])
+        if not pairs:
+            failed.append(r)
+            continue
+        pairs = np.concatenate(pairs)
+        ids, loc = np.unique(pairs, return_inverse=True)
+        loc = loc.reshape(-1, 2)
+        rf = np.flatnonzero(R.label == r)
+        bvh = BVHTree.FromPolygons(V.tolist(), F[rf].tolist(), all_triangles=True)
+        try:
+            P, tr, stuck = rebuild_flat(Vn[ids], loc, R.normal[r], R.origin[r], L * rs[r], bvh)
+        except FlatFail:
+            failed.append(r)
+            continue
+        unfixed += stuck
+        k0 = len(ids)
+        gid = np.concatenate([ids, nxt + np.arange(len(P) - k0)])
+        nxt += len(P) - k0
+        newP.append(P[k0:])
+        faces.append(gid[tr])
+        labels.append(np.full(len(tr), r))
+    if failed:
+        raise FlatFail(failed)
+    Vall = np.concatenate([Vn] + newP) if newP else Vn
+    Fall = np.concatenate(faces) if faces else np.zeros((0, 3), np.int64)
+    lab = np.concatenate(labels) if labels else np.zeros(0, np.int64)
+    used = np.unique(Fall)
+    remap = np.full(len(Vall), -1, np.int64)
+    remap[used] = np.arange(len(used))
+    chain = np.concatenate([np.stack([c.final[:-1], c.final[1:]], 1) for c in chains]) if chains \
+        else np.zeros((0, 2), np.int64)
+    chain = np.sort(remap[chain], axis=1)
+    res = Result(Vall[used], remap[Fall], lab, R.flat, chain[(chain >= 0).all(1)], "R1")
+    res.info = {"regions": int(nreg), "flat_regions": int(R.flat.sum()), "chains": len(chains),
+                "collapse_rounds": int(rounds), "curved_target": target, "unfixed_flat": int(unfixed)}
+    return res
+
+
+def whole_collapse(V, F, L, *, scale=None, target=None) -> Result:
+    """R2: the guarded collapse of the whole piece as one region, open borders kept."""
+    V = np.asarray(V, np.float64)
+    F = np.asarray(F, np.int64)
+    nv = len(V)
+    sc = np.ones(len(F)) if scale is None else np.asarray(scale, np.float64)
+    T = Topo(F, nv)
+    _N, A = _cross_area(V, F)
+
+    class _One:
+        pass
+    R = _One()
+    R.topo, R.label, R.flat = T, np.zeros(len(F), np.int64), np.zeros(1, bool)
+    chains, junction, _b = trace_chains(V, F, R, L)
+    pinned = junction.copy()
+    cv = np.full(nv, -1, np.int64)
+    cons = []
+    for i, ch in enumerate(chains):
+        plan_chain(ch, V, L, junction)
+        pinned[ch.verts[ch.picks]] = True
+        inner = ch.verts[1:-1]
+        cv[inner[~pinned[inner]]] = i
+        e = T.E[ch.edges]
+        cons.append(np.concatenate([e, np.full((len(e), 1), i)], 1))
+    cons = np.concatenate(cons) if cons else np.zeros((0, 3), np.int64)
+    if target is None:
+        target = int(round((A / sc ** 2).sum() / (EQ_TRI * L * L)))
+    el = np.linalg.norm(V[T.E[:, 0]] - V[T.E[:, 1]], axis=1)
+    e = float(np.median(el)) if len(el) else L
+    S = smoothed_normals(_N, A, T.nbr, int(np.clip(round((0.25 * L / max(e, 1e-12)) ** 2), 1, 25)))
+    Fc, lc_, cons_o, rounds = guarded_collapse(V, F, np.zeros(len(F), np.int64), pinned, cv, cons, target, L,
+                                               S=S)
+    for i, ch in enumerate(chains):
+        ch.final = np.array(_walk(cons_o[cons_o[:, 2] == i, :2], int(ch.verts[0]), int(ch.verts[-1]),
+                                  ch.closed, int(ch.verts[ch.picks[1]])), np.int64)
+    used = np.unique(Fc)
+    remap = np.full(nv, -1, np.int64)
+    remap[used] = np.arange(len(used))
+    chain = np.concatenate([np.stack([c.final[:-1], c.final[1:]], 1) for c in chains]) if chains \
+        else np.zeros((0, 2), np.int64)
+    chain = np.sort(remap[chain], axis=1)
+    res = Result(V[used], remap[Fc], lc_, np.zeros(1, bool), chain[(chain >= 0).all(1)], "R2")
+    res.info = {"collapse_rounds": int(rounds), "curved_target": int(target)}
+    return res
+
+
+def plain_reduce(V, F, L, *, scale=None, target=None) -> Result:
+    """R3: Blender's own collapse of the whole piece to its share, nothing more (flagged)."""
+    import bpy
+    V = np.asarray(V, np.float64)
+    F = np.asarray(F, np.int64)
+    sc = np.ones(len(F)) if scale is None else np.asarray(scale, np.float64)
+    _N, A = _cross_area(V, F)
+    if target is None:
+        target = int(round((A / sc ** 2).sum() / (EQ_TRI * L * L)))
+    me = bpy.data.meshes.new("forge_hs_r3")
+    ob = bpy.data.objects.new("forge_hs_r3", me)
+    try:
+        me.from_pydata(V.tolist(), [], F.tolist())
+        bpy.context.scene.collection.objects.link(ob)
+        mod = ob.modifiers.new("d", "DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = float(min(1.0, max(target, 4) / max(len(F), 1)))
+        mod.use_collapse_triangulate = True
+        dg = bpy.context.evaluated_depsgraph_get()
+        out = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
+        co, tr = read_arrays(out)
+        bpy.data.meshes.remove(out)
+    finally:
+        bpy.data.objects.remove(ob)
+        bpy.data.meshes.remove(me)
+    T = Topo(tr, len(co))
+    open_e = T.E[T.count == 1]
+    res = Result(co, tr, np.zeros(len(tr), np.int64), np.zeros(1, bool), np.sort(open_e, axis=1), "R3")
+    res.info = {"curved_target": int(target)}
+    return res
+
+
+# ------------------------------------------------------------------------------------ finish
+
+def finish(res: Result) -> Result:
+    """Quads of two triangles on the same flat (P2.16) and the hard edges, sharp and seam (P9.5,
+    P11.6): every edge whose faces meet at SHARP_DEG or more. No support loops (P9.2)."""
+    V, Tr = res.V, res.tris
+    if not len(Tr):
+        return res
+    T = Topo(Tr, len(V))
+    N, _A = _cross_area(V, Tr)
+    f0, f1 = _edge_faces(T, len(Tr))
+    two = np.flatnonzero(T.count == 2)
+    dih = np.degrees(np.arccos(np.clip((N[f0[two]] * N[f1[two]]).sum(1), -1.0, 1.0)))
+    res.sharp = T.E[two[dih >= SHARP_DEG]]
+    # quads: an edge inside one flat region, off the borders
+    ck = res.chain[:, 0] * len(V) + res.chain[:, 1] if len(res.chain) else np.zeros(0, np.int64)
+    flat_t = res.flat[res.region] if len(res.flat) else np.zeros(len(Tr), bool)
+    cand = two[(res.region[f0[two]] == res.region[f1[two]]) & flat_t[f0[two]] & ~np.isin(T.key[two], ck)]
+    quads, score = [], []
+    for e in cand.tolist():
+        a, b = f0[e], f1[e]
+        p, q = T.E[e]
+        ta, tb = Tr[a].tolist(), Tr[b].tolist()
+        ra = [x for x in ta if x != p and x != q][0]
+        rb = [x for x in tb if x != p and x != q][0]
+        i = ta.index(p)
+        if ta[(i + 1) % 3] != q:
+            p, q = q, p
+        quad = np.array([p, rb, q, ra])
+        P = V[quad]
+        cor = []
+        for k in range(4):
+            u, w = P[(k + 1) % 4] - P[k], P[k - 1] - P[k]
+            cor.append(math.degrees(math.atan2(np.linalg.norm(np.cross(u, w)), u @ w)))
+        if min(cor) < QUAD_LO or max(cor) > QUAD_HI or abs(sum(cor) - 360.0) > 1e-3:
+            continue
+        other = corner_angles(V, np.array([[rb, q, ra], [ra, p, rb]])).min()
+        if other < CDT_DEG:
+            continue
+        quads.append((a, b, e))
+        score.append(max(abs(c - 90.0) for c in cor))
+    used = np.zeros(len(Tr), bool)
+    pairs = []
+    for j in sorted(range(len(quads)), key=lambda j: (score[j], quads[j][2])):
+        a, b, _e = quads[j]
+        if used[a] or used[b]:
+            continue
+        used[a] = used[b] = True
+        pairs.append((a, b))
+    res.quads = np.array(pairs, np.int64).reshape(-1, 2)
+    return res
+
+
+def corner_normals(res: Result) -> np.ndarray:
+    """Custom normals per triangle corner (m, 3, 3): averaged over the faces round each corner up
+    to a sharp edge or an open border; where flat-region faces are among them, those alone count
+    (flat panels shade flat), else by area and corner angle (weighted normals)."""
+    V, Tr = res.V, res.tris
+    m = len(Tr)
+    T = Topo(Tr, len(V))
+    N, A = _cross_area(V, Tr)
+    ang = np.radians(corner_angles(V, Tr))
+    sk = res.sharp[:, 0] * len(V) + res.sharp[:, 1] if len(res.sharp) else np.zeros(0, np.int64)
+    smooth = (T.count == 2) & ~np.isin(T.key, sk)
+    f0, f1 = _edge_faces(T, m)
+    se = np.flatnonzero(smooth)
+    ca, cb = [], []
+    for side in (0, 1):
+        v = T.E[se, side]
+        ka = np.argmax(Tr[f0[se]] == v[:, None], axis=1)
+        kb = np.argmax(Tr[f1[se]] == v[:, None], axis=1)
+        ca.append(f0[se] * 3 + ka)
+        cb.append(f1[se] * 3 + kb)
+    fan = _components(m * 3, np.concatenate(ca), np.concatenate(cb))
+    flat_t = res.flat[res.region] if len(res.flat) else np.zeros(m, bool)
+    flat_c = np.repeat(flat_t, 3)
+    has_flat = np.zeros(m * 3, bool)
+    np.logical_or.at(has_flat, fan, flat_c)
+    w = np.where(flat_c, ang.ravel(), (ang * A[:, None]).ravel())
+    w = np.where(has_flat[fan] & ~flat_c, 0.0, w)
+    acc = np.zeros((m * 3, 3))
+    np.add.at(acc, fan, np.repeat(N, 3, axis=0) * w[:, None])
+    out = _unit(acc[fan])
+    bad = np.linalg.norm(out, axis=1) < 0.5
+    out[bad] = np.repeat(N, 3, axis=0)[bad]
+    return out.reshape(m, 3, 3)
+
+
+# ------------------------------------------------------------------------------------- gates
+
+# the 8 views of the outline check: from the corners of a cube round the piece
+VIEWS = tuple(np.array((x, y, z)) / math.sqrt(3.0) for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0))
+
+
+def _raster(P2: np.ndarray, F: np.ndarray, W: int, H: int) -> np.ndarray:
+    """Which pixels (centres) of a W x H grid the triangles F of 2D points P2 (pixel units) cover."""
+    mask = np.zeros((H, W), bool)
+    if not len(F):
+        return mask
+    T = P2[F]
+    x0 = np.clip(np.ceil(T[:, :, 0].min(1) - 0.5), 0, W).astype(np.int64)
+    x1 = np.clip(np.floor(T[:, :, 0].max(1) - 0.5), -1, W - 1).astype(np.int64)
+    y0 = np.clip(np.ceil(T[:, :, 1].min(1) - 0.5), 0, H).astype(np.int64)
+    y1 = np.clip(np.floor(T[:, :, 1].max(1) - 0.5), -1, H - 1).astype(np.int64)
+    w = np.maximum(x1 - x0 + 1, 0)
+    h = np.maximum(y1 - y0 + 1, 0)
+    cnt = w * h
+    tid = np.flatnonzero(cnt > 0)
+    step = 4_000_000
+    i = 0
+    while i < len(tid):
+        c = np.cumsum(cnt[tid[i:]])
+        j = i + max(1, int(np.searchsorted(c, step, side="right")))
+        t = tid[i:j]
+        k = cnt[t]
+        rep = np.repeat(t, k)
+        off = np.arange(int(k.sum())) - np.repeat(np.cumsum(k) - k, k)
+        px = x0[rep] + off % w[rep]
+        py = y0[rep] + off // w[rep]
+        p = np.stack([px + 0.5, py + 0.5], 1)
+        a, b, cc = T[rep, 0], T[rep, 1], T[rep, 2]
+
+        def ef(u, v):
+            return (v[:, 0] - u[:, 0]) * (p[:, 1] - u[:, 1]) - (v[:, 1] - u[:, 1]) * (p[:, 0] - u[:, 0])
+        e0, e1, e2 = ef(a, b), ef(b, cc), ef(cc, a)
+        ins = ((e0 >= 0) & (e1 >= 0) & (e2 >= 0)) | ((e0 <= 0) & (e1 <= 0) & (e2 <= 0))
+        mask[py[ins], px[ins]] = True
+        i = j
+    return mask
+
+
+def _outline(mask: np.ndarray) -> np.ndarray:
+    inner = mask.copy()
+    inner[1:, :] &= mask[:-1, :]
+    inner[:-1, :] &= mask[1:, :]
+    inner[:, 1:] &= mask[:, :-1]
+    inner[:, :-1] &= mask[:, 1:]
+    inner[0, :] = inner[-1, :] = False
+    inner[:, 0] = inner[:, -1] = False
+    return mask & ~inner
+
+
+def _dist_to(mask: np.ndarray, K: int = 8) -> np.ndarray:
+    """Pixel distance (chessboard) of every pixel to the set `mask`, K + 1 beyond K."""
+    d = np.full(mask.shape, K + 1, np.int64)
+    d[mask] = 0
+    cur = mask.copy()
+    for k in range(1, K + 1):
+        nx = cur.copy()
+        nx[1:, :] |= cur[:-1, :]
+        nx[:-1, :] |= cur[1:, :]
+        nx[:, 1:] |= cur[:, :-1]
+        nx[:, :-1] |= cur[:, 1:]
+        nx[1:, 1:] |= cur[:-1, :-1]
+        nx[:-1, :-1] |= cur[1:, 1:]
+        nx[1:, :-1] |= cur[:-1, 1:]
+        nx[:-1, 1:] |= cur[1:, :-1]
+        d[nx & ~cur] = np.minimum(d[nx & ~cur], k)
+        cur = nx
+    return d
+
+
+def outline_error(Va, Fa, Vb, Fb, size: float, pixels: int = PIXELS) -> dict:
+    """How far apart the outlines of two meshes are, seen from the 8 VIEWS with `pixels` across
+    `size` (orthographic): p99 and largest pixel distance between the two outlines."""
+    px = size / pixels
+    dists = []
+    worst = []
+    for d in VIEWS:
+        u, w = _basis(d)
+        A2 = np.stack([Va @ u, Va @ w], 1) / px
+        B2 = np.stack([Vb @ u, Vb @ w], 1) / px
+        lo = np.minimum(A2.min(0), B2.min(0)) - 3
+        hi = np.maximum(A2.max(0), B2.max(0)) + 3
+        W, H = (int(math.ceil(x)) for x in (hi - lo))
+        ma, mb = _raster(A2 - lo, Fa, W, H), _raster(B2 - lo, Fb, W, H)
+        oa, ob = _outline(ma), _outline(mb)
+        da, db = _dist_to(ob)[oa], _dist_to(oa)[ob]
+        dd = np.concatenate([da, db])
+        dists.append(dd)
+        worst.append(int(dd.max()) if len(dd) else 0)
+    allv = np.concatenate(dists) if dists else np.zeros(1)
+    return {"p99": float(np.percentile(allv, 99)) if len(allv) else 0.0, "max": max(worst) if worst else 0}
+
+
+def surface_error(Va, Fa, Vb, Fb, L: float, seen=None) -> dict:
+    """Two-sided surface distance in target edges: from the new mesh's corners, edge middles and
+    face centres to the source, and from the source's (seen) points to the new mesh: p99, max."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    ta = BVHTree.FromPolygons(Va.tolist(), Fa.tolist(), all_triangles=True)
+    tb = BVHTree.FromPolygons(Vb.tolist(), Fb.tolist(), all_triangles=True)
+    Tb = Topo(Fb, len(Vb))
+    sb = np.concatenate([Vb[np.unique(Fb)], 0.5 * (Vb[Tb.E[:, 0]] + Vb[Tb.E[:, 1]]), Vb[Fb].mean(1)])
+    fa = np.arange(len(Fa)) if seen is None else np.flatnonzero(seen)
+    sa = np.concatenate([Va[np.unique(Fa[fa])], Va[Fa[fa]].mean(1)])
+    if len(sa) > 60000:
+        sa = sa[np.linspace(0, len(sa) - 1, 60000).astype(np.int64)]
+    d1 = np.array([ta.find_nearest(Vector(p))[3] for p in sb]) if len(sb) else np.zeros(1)
+    d2 = np.array([tb.find_nearest(Vector(p))[3] for p in sa]) if len(sa) else np.zeros(1)
+    d = np.concatenate([d1, d2]) / L
+    return {"p99": float(np.percentile(d, 99)), "max": float(d.max())}
+
+
+def flipped_faces(Va, Fa, Vb, Fb) -> int:
+    """New faces that face the other way from the source surface under them."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    ta = BVHTree.FromPolygons(Va.tolist(), Fa.tolist(), all_triangles=True)
+    N, A = _cross_area(Vb, Fb)
+    c = Vb[Fb].mean(1)
+    n = 0
+    for p, q, a in zip(c, N, A):
+        if a <= 0:
+            continue
+        hit = ta.find_nearest(Vector(p))
+        if hit[1] is not None and float(np.dot(np.array(hit[1]), q)) < 0.0:
+            n += 1
+    return n
+
+
+def _sample_edges(V, E, step):
+    if not len(E):
+        return np.zeros((0, 3))
+    a, b = V[E[:, 0]], V[E[:, 1]]
+    k = np.maximum(1, np.ceil(np.linalg.norm(b - a, axis=1) / step)).astype(np.int64)
+    rep = np.repeat(np.arange(len(E)), k + 1)
+    t = (np.arange(int((k + 1).sum())) - np.repeat(np.cumsum(k + 1) - (k + 1), k + 1)) / np.repeat(k, k + 1)
+    return a[rep] + t[:, None] * (b - a)[rep]
+
+
+def open_borders(Va, Fa, Vb, Fb, L: float) -> dict:
+    """New open edges away from the source's open borders (a new hole), and source open borders
+    no new open edge follows (closed over: a new cap)."""
+    from mathutils.kdtree import KDTree
+    Ta, Tb = Topo(Fa, len(Va)), Topo(Fb, len(Vb))
+    ea, eb = Ta.E[Ta.count == 1], Tb.E[Tb.count == 1]
+    tol = 0.35 * L
+    pa, pb = _sample_edges(Va, ea, 0.1 * L), _sample_edges(Vb, eb, 0.1 * L)
+
+    def far(src, dst):
+        if not len(src):
+            return 0
+        if not len(dst):
+            return len(src)
+        kd = KDTree(len(dst))
+        for i, p in enumerate(dst):
+            kd.insert(p.tolist(), i)
+        kd.balance()
+        return int(sum(1 for p in src if kd.find(p.tolist())[2] > tol))
+    return {"new_holes": far(pb, pa), "capped": far(pa, pb), "open_edges": int(len(eb)),
+            "source_open_edges": int(len(ea))}
+
+
+def sliver_counts(res: Result) -> dict:
+    """Corners under SLIVER_DEG, and the share of curved triangles with a corner under GUARD_DEG,
+    not counting corners the outline itself forces: a corner between two border edges of a
+    triangle that is the only one of its region there."""
+    V, Tr = res.V, res.tris
+    if not len(Tr):
+        return {"under8": 0, "curved_under15_share": 0.0, "forced": 0, "min_deg": 180.0}
+    ang = corner_angles(V, Tr)
+    ck = set((res.chain[:, 0] * len(V) + res.chain[:, 1]).tolist()) if len(res.chain) else set()
+    nvv = len(V)
+
+    def key(a, b):
+        return min(a, b) * nvv + max(a, b)
+    fan = {}
+    for t, (tri, r) in enumerate(zip(Tr.tolist(), res.region.tolist())):
+        for v in tri:
+            fan[(v, r)] = fan.get((v, r), 0) + 1
+    forced = np.zeros(ang.shape, bool)
+    for t in np.flatnonzero(ang.min(1) < GUARD_DEG).tolist():
+        tri = Tr[t].tolist()
+        r = int(res.region[t])
+        for k in range(3):
+            v, a, b = tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]
+            if key(v, a) in ck and key(v, b) in ck and fan[(v, r)] == 1:
+                forced[t, k] = True
+    eff = np.where(forced, 180.0, ang)
+    curved = res.curved_tris()
+    nc = int(curved.sum())
+    return {"under8": int((eff < SLIVER_DEG).sum()),
+            "curved_under15_share": float(((eff.min(1) < GUARD_DEG) & curved).sum() / nc) if nc else 0.0,
+            "forced": int((forced & (ang < SLIVER_DEG)).sum()),
+            "min_deg": float(eff.min())}
+
+
+def check(V, F, res: Result, L: float, size: float = 1.0, seen=None, rough: bool = False) -> dict:
+    """The gates (6.1 item 6) of a rebuilt piece against its dense source, all in the unit frame.
+    `rough` (R3) only asks for a sound surface. Returns the measures, `ok` and the reasons in
+    plain words."""
+    g: dict = {"tris": int(len(res.tris))}
+    why = []
+    Tn = Topo(res.tris, len(res.V)) if len(res.tris) else None
+    g["nonmanifold"] = int((Tn.count > 2).sum()) if Tn else 0
+    g["loose"] = int(len(res.V) - len(np.unique(res.tris))) if len(res.tris) else int(len(res.V))
+    if not len(res.tris):
+        why.append("nothing was left")
+    if g["nonmanifold"]:
+        why.append(f"{g['nonmanifold']} edges with more than two faces")
+    if g["loose"]:
+        why.append(f"{g['loose']} loose points")
+    ob = open_borders(V, F, res.V, res.tris, L) if len(res.tris) else {"new_holes": 0, "capped": 0}
+    g.update(ob)
+    if ob["new_holes"]:
+        why.append("a new hole in the surface")
+    if ob["capped"]:
+        why.append("an open border was closed over")
+    g["flipped"] = flipped_faces(V, F, res.V, res.tris) if len(res.tris) else 0
+    if g["flipped"]:
+        why.append(f"{g['flipped']} faces turned over")
+    if not rough and len(res.tris):
+        s = sliver_counts(res)
+        g.update(s)
+        if s["under8"]:
+            why.append(f"{s['under8']} corners under {SLIVER_DEG:g} degrees")
+        if s["curved_under15_share"] > CURVE_SHARE:
+            why.append(f"{100 * s['curved_under15_share']:.1f}% thin triangles on curves")
+        o = outline_error(V, F, res.V, res.tris, size)
+        g["outline_px"], g["outline_max_px"] = o["p99"], o["max"]
+        if o["p99"] > OUTLINE_PX:
+            why.append(f"outline moved {o['p99']:.1f} pixels")
+        d = surface_error(V, F, res.V, res.tris, L, seen)
+        g["surface"], g["surface_max"] = d["p99"], d["max"]
+        if d["p99"] > SURFACE:
+            why.append("the surface moved")
+    g["ok"] = not why
+    g["why"] = why
+    return g
+
+
+# ------------------------------------------------------------------------------------ ladder
+
+class Outcome:
+    """What the ladder did with one piece: the kept result (world units) or None, the rung,
+    the gates of every rung tried, and plain rows."""
+
+    def __init__(self):
+        self.result = None
+        self.rung = None
+        self.tried = []          # (rung, gates or None, reason)
+        self.flagged = False
+        self.frame = None
+
+    def rows(self, where: str = "this piece") -> list:
+        if self.rung == "R1":
+            return ["Hard surface: rebuilt along panel lines"]
+        first = self.tried[0][2] if self.tried else ""
+        if self.rung == "R2":
+            return [_fit(f"{where}: plain reduction"), _fit(f"  ({first})")]
+        if self.rung == "R3":
+            return [_fit(f"{where}: rough, needs a look"), _fit(f"  ({first})")]
+        return [_fit(f"{where}: kept as it was"), _fit(f"  ({first})")]
+
+
+def _fit(text: str, n: int = 44) -> str:
+    return text if len(text) <= n else text[:n - 3].rstrip() + "..."
+
+
+def r1(V, F, L, scale=None):
+    """R1 with its own retry: a flat region whose outline will not lie flat is rebuilt as a
+    curved one instead (at most twice)."""
+    curved: list = []
+    for _ in range(3):
+        try:
+            return region_rebuild(V, F, L, scale=scale, curved=curved)
+        except FlatFail as exc:
+            bad = exc.args[0] if exc.args and isinstance(exc.args[0], list) else None
+            if not bad:
+                raise
+            curved = sorted(set(curved) | set(bad))
+    return region_rebuild(V, F, L, scale=scale, curved=curved)
+
+
+def r2(V, F, L, scale=None, target=None):
+    return whole_collapse(V, F, L, scale=scale, target=target)
+
+
+def r3(V, F, L, scale=None, target=None):
+    return plain_reduce(V, F, L, scale=scale, target=target)
+
+
+def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scale=None) -> Outcome:
+    """The ladder for one dense piece (world coordinates `co`, triangles `tris`) at target edge
+    `edge` (world units). `size` is the model's largest size for the outline check (default the
+    piece's own); `seen` (per face) limits the surface check to seen faces; `scale` (per face)
+    widens the target edge where faces are never seen. Nothing is changed in Blender."""
+    out = Outcome()
+    co = np.asarray(co, np.float64)
+    F = np.asarray(tris, np.int64).reshape(-1, 3)
+    fr = Frame(co)
+    out.frame = fr
+    V = fr.to(co)
+    L = edge / fr.s
+    sz = (size / fr.s) if size else 1.0
+    target = None
+    for rung in RUNGS:
+        try:
+            if rung == "R1":
+                res = r1(V, F, L, scale)
+            elif rung == "R2":
+                res = r2(V, F, L, scale, target)
+            else:
+                res = r3(V, F, L, scale, target)
+            res = finish(res)
+        except Exception as exc:     # a rung that breaks is refused, never kept
+            out.tried.append((rung, None, _plain(exc)))
+            continue
+        g = check(V, F, res, L, sz, seen, rough=(rung == "R3"))
+        if rung == "R1":
+            target = len(res.tris)
+        if g["ok"]:
+            res.V = fr.back(res.V)
+            out.result, out.rung = res, rung
+            out.flagged = rung == "R3"
+            out.tried.append((rung, g, ""))
+            return out
+        out.tried.append((rung, g, g["why"][0]))
+    out.flagged = True
+    return out
+
+
+def _plain(exc: Exception) -> str:
+    if isinstance(exc, FlatFail):
+        a = exc.args[0] if exc.args else ""
+        return a if isinstance(a, str) else "a flat panel would not lie flat"
+    return "the rebuild stopped on an error"
+
+
+# ----------------------------------------------------------------------------------- Blender
+
+def read_arrays(me):
+    """(points float64 (n, 3), triangles (m, 3)) of a Blender mesh."""
+    co = np.empty(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", co)
+    me.calc_loop_triangles()
+    tr = np.empty(len(me.loop_triangles) * 3, np.int64)
+    me.loop_triangles.foreach_get("vertices", tr)
+    return co.reshape(-1, 3), tr.reshape(-1, 3)
+
+
+def write_mesh(me, res: Result) -> None:
+    """Write a kept result into a Blender mesh: its faces (quads where two flat triangles pair),
+    sharp and seam on the hard edges, custom normals (flat panels shade flat)."""
+    V, Tr = res.V, res.tris
+    cn = corner_normals(res)
+    inq = np.full(len(Tr), -1, np.int64)
+    for j, (a, b) in enumerate(res.quads.tolist()):
+        inq[a] = j
+        inq[b] = j
+    polys, pnorm, preg = [], [], []
+    done = set()
+    for t in range(len(Tr)):
+        j = inq[t]
+        if j < 0:
+            polys.append(Tr[t].tolist())
+            pnorm.extend(cn[t].tolist())
+            preg.append(int(res.region[t]))
+            continue
+        if j in done:
+            continue
+        done.add(j)
+        a, b = res.quads[j]
+        ta, tb = Tr[a].tolist(), Tr[b].tolist()
+        shared = [x for x in ta if x in tb]
+        p, q = shared
+        i = ta.index(p)
+        if ta[(i + 1) % 3] != q:
+            p, q = q, p
+        ra = [x for x in ta if x not in shared][0]
+        rb = [x for x in tb if x not in shared][0]
+        quad = [p, rb, q, ra]
+        nrm = {}
+        for tt in (a, b):
+            for k, v in enumerate(Tr[tt].tolist()):
+                nrm[v] = cn[tt, k].tolist()
+        polys.append(quad)
+        pnorm.extend(nrm[v] for v in quad)
+        preg.append(int(res.region[a]))
+    mats = [m for m in me.materials]
+    me.clear_geometry()
+    me.from_pydata(V.tolist(), [], polys)
+    for m in mats:
+        if m is not None and m.name not in [x.name for x in me.materials if x]:
+            me.materials.append(m)
+    me.update()
+    me.polygons.foreach_set("use_smooth", np.ones(len(me.polygons), bool))
+    ev = np.empty(len(me.edges) * 2, np.int64)
+    me.edges.foreach_get("vertices", ev)
+    ev = np.sort(ev.reshape(-1, 2), axis=1)
+    nv = len(V)
+    sk = res.sharp[:, 0] * nv + res.sharp[:, 1] if len(res.sharp) else np.zeros(0, np.int64)
+    hard = np.isin(ev[:, 0] * nv + ev[:, 1], sk)
+    me.edges.foreach_set("use_edge_sharp", hard)
+    me.edges.foreach_set("use_seam", hard)
+    a = me.attributes.get("forge_hs_region") or me.attributes.new("forge_hs_region", "INT", "FACE")
+    a.data.foreach_set("value", np.array(preg, np.int32))
+    me.normals_split_custom_set(pnorm)
+    me.update()
+
+
+def rebuild_mesh(me, edge: float, **kw) -> Outcome:
+    """The ladder on a Blender mesh: the mesh is rewritten only when a rung's result passed its
+    gates; otherwise it is left exactly as it was."""
+    co, tr = read_arrays(me)
+    out = rebuild(co, tr, edge, **kw)
+    if out.result is not None:
+        write_mesh(me, out.result)
+    return out
