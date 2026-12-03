@@ -197,14 +197,14 @@ def toy_car(voxel: float = 0.02, chips: int = 3):
     co, faces, off = [], [], 0
     for c, f in parts:
         co.append(c)
-        faces += [[v + off for v in face] for face in f]
+        # one mesh of triangles, as a generated car arrives, the same in every run (Blender's
+        # extrude and triangulate order faces by memory address): each face starts at its lowest
+        # point, keeps its winding and is fanned from there; the faces in sorted order
+        canon = sorted(tuple(face[i:] + face[:i]) for face in (list(x) for x in f)
+                       for i in [face.index(min(face))])
+        faces += [[face[0] + off, face[k] + off, face[k + 1] + off] for face in canon for k in range(1, len(face) - 1)]
         off += len(c)
     me = bpy.data.meshes.new("ToyCar")
     me.from_pydata(np.concatenate(co).tolist(), [], faces)
     me.update()
-    tri = bmesh.new()                      # one mesh of triangles, as a generated car arrives
-    tri.from_mesh(me)
-    bmesh.ops.triangulate(tri, faces=tri.faces[:])
-    tri.to_mesh(me)
-    tri.free()
     return _object("ToyCar", me)
