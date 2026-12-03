@@ -122,12 +122,16 @@ BULL_RUMP = 0.27                             # bull()'s rump (belly ball): its h
 
 
 def bull(voxel: float = 0.008, tail_side: float = 0.30, leg_x: float = 0.15, leg_r: float = 0.075,
-         ear_z: float = 0.76, tail_r: float = 0.022, tail_root_dx: float = 0.0):
+         ear_z: float = 0.76, tail_r: float = 0.022, tail_root_dx: float = 0.0, strap: int = 0,
+         strap_r: float = 0.014, strap_scale: float = 1.0):
     """A round cartoon bull (fat belly, big neckless head with a muzzle, short legs, T-pose arms
     with hand balls, horns going sideways then up, flat ears under them, thin tail with a tuft
     curling to +X by tail_side; tail_r: the tail's radius at its root; tail_root_dx: the whole
     tail moved that far along +X, its root off the middle line - the director's bull, whose tail
-    sits on one side; a quarter of BULL_RUMP puts its cut wholly on that side)."""
+    sits on one side; a quarter of BULL_RUMP puts its cut wholly on that side); strap: a thin
+    strap leaving the flank and looping back onto it (joined to the body at both ends: no clean
+    cut) on +X (1), on -X (-1), or none (0) - a small one-sided part, strap_r thick, its path
+    scaled by strap_scale about its first point."""
     import bmesh
     from mathutils import Matrix, Vector
     bpy.ops.wm.read_homefile(use_empty=True)
@@ -166,6 +170,12 @@ def bull(voxel: float = 0.008, tail_side: float = 0.30, leg_x: float = 0.15, leg
     path([(dx, 0.24, 0.30), (0.02 + dx, 0.33, 0.20), (s * 0.4 + dx, 0.37, 0.11), (s + dx, 0.36, 0.09)],
          [0.022 * k, 0.018 * k, 0.016 * k, 0.016 * k])
     ball((s + 0.05 + dx, 0.36, 0.11), 0.05, (1.3, 0.8, 0.9))
+    if strap:
+        pts = [(0.24 * strap, -0.02, 0.50), (0.33 * strap, -0.05, 0.44), (0.34 * strap, -0.06, 0.34),
+               (0.25 * strap, -0.05, 0.28)]
+        if strap_scale != 1.0:
+            pts = [tuple(a + (b - a) * strap_scale for a, b in zip(pts[0], q)) for q in pts]
+        path(pts, [strap_r] * 4)
     me = bpy.data.meshes.new("b")
     bm.to_mesh(me)
     bm.free()

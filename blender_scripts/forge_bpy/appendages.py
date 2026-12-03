@@ -223,7 +223,7 @@ def find(V: np.ndarray, edges: np.ndarray, J: dict, segments: int = 5, min_share
                     "cut_verdict": info["verdict"]["kind"] if info is not None and "verdict" in info else "none",
                     "cut_why": info["why"] if info is not None else "not grown to its neck"})
     out.sort(key=lambda a: -a["verts"])
-    return _name(out)
+    return _name(out, H)
 
 
 def _seg_dist(p, a, b) -> float:
@@ -254,12 +254,18 @@ def _classify(c, root, tip, pelvis, head, head_top, head_r, front, H, flat=False
     return "extra"
 
 
-def _name(items: list) -> list:
+# a part is on one side when its centre is off the middle line by more than this share of the
+# body's height (the same at any scale; the zoo's middle parts sit within 1.3 % of it, its
+# side parts beyond 5 %)
+SIDE_OFF = 0.02
+
+
+def _name(items: list, H: float = 1.0) -> list:
     counts: dict = {}
     for a in items:
         k = a["kind"]
         side = ""
-        if k in ("ear", "horn") or abs(a["centre"][0]) > 0.02:
+        if k in ("ear", "horn") or abs(a["centre"][0]) > SIDE_OFF * H:
             side = "_l" if a["centre"][0] > 0 else "_r"
             if k == "tail":
                 side = ""

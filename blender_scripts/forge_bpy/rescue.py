@@ -83,7 +83,8 @@ def regions(src_me, mask: np.ndarray, min_verts: int = 40) -> list:
 
 
 def extract(src_me, region: np.ndarray, grow_rings: int = 2, name: str = "forge_rescue",
-            faces: np.ndarray | None = None, shape: tuple = (1.0, 1.0, None)):
+            faces: np.ndarray | None = None, shape: tuple = (1.0, 1.0, None), inward: bool = False,
+            into=None):
     """A closed mesh of the region whose root continues as a tapered plug INTO the body.
 
     grow_rings == 0 is the planned cut (split_off): `faces` are exactly the faces the body
@@ -92,7 +93,10 @@ def extract(src_me, region: np.ndarray, grow_rings: int = 2, name: str = "forge_
     its own place. grow_rings > 0 is the rescue of a lost part (fuse): the cut is kept tight
     (a couple of rings past the lost area) and the open root is extruded inward, so the
     boolean union meets the body along a clean crossing line. `shape` (depth, width, level)
-    sets the planned plug (see _plug; tried in turn by _hide_plugs)."""
+    sets the planned plug (see _plug; tried in turn by _hide_plugs). inward: the rescue's plugs
+    (each open root extruded inward) also with no grown rings (a part with no clean cut, rebuilt
+    after the mirror: the skin under it is whole, nothing to overlap), each along its ring's
+    axis to under the skin of `into` (a BVH tree of the body), when given."""
     from mathutils import Vector
     grown = _dilate(region, src_me, grow_rings) if grow_rings else region
     bm = bmesh.new()
@@ -101,8 +105,9 @@ def extract(src_me, region: np.ndarray, grow_rings: int = 2, name: str = "forge_
     bpy.data.meshes.remove(sub)
     open_edges = [e for e in bm.edges if e.is_boundary]
     plug = None
+    plug_all = None                           # (every root's plug, when it has more than one)
     first = len(bm.verts)
-    if open_edges and bm.verts and grow_rings == 0:
+    if open_edges and bm.verts and grow_rings == 0 and not inward:
         # the cut is where the piece meets the body; any other opening is an old hole of the
         # part (a tip the generator left open): closed first, it never becomes a plug
         cut = [e for e in open_edges if on_body[e.verts[0].index] and on_body[e.verts[1].index]]
@@ -118,36 +123,56 @@ def extract(src_me, region: np.ndarray, grow_rings: int = 2, name: str = "forge_
         first = len(bm.verts)
         plug = _plug(bm, cut or open_edges, *shape)
     elif open_edges and bm.verts:
-        ring = _in_order(bm, {v for e in open_edges for v in e.verts})     # (summed in mesh order)
-        root = sum((v.co for v in ring), Vector()) / len(ring)
         centre = sum((v.co for v in bm.verts), Vector()) / len(bm.verts)
-        # this cut crosses the lost part wherever the loss ended, often slanted across it: the
-        # cut's own normal can lean far off the part (56 deg on a straight tail), so the plug
-        # follows a flat ring's normal, else the part's direction (its farthest point)
-        rc = np.array([v.co[:] for v in ring]) - np.array(root[:])
-        tip = max(bm.verts, key=lambda v: (v.co - root).length).co.copy()
-        normal = tip - root if (tip - root).length > 1e-9 else centre - root
-        if len(ring) >= 3:
-            _u, sv, vt = np.linalg.svd(rc, full_matrices=False)
-            if sv[2] < 0.25 * sv[1]:                 # one flat ring: its normal (else: tip)
-                normal = Vector(vt[2])
-        out = normal.normalized()
-        if out.dot(centre - root) < 0:
-            out = -out
-        radius = max(float(np.median([(v.co - root).length for v in ring])), 1e-6)
-        # plug: two rings going into the body, narrowing, then closed
-        edges = open_edges
-        for depth, shrink in ((0.6, 0.85), (1.2, 0.6)):
-            res = _extrude_edges(bm, edges)
-            new_v = [g for g in res["geom"] if isinstance(g, bmesh.types.BMVert)]
-            for v in new_v:
-                rel = v.co - root
-                rel -= out * rel.dot(out)                    # radial part
-                v.co = root - out * (radius * depth) + rel * shrink
-            is_new = set(new_v)
-            edges = [g for g in res["geom"] if isinstance(g, bmesh.types.BMEdge)
-                     and all(x in is_new for x in g.verts)]
-        plug = (root, out, radius)
+        piece = list(bm.verts)                       # (the part's own points, before any plug)
+        # a part joined to the body in more places (a strap, a handle) has a root loop at each:
+        # each gets its own plug, along its own ring (one plug for all would aim between them)
+        loops = _loops_of(bm, open_edges)
+        groups = [open_edges] if len(loops) < 2 else \
+            [[e for e in open_edges if e.verts[0] in set(lp) and e.verts[1] in set(lp)] for lp in loops]
+        plugs = []
+        for edges in groups:
+            ring = _in_order(bm, {v for e in edges for v in e.verts})     # (summed in mesh order)
+            root = sum((v.co for v in ring), Vector()) / len(ring)
+            # this cut crosses the lost part wherever the loss ended, often slanted across it:
+            # the cut's own normal can lean far off the part (56 deg on a straight tail), so the
+            # plug follows a flat ring's normal, else the part's direction (its farthest point)
+            rc = np.array([v.co[:] for v in ring]) - np.array(root[:])
+            tip = max(piece, key=lambda v: (v.co - root).length).co.copy()
+            normal = tip - root if (tip - root).length > 1e-9 else centre - root
+            if len(ring) >= 3:
+                _u, sv, vt = np.linalg.svd(rc, full_matrices=False)
+                if sv[2] < 0.25 * sv[1]:                 # one flat ring: its normal (else: tip)
+                    normal = Vector(vt[2])
+            out = normal.normalized()
+            if out.dot(centre - root) < 0:
+                out = -out
+            radius = max(float(np.median([(v.co - root).length for v in ring])), 1e-6)
+            below = 0.0
+            if inward and not grow_rings:
+                # a part's own border (no grown rings): a ring round it. With more roots the
+                # part's far point and centre say nothing of where this root goes; the ring's
+                # own axis does (checked on the part closed: it points into the part). The plug
+                # goes on along it as deep under the body's skin (`into`) as it would under a cut
+                out, radius, _w = _ring_axis(bm, edges, root)
+                if into is not None:
+                    hit = into.ray_cast(root, -out, 8.0 * radius)
+                    below = float(hit[3]) / radius if hit[0] is not None else 0.0
+            # plug: two rings going into the body, narrowing, then closed
+            for depth, shrink in ((below + 0.6, 0.85), (below + 1.2, 0.6)):
+                res = _extrude_edges(bm, edges)
+                new_v = [g for g in res["geom"] if isinstance(g, bmesh.types.BMVert)]
+                for v in new_v:
+                    rel = v.co - root
+                    rel -= out * rel.dot(out)                    # radial part
+                    v.co = root - out * (radius * depth) + rel * shrink
+                is_new = set(new_v)
+                edges = [g for g in res["geom"] if isinstance(g, bmesh.types.BMEdge)
+                         and all(x in is_new for x in g.verts)]
+            plugs.append((root, out, radius))
+        plug = max(plugs, key=lambda q: q[2])         # (the widest root: the one fuse retracts first)
+        if len(plugs) > 1:
+            plug_all = [x for q in plugs for x in (*q[0], *q[1], q[2])]
         res = bmesh.ops.holes_fill(bm, edges=[e for e in bm.edges if e.is_boundary], sides=100000)
         ng = [f for f in res.get("faces", []) if len(f.verts) > 3]
         if ng:
@@ -162,6 +187,8 @@ def extract(src_me, region: np.ndarray, grow_rings: int = 2, name: str = "forge_
     if plug:
         me["forge_plug"] = [*plug[0], *plug[1], plug[2]]
         me["forge_plug_first"] = int(first)          # vertices from here on are the plug's
+    if plug_all:
+        me["forge_plugs"] = plug_all                 # (7 numbers per root, as forge_plug)
     return me
 
 
@@ -461,13 +488,14 @@ def seal(me) -> int:
     return n
 
 
-def fuse(target, piece_obj, plug=None) -> str:
-    """Boolean-union piece_obj into target's mesh (exact solver), one closed surface."""
+def fuse(target, piece_obj, plug=None, plugs=None) -> str:
+    """Boolean-union piece_obj into target's mesh (exact solver), one closed surface. `plugs`:
+    a piece with more roots (a strap) has a plug at each; the body is pulled in under each."""
     seal(piece_obj.data)                 # a leaky piece makes the union leak too
     before = target.data.copy()
     faces_before = len(before.polygons)
-    if plug:
-        retract_stub(target, piece_obj, plug)
+    for p in (plugs if plugs is not None else [plug] if plug else []):
+        retract_stub(target, piece_obj, p)
     mod = target.modifiers.new("forge_rescue_union", "BOOLEAN")
     mod.operation = "UNION"
     mod.solver = "EXACT"
