@@ -8,7 +8,11 @@ triangle budget). The dense piece is split into regions:
   triangulation of their outline with interior points only where a corner would fall under 20
   degrees;
 - curved regions (the rest), reduced by a guarded collapse that never makes a corner under 15
-  degrees or turns a face over.
+  degrees or turns a face over, and keeps a vertex every 22.5 degrees of a curve (16 a circle)
+  wherever the change would show by half a pixel or more; finer detail is left to the bake.
+
+A piece denser than ten times its share is first reduced to that by Blender's own collapse
+(the seed, 6.1 step 4).
 
 Region borders are the panel lines. They are traced on the dense mesh, given a vertex on every
 corner (P9.4) and one every target edge, near-straight and near-round runs are snapped (P9.7),
@@ -23,7 +27,8 @@ refused rung changes nothing.
 
 All lengths are ratios of the target edge or of the piece's size: the same piece at any scale
 gives the same result. Work is done on numpy arrays in the piece's own unit frame (its bounding
-box centre, its largest extent 1); Blender is only touched to read and write a mesh.
+box centre, its largest extent 1); Blender is touched to read and write a mesh, for its collapse
+(the seed and R3), its constrained Delaunay triangulation and its BVH and KD trees.
 """
 from __future__ import annotations
 
@@ -56,6 +61,8 @@ PIXELS = 512           # outline check: pixels across the model's largest size
 OUTLINE_PX = 1.0       # p99 outline difference, in pixels (P9.3)
 SURFACE = 0.25         # p99 two-sided surface distance, in target edges
 CHAIN_W = 10.0         # weight of a border's own quadric against the surface's
+SEED = 10.0            # a piece denser than this many times its share is first reduced to it by
+                       # Blender's collapse (6.1 step 4: seeded at 10x the target)
 EQ_TRI = math.sqrt(3.0) / 4.0    # area of an equilateral triangle of edge 1
 
 RUNGS = ("R1", "R2", "R3")
@@ -552,7 +559,8 @@ def plan_chain(ch: Chain, V: np.ndarray, L: float, junction: np.ndarray) -> None
     S = float(s[-1])
     n = len(P)
     h = 0.5 * L
-    ang = _turning(P, s, h, ch.closed)
+    # rounded so that the same chain at any scale ranks its corners the same way
+    ang = np.round(_turning(P, s, h, ch.closed), 6)
     cand = [i for i in np.lexsort((np.arange(n), -ang)).tolist()
             if ang[i] >= CORNER_DEG and 0 < i < n - 1]
     corners = []
@@ -575,7 +583,8 @@ def plan_chain(ch: Chain, V: np.ndarray, L: float, junction: np.ndarray) -> None
     picks = []
     for i0, i1 in zip(stops, stops[1:]):
         Sr = s[i1] - s[i0]
-        nseg = max(1, int(round(Sr / L)))
+        tie = 1e-9 * L      # near-ties always go the same way (a voxel mesh has many exact ones)
+        nseg = max(1, int(math.floor(Sr / L + 0.5 + 1e-9)))
         if ch.closed and len(stops) == 2:
             nseg = max(3, nseg)
         prev = i0
@@ -583,7 +592,7 @@ def plan_chain(ch: Chain, V: np.ndarray, L: float, junction: np.ndarray) -> None
         for j in range(1, nseg):
             t = s[i0] + j * Sr / nseg
             k = int(np.clip(np.searchsorted(s, t), 1, len(s) - 1))
-            k = k if abs(s[k] - t) <= abs(s[k - 1] - t) else k - 1
+            k = k if abs(s[k] - t) <= abs(s[k - 1] - t) + tie else k - 1
             k = max(k, prev + 1)
             if k >= i1:
                 break
@@ -676,9 +685,11 @@ def _independent(fv, fr, count, n, rounds: int = 4) -> np.ndarray:
     return out
 
 
-def _flip_pass(V, F, flab, ck, n, cosf) -> int:
+def _flip_pass(V, F, flab, ck, n, cosf, mend: bool = False) -> int:
     """Delaunay edge flips on edges inside one region whose faces lie almost in one plane: a
-    flip that raises the smallest corner and turns neither face over. Returns how many."""
+    flip that raises the smallest corner and turns neither face over. When mending, an edge of
+    a thin face may also flip where its faces turn up to twice BEND_DEG (one curve step).
+    Returns how many."""
     m = len(F)
     if m < 2:
         return 0
@@ -690,7 +701,12 @@ def _flip_pass(V, F, flab, ck, n, cosf) -> int:
         return 0
     a, b = f0[e], f1[e]
     N, _A = _cross_area(V, F)
-    e = e[(N[a] * N[b]).sum(1) >= math.cos(math.radians(FLIP_DEG))]
+    dot = (N[a] * N[b]).sum(1)
+    near = dot >= math.cos(math.radians(FLIP_DEG))
+    if mend:
+        thin = corner_angles(V, F).min(1) < GUARD_DEG
+        near |= (thin[a] | thin[b]) & (dot >= math.cos(math.radians(2.0 * BEND_DEG)))
+    e = e[near]
     a, b = f0[e], f1[e]
     if not len(e):
         return 0
@@ -743,17 +759,20 @@ def _surface_normals(V, F, flab, S):
 
 
 def guarded_collapse(V, F, flab, pinned, cv, cons, target: int, L: float, guard: float = GUARD_DEG,
-                     S=None):
+                     S=None, px: float = 0.0):
     """Forge's guarded quadric collapse (6.1 step 4). Vertices are removed into a neighbour
     (half-edge collapses: no point moves) cheapest first, in rounds of collapses far enough
     apart not to touch each other, with Delaunay flips of near-flat edges between rounds. A
     collapse is refused when it would make a corner under `guard` degrees (unless the face had a
     smaller one already), an edge longer than LONG target edges, turn a face more than FOLD_DEG
     or break the surface (link condition), or tilt a face more than BEND_DEG from the surface
-    normals at its corners (S: the dense faces' smoothed normals). Pinned vertices stay; a
-    vertex on a border (cv >= 0)
+    normals at its corners (S: the dense faces' smoothed normals) where the removed point is
+    more than `px` (half a pixel of the outline check) off the new faces: what no view can see
+    is left to the bake. Pinned vertices stay; a vertex on a border (cv >= 0)
     only goes along its own border (cons rows: u, w, border id). Stops at `target` faces, then
-    keeps removing border vertices that are not pinned until none can go.
+    keeps removing border vertices that are not pinned until none can go, then mends what is
+    left thin or turned over (a seed from Blender's collapse has some): the shortest edge of
+    such a face goes first, under the same guard.
 
     Returns (faces, their labels, border edges, rounds)."""
     n = len(V)
@@ -764,7 +783,7 @@ def guarded_collapse(V, F, flab, pinned, cv, cons, target: int, L: float, guard:
     qstep = 1e-9 * L ** 4
     cosf = math.cos(math.radians(FOLD_DEG))
     area_eps = 1e-10 * L * L
-    bend = None if S is None else _surface_normals(V, F, flab, np.asarray(S, np.float64))
+    bend = None if S is None else _surface_normals(V, F, flab, np.asarray(S, np.float64)) + (px,)
     phase = 0
     rounds = 0
     while rounds < 1000 and len(F):
@@ -773,14 +792,14 @@ def guarded_collapse(V, F, flab, pinned, cv, cons, target: int, L: float, guard:
         if phase == 0 and m <= target:
             phase = 1
         ck, cch = _cons_keys(cons, n)
-        flips = _flip_pass(V, F, flab, ck, n, cosf)
+        flips = _flip_pass(V, F, flab, ck, n, cosf, mend=(phase == 2))
         sel = _collapse_round(V, F, flab, Q, pinned, cv, ck, cch, n, phase, target, guard, cosf,
                               area_eps, LONG * L, qstep, bend)
         if sel is None:
             if flips:
                 continue
-            if phase == 0:
-                phase = 1
+            if phase < 2:
+                phase += 1
                 continue
             break
         a_s, b_s = sel
@@ -823,6 +842,14 @@ def _collapse_round(V, F, flab, Q, pinned, cv, ck, cch, n, phase, target, guard,
     ok &= ~(bnd[ca] & bnd[cb] & (cnt[ce] == 2))
     if phase == 1:
         ok &= isch
+    elif phase == 2:
+        bad_f = corner_angles(V, F).min(1) < guard
+        if bend is not None:
+            Nf, _a = _cross_area(V, F)
+            bad_f |= _tilt(V, F, Nf, flab, bend) < 0.0
+        be = np.zeros(nE, bool)
+        be[T.fe[bad_f].ravel()] = True
+        ok &= be[ce]
     idx = np.flatnonzero(ok)
     if not len(idx):
         return None
@@ -844,10 +871,26 @@ def _collapse_round(V, F, flab, Q, pinned, cv, ck, cch, n, phase, target, guard,
     vh = np.concatenate([V[b_i], np.ones((len(idx), 1))], 1)
     cost = np.einsum("ki,kij,kj->k", vh, Q[a_i] + Q[b_i], vh)
     cq = np.round(np.maximum(cost, 0.0) / qstep)
+    if phase == 2:
+        cq = np.round(np.linalg.norm(V[a_i] - V[b_i], axis=1) / (1e-9 * longest))
     # each vertex's cheapest way out that passes the guard
     o = np.lexsort((b_i, cq, a_i))
     idx, a_i, b_i, cq = idx[o], a_i[o], b_i[o], cq[o]
-    bad = _guard_bad(V, F, a_i, b_i, guard, cosf, area_eps, longest, flab, bend)
+    rows = np.arange(len(idx))
+    if phase == 0:
+        # the guard is the cost: weigh only what could be taken this round (four times what
+        # is still needed, by each vertex's cheapest way out), and the rest if none of it passes
+        firsts = cq[np.concatenate([[True], a_i[1:] != a_i[:-1]])]
+        need = 4 * max(1, (m - target) // 2) + 64
+        if need < len(firsts):
+            thr = np.sort(firsts)[need]
+            rows = np.flatnonzero(cq <= thr)
+    bad = np.ones(len(idx), bool)
+    bad[rows] = _guard_bad(V, F, a_i[rows], b_i[rows], guard, cosf, area_eps, longest, flab, bend,
+                           mend=(phase == 2))
+    if bad.all() and len(rows) < len(idx):
+        rest = np.setdiff1d(np.arange(len(idx)), rows)
+        bad[rest] = _guard_bad(V, F, a_i[rest], b_i[rest], guard, cosf, area_eps, longest, flab, bend)
     idx, a_i, b_i, cq = idx[~bad], a_i[~bad], b_i[~bad], cq[~bad]
     if not len(idx):
         return None
@@ -882,7 +925,7 @@ def _longest(V, F):
 
 def _tilt(V, Fx, nx, lab, bend):
     """Smallest cosine between each face's normal and the surface normals at its corners."""
-    u, un, k = bend
+    u, un, k = bend[:3]
     out = np.ones(len(Fx))
     for c in range(3):
         key = Fx[:, c] * k + lab
@@ -892,9 +935,13 @@ def _tilt(V, Fx, nx, lab, bend):
     return out
 
 
-def _guard_bad(V, F, a_i, b_i, guard, cosf, area_eps, longest=np.inf, flab=None, bend=None) -> np.ndarray:
+def _guard_bad(V, F, a_i, b_i, guard, cosf, area_eps, longest=np.inf, flab=None, bend=None,
+               mend: bool = False) -> np.ndarray:
     """Whether each collapse a -> b would fold a face, flatten one, make a new thin corner, a
-    new edge longer than `longest` or a face tilted from the surface more than BEND_DEG."""
+    new edge longer than `longest` or a face tilted from the surface more than BEND_DEG. When
+    mending (`mend`), a thin corner is allowed if the smallest corner round the point still
+    grows (the thin faces the collapse removes count too), and a tilt is allowed while the
+    removed point stays within half the surface gate of the new faces."""
     n = len(V)
     m = len(F)
     vf = F.ravel()
@@ -905,11 +952,15 @@ def _guard_bad(V, F, a_i, b_i, guard, cosf, area_eps, longest=np.inf, flab=None,
     bad = np.zeros(len(a_i), bool)
     rep_all = np.repeat(np.arange(len(a_i)), deg)
     fs_all = fid[_ranges(ptr[a_i], deg)]
+    old_min = np.full(len(a_i), 180.0)
+    new_min = np.full(len(a_i), 180.0)
     step = 1_000_000
     for s0 in range(0, len(rep_all), step):
         rep = rep_all[s0:s0 + step]
         fs = fs_all[s0:s0 + step]
         Fo = F[fs]
+        if mend:
+            np.minimum.at(old_min, rep, corner_angles(V, Fo).min(1))
         bb = b_i[rep][:, None]
         keep = ~(Fo == bb).any(1)
         rep, Fo = rep[keep], Fo[keep]
@@ -918,15 +969,25 @@ def _guard_bad(V, F, a_i, b_i, guard, cosf, area_eps, longest=np.inf, flab=None,
         nn, an = _cross_area(V, Fn)
         ango = corner_angles(V, Fo).min(1)
         angn = corner_angles(V, Fn).min(1)
-        b = (an <= area_eps) | ((nn * no).sum(1) < cosf) | ((angn < guard) & (angn < ango - 1e-9))
+        if mend:
+            np.minimum.at(new_min, rep, angn)
+            b = (an <= area_eps) | ((nn * no).sum(1) < cosf)
+        else:
+            b = (an <= area_eps) | ((nn * no).sum(1) < cosf) | ((angn < guard) & (angn < ango - 1e-9))
         b |= (_longest(V, Fn) > longest) & (_longest(V, Fn) > _longest(V, Fo) + 1e-12)
-        if bend is not None:
+        off = np.abs((nn * (V[a_i[rep]] - V[b_i[rep]])).sum(1))
+        if mend:
+            # a thin face costs more than a tilt: only keep the surface within half its gate
+            b |= off > 0.5 * SURFACE * longest / LONG
+        elif bend is not None:
             lab = flab[fs[keep]]
             cb = math.cos(math.radians(BEND_DEG))
             tn, to = _tilt(V, Fn, nn, lab, bend), _tilt(V, Fo, no, lab, bend)
-            b |= (tn < cb) & (tn < to - 1e-9)
+            b |= (tn < cb) & (tn < to - 1e-9) & (off > bend[3])
         bad |= np.bincount(rep[b], minlength=len(a_i)) > 0
     del m
+    if mend:
+        bad |= (new_min < guard) & (new_min <= old_min + 1e-9)
     return bad
 
 
@@ -935,7 +996,8 @@ def _guard_bad(V, F, a_i, b_i, guard, cosf, area_eps, longest=np.inf, flab=None,
 def _basis(n: np.ndarray):
     """Two unit vectors square to n and to each other (u x v = n), chosen the same way always."""
     a = np.zeros(3)
-    a[int(np.argmin(np.abs(n)))] = 1.0
+    a[int(np.argmin(np.round(np.abs(n), 6)))] = 1.0      # rounded: an axis-aligned plane's tie
+                                                         # goes the same way at every scale
     u = _unit(np.cross(a, n))
     return u, np.cross(n, u)
 
@@ -1022,8 +1084,8 @@ def rebuild_flat(P3: np.ndarray, seg: np.ndarray, normal: np.ndarray, origin: np
     """Constrained Delaunay triangulation of a flat region's outline (6.1 step 3).
 
     P3 (k, 3): the outline's points; seg (s, 2): its segments (indices into P3) with the region
-    on their left seen along `normal`, any number of loops (holes kept). Where a corner falls under CDT_DEG, or a triangle strays from
-    the dense surface (`surface`: a BVH of the region, or None), points of a triangular grid at
+    on their left seen along `normal`, any number of loops (holes kept). Where a corner falls
+    under CDT_DEG, or a triangle strays from the dense surface (`surface`: a BVH of the region, or None), points of a triangular grid at
     the target edge L (half a target edge clear of the outline) are added inside that triangle's
     circumcircle, and the outline is triangulated again (a short loop). Every outline segment
     must stay an edge. Returns (points (k + i, 3): the outline's then the new ones, lifted onto
@@ -1059,6 +1121,7 @@ def rebuild_flat(P3: np.ndarray, seg: np.ndarray, normal: np.ndarray, origin: np
 
     tris = np.zeros((0, 3), np.int64)
     left = 0
+    stepped: set = set()
     for _it in range(12):
         out = delaunay_2d_cdt([Vector((float(x), float(y))) for x, y in pts],
                               [tuple(map(int, e)) for e in seg], [], 0, 1e-9 * L, True)
@@ -1099,10 +1162,50 @@ def rebuild_flat(P3: np.ndarray, seg: np.ndarray, normal: np.ndarray, origin: np
         for s0 in range(0, len(todo), 256):
             d = np.linalg.norm(G[free][:, None, :] - cen[None, s0:s0 + 256], axis=2)
             add[free[(d < rad[None, s0:s0 + 256]).any(1)]] = True
-        if not add.any():
+        # where the outline has a short step (a border point the curved side kept), the grid is
+        # too coarse: a thin triangle on such a step gets one point at the step's own scale
+        # (once per step: no cascade), kept clear of the outline and of every point by half the
+        # step, placed where the worst corner it makes with the triangle's three points is
+        # largest: off the step's middle or, at a corner of the outline, off one of its ends
+        small = []
+        Tt = T[todo]
+        el = np.stack([np.linalg.norm(pts[Tt[:, (k + 1) % 3]] - pts[Tt[:, k]], axis=1) for k in range(3)], 1)
+        ks = np.argmin(el, 1)
+        for t in np.flatnonzero(el[np.arange(len(Tt)), ks] < 0.5 * L).tolist():
+            a, b = int(Tt[t, ks[t]]), int(Tt[t, (ks[t] + 1) % 3])
+            if (min(a, b), max(a, b)) not in skey or (min(a, b), max(a, b)) in stepped:
+                continue
+            stepped.add((min(a, b), max(a, b)))
+            c = int(Tt[t].sum()) - a - b
+            e = pts[b] - pts[a]
+            ln = float(np.hypot(e[0], e[1]))
+            nrm = np.array([-e[1], e[0]]) / ln
+            Q = [0.5 * (pts[a] + pts[b]) + nrm * (ln * h) for h in (math.sqrt(3.0) / 2.0, 1.5, 2.0)]
+            for end, sgn in ((a, 1.0), (b, -1.0)):
+                for rot in (-45.0, 45.0):
+                    cr, sr = math.cos(math.radians(rot)), math.sin(math.radians(rot))
+                    dvec = np.array([cr * nrm[0] - sr * nrm[1], sr * nrm[0] + cr * nrm[1]])
+                    Q.extend(pts[end] + dvec * (ln * k) for k in (1.0, 1.5, 2.0, 3.0))
+            Q = np.array(Q)
+            ok = _even_odd(Q, SA, SB) & (_seg_dist(Q, SA, SB) >= 0.5 * ln)
+            near = np.concatenate([pts, G[add]] + ([np.array(small)] if small else []))
+            ok &= np.linalg.norm(near[None, :, :] - Q[:, None, :], axis=2).min(1) >= 0.5 * ln
+            if not ok.any():
+                continue
+            Q = Q[ok]
+            Pq = np.concatenate([pts[[a, b, c]], Q])
+            star = np.array([[[0, 1, 3 + i], [1, 2, 3 + i], [2, 0, 3 + i]] for i in range(len(Q))]).reshape(-1, 3)
+            worst = _angles2(Pq, star).min(1).reshape(-1, 3).min(1)
+            small.append(Q[int(np.argmax(np.round(worst, 6)))])
+        if small:
+            small = np.array(small)
+            # the grid keeps clear of these points as it keeps clear of the outline
+            for q in small:
+                used |= np.linalg.norm(G - q, axis=1) < 0.5 * L
+        if not add.any() and not len(small):
             break
         used |= add
-        new = G[add]
+        new = np.concatenate([G[add], np.asarray(small).reshape(-1, 2)])
         pts = np.concatenate([pts, new])
         lifted.extend(lift(p) for p in new)
     return np.array(lifted), tris, left
@@ -1157,6 +1260,35 @@ def _walk(rows: np.ndarray, start: int, end: int, closed: bool, toward: int = -1
     raise FlatFail("a border broke in the collapse")
 
 
+def _spread_left(ch: Chain, V) -> dict:
+    """Where the border points the collapse could not remove go: evenly between the pinned
+    points round them, along the border (on the snapped line when both ends snapped), so a
+    flat panel's outline has no step much shorter than its neighbours (item 2: resampled)."""
+    pick = set(ch.verts[ch.picks].tolist())
+    f = ch.final.tolist()
+    P = V[ch.verts]
+    s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))])
+    at = {int(v): i for i, v in enumerate(ch.verts.tolist()[:-1] if ch.closed else ch.verts.tolist())}
+    out = {}
+    stops = [i for i, v in enumerate(f) if v in pick or i == 0 or i == len(f) - 1]
+    for i0, i1 in zip(stops, stops[1:]):
+        mid = f[i0 + 1:i1]
+        if not mid:
+            continue
+        a, b = f[i0], f[i1]
+        sa = s[at[a]]
+        sb = s[-1] if (ch.closed and i1 == len(f) - 1) else s[at[b]]
+        if sb <= sa:
+            continue
+        for j, v in enumerate(mid):
+            t = (j + 1) / (len(mid) + 1)
+            if a in ch.snap and b in ch.snap:
+                out[v] = (1.0 - t) * ch.snap[a] + t * ch.snap[b]
+            else:
+                out[v] = _interp(P, s, np.array([sa + t * (sb - sa)]))[0]
+    return out
+
+
 def _move_guarded(Vn, F, moves: dict, guard: float) -> int:
     """Move border vertices to where they snap, each only if no face round it folds or gets a
     new thin corner. Returns how many moved."""
@@ -1201,7 +1333,7 @@ def _left_of(ch: Chain, r: int, F, label, f0, f1) -> bool:
     raise FlatFail("a border lost its region")
 
 
-def region_rebuild(V, F, L, *, scale=None, curved=()) -> Result:
+def region_rebuild(V, F, L, *, scale=None, curved=(), px: float = 0.5 / PIXELS) -> Result:
     """R1: the region rebuild of one dense piece (6.1 steps 1-5) at target edge L (unit frame).
     `scale` (per face, default 1) widens the target edge where faces are never seen."""
     from mathutils.bvhtree import BVHTree
@@ -1236,7 +1368,7 @@ def region_rebuild(V, F, L, *, scale=None, curved=()) -> Result:
     cons = np.concatenate(cons) if cons else np.zeros((0, 3), np.int64)
     target = int(round((R.A[fc] / sc[fc] ** 2).sum() / (EQ_TRI * L * L)))
     Fc, lc_, cons_o, rounds = guarded_collapse(V, F[fc], R.label[fc], pinned, cv, cons, target, L,
-                                               S=R.S[fc])
+                                               S=R.S[fc], px=px)
     Vn = V.copy()
     moves = {}
     for i, ch in enumerate(chains):
@@ -1249,6 +1381,7 @@ def region_rebuild(V, F, L, *, scale=None, curved=()) -> Result:
         for v in ch.final.tolist():
             if v in ch.snap:
                 moves[v] = ch.snap[v]
+        moves.update(_spread_left(ch, V))
     _move_guarded(Vn, Fc, moves, GUARD_DEG)
     faces = [Fc]
     labels = [lc_]
@@ -1301,7 +1434,7 @@ def region_rebuild(V, F, L, *, scale=None, curved=()) -> Result:
     return res
 
 
-def whole_collapse(V, F, L, *, scale=None, target=None) -> Result:
+def whole_collapse(V, F, L, *, scale=None, target=None, px: float = 0.5 / PIXELS) -> Result:
     """R2: the guarded collapse of the whole piece as one region, open borders kept."""
     V = np.asarray(V, np.float64)
     F = np.asarray(F, np.int64)
@@ -1332,7 +1465,7 @@ def whole_collapse(V, F, L, *, scale=None, target=None) -> Result:
     e = float(np.median(el)) if len(el) else L
     S = smoothed_normals(_N, A, T.nbr, int(np.clip(round((0.25 * L / max(e, 1e-12)) ** 2), 1, 25)))
     Fc, lc_, cons_o, rounds = guarded_collapse(V, F, np.zeros(len(F), np.int64), pinned, cv, cons, target, L,
-                                               S=S)
+                                               S=S, px=px)
     for i, ch in enumerate(chains):
         ch.final = np.array(_walk(cons_o[cons_o[:, 2] == i, :2], int(ch.verts[0]), int(ch.verts[-1]),
                                   ch.closed, int(ch.verts[ch.picks[1]])), np.int64)
@@ -1347,15 +1480,17 @@ def whole_collapse(V, F, L, *, scale=None, target=None) -> Result:
     return res
 
 
-def plain_reduce(V, F, L, *, scale=None, target=None) -> Result:
-    """R3: Blender's own collapse of the whole piece to its share, nothing more (flagged)."""
-    import bpy
-    V = np.asarray(V, np.float64)
-    F = np.asarray(F, np.int64)
+def share(V, F, L, scale=None) -> int:
+    """Triangles of the piece's surface at target edge L when every one is equilateral."""
     sc = np.ones(len(F)) if scale is None else np.asarray(scale, np.float64)
     _N, A = _cross_area(V, F)
-    if target is None:
-        target = int(round((A / sc ** 2).sum() / (EQ_TRI * L * L)))
+    return int(round((A / sc ** 2).sum() / (EQ_TRI * L * L)))
+
+
+def blender_collapse(V, F, target: int):
+    """Blender's own quadric collapse of a triangle mesh to about `target` triangles:
+    (points, triangles)."""
+    import bpy
     me = bpy.data.meshes.new("forge_hs_r3")
     ob = bpy.data.objects.new("forge_hs_r3", me)
     try:
@@ -1372,6 +1507,19 @@ def plain_reduce(V, F, L, *, scale=None, target=None) -> Result:
     finally:
         bpy.data.objects.remove(ob)
         bpy.data.meshes.remove(me)
+    used = np.unique(tr)
+    remap = np.full(len(co), -1, np.int64)
+    remap[used] = np.arange(len(used))
+    return co[used], remap[tr]
+
+
+def plain_reduce(V, F, L, *, scale=None, target=None) -> Result:
+    """R3: Blender's own collapse of the whole piece to its share, nothing more (flagged)."""
+    V = np.asarray(V, np.float64)
+    F = np.asarray(F, np.int64)
+    if target is None:
+        target = share(V, F, L, scale)
+    co, tr = blender_collapse(V, F, target)
     T = Topo(tr, len(co))
     open_e = T.E[T.count == 1]
     res = Result(co, tr, np.zeros(len(tr), np.int64), np.zeros(1, bool), np.sort(open_e, axis=1), "R3")
@@ -1583,8 +1731,11 @@ def surface_error(Va, Fa, Vb, Fb, L: float, seen=None) -> dict:
     return {"p99": float(np.percentile(d, 99)), "max": float(d.max())}
 
 
-def flipped_faces(Va, Fa, Vb, Fb) -> int:
-    """New faces that face the other way from the source surface under them."""
+def flipped_faces(Va, Fa, Vb, Fb, L: float = 0.0) -> int:
+    """New faces that face the other way from the source surface under them. Where the source
+    is thin (a tyre wall, a sheet with two sides), the nearest source face can be the far side:
+    a face is only counted when no source face within SURFACE target edges of its nearest one
+    faces its way."""
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
     ta = BVHTree.FromPolygons(Va.tolist(), Fa.tolist(), all_triangles=True)
@@ -1595,7 +1746,10 @@ def flipped_faces(Va, Fa, Vb, Fb) -> int:
         if a <= 0:
             continue
         hit = ta.find_nearest(Vector(p))
-        if hit[1] is not None and float(np.dot(np.array(hit[1]), q)) < 0.0:
+        if hit[1] is None or float(np.dot(np.array(hit[1]), q)) >= 0.0:
+            continue
+        near = ta.find_nearest_range(Vector(p), hit[3] + SURFACE * L) if L > 0 else []
+        if not any(float(np.dot(np.array(h[1]), q)) > 0.0 for h in near):
             n += 1
     return n
 
@@ -1688,7 +1842,7 @@ def check(V, F, res: Result, L: float, size: float = 1.0, seen=None, rough: bool
         why.append("a new hole in the surface")
     if ob["capped"]:
         why.append("an open border was closed over")
-    g["flipped"] = flipped_faces(V, F, res.V, res.tris) if len(res.tris) else 0
+    g["flipped"] = flipped_faces(V, F, res.V, res.tris, L) if len(res.tris) else 0
     if g["flipped"]:
         why.append(f"{g['flipped']} faces turned over")
     if not rough and len(res.tris):
@@ -1726,7 +1880,7 @@ class Outcome:
 
     def rows(self, where: str = "this piece") -> list:
         if self.rung == "R1":
-            return ["Hard surface: rebuilt along panel lines"]
+            return [_fit(f"{where}: rebuilt along panel lines")]
         first = self.tried[0][2] if self.tried else ""
         if self.rung == "R2":
             return [_fit(f"{where}: plain reduction"), _fit(f"  ({first})")]
@@ -1739,23 +1893,23 @@ def _fit(text: str, n: int = 44) -> str:
     return text if len(text) <= n else text[:n - 3].rstrip() + "..."
 
 
-def r1(V, F, L, scale=None):
+def r1(V, F, L, scale=None, px: float = 0.5 / PIXELS):
     """R1 with its own retry: a flat region whose outline will not lie flat is rebuilt as a
     curved one instead (at most twice)."""
     curved: list = []
     for _ in range(3):
         try:
-            return region_rebuild(V, F, L, scale=scale, curved=curved)
+            return region_rebuild(V, F, L, scale=scale, curved=curved, px=px)
         except FlatFail as exc:
             bad = exc.args[0] if exc.args and isinstance(exc.args[0], list) else None
             if not bad:
                 raise
             curved = sorted(set(curved) | set(bad))
-    return region_rebuild(V, F, L, scale=scale, curved=curved)
+    return region_rebuild(V, F, L, scale=scale, curved=curved, px=px)
 
 
-def r2(V, F, L, scale=None, target=None):
-    return whole_collapse(V, F, L, scale=scale, target=target)
+def r2(V, F, L, scale=None, target=None, px: float = 0.5 / PIXELS):
+    return whole_collapse(V, F, L, scale=scale, target=target, px=px)
 
 
 def r3(V, F, L, scale=None, target=None):
@@ -1776,12 +1930,16 @@ def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scal
     L = edge / fr.s
     sz = (size / fr.s) if size else 1.0
     target = None
+    Vs, Fs, scs = V, F, scale
     for rung in RUNGS:
         try:
+            if rung != "R3" and Vs is V:
+                Vs, Fs, scs = seed(V, F, L, scale)
+            px = 0.5 * sz / PIXELS
             if rung == "R1":
-                res = r1(V, F, L, scale)
+                res = r1(Vs, Fs, L, scs, px)
             elif rung == "R2":
-                res = r2(V, F, L, scale, target)
+                res = r2(Vs, Fs, L, scs, target, px)
             else:
                 res = r3(V, F, L, scale, target)
             res = finish(res)
@@ -1800,6 +1958,63 @@ def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scal
         out.tried.append((rung, g, g["why"][0]))
     out.flagged = True
     return out
+
+
+def seed(V, F, L, scale=None):
+    """The piece reduced by Blender's collapse to SEED times its share when it is denser than
+    that (6.1 step 4), else as it is: (points, triangles, per-face scale)."""
+    n = SEED * share(V, F, L, scale)
+    if len(F) <= n:
+        return V, F, scale
+    co, tr = blender_collapse(V, F, int(n))
+    if scale is not None:
+        # each new face keeps the scale of the nearest source face
+        from mathutils.kdtree import KDTree
+        cen = V[F].mean(1)
+        kd = KDTree(len(cen))
+        for i, c in enumerate(cen.tolist()):
+            kd.insert(c, i)
+        kd.balance()
+        sc = np.asarray(scale, np.float64)
+        scale = np.array([sc[kd.find(c)[1]] for c in co[tr].mean(1).tolist()])
+    return co, tr, scale
+
+
+def edge_for(co, tris, count: int, *, size: float | None = None, scale=None, tol: float = 0.05,
+             tries: int = 5) -> float:
+    """The target edge (world units) at which R1 makes about `count` triangles of this piece
+    (within `tol`, else the nearest of `tries` steps): a secant on the logarithms, starting
+    from the equilateral share. Curves keep a vertex every 22.5 degrees, so a piece with tight
+    curves needs a longer edge than its area alone says."""
+    co = np.asarray(co, np.float64)
+    F = np.asarray(tris, np.int64).reshape(-1, 3)
+    fr = Frame(co)
+    V = fr.to(co)
+    sz = (size / fr.s) if size else 1.0
+    px = 0.5 * sz / PIXELS
+    _N, A = _cross_area(V, F)
+    sc = np.ones(len(F)) if scale is None else np.asarray(scale, np.float64)
+    L = math.sqrt(float((A / sc ** 2).sum()) / (EQ_TRI * max(count, 1)))
+
+    def made(Lx):
+        Vs, Fs, scs = seed(V, F, Lx, scale)
+        try:
+            return len(r1(Vs, Fs, Lx, scs, px).tris)
+        except Exception:        # no rebuild at this edge: judge by the share
+            return share(Vs, Fs, Lx, scs)
+    pts = []
+    for _ in range(tries):
+        n = max(made(L), 1)
+        pts.append((abs(math.log(n / count)), L, n))
+        if abs(n / count - 1.0) <= tol:
+            break
+        if len(pts) >= 2 and pts[-1][2] != pts[-2][2] and pts[-1][1] != pts[-2][1]:
+            k = (math.log(pts[-1][2]) - math.log(pts[-2][2])) / (math.log(pts[-1][1]) - math.log(pts[-2][1]))
+            k = min(-0.5, max(-4.0, k))
+        else:
+            k = -2.0
+        L = L * math.exp(math.log(count / n) / k)
+    return min(pts)[1] * fr.s
 
 
 def _plain(exc: Exception) -> str:
