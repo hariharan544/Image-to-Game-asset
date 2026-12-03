@@ -191,6 +191,20 @@ def test_a2_same_under_two_hash_seeds(car):
     assert got[0] == got[1] == _digest(car["M"])
 
 
+def test_a2_over_budget_row_says_why():
+    """Over the budget because a piece was kept as it was: the row says so, not 'raise
+    Triangles'."""
+    M = H.Model()
+    M.budget, M.tris = 1000, 50000
+    p = H.Piece(0, [0], np.zeros((3, 3)), np.array([[0, 1, 2]]))
+    p.where, p.out = "the body", H.Outcome()
+    p.out.tried = [("R1", None, "the rebuild stopped on an error")]
+    M.pieces = [p]
+    texts = [t for _lv, t in M.rows()]
+    assert "  (pieces kept as they were count in full)" in texts and all(len(t) <= 44 for t in texts)
+    assert "the body: kept as it was" in texts
+
+
 # ------------------------------------------------------------------------------------- A4
 
 @pytest.fixture()

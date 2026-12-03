@@ -2561,7 +2561,10 @@ class Model:
         lvl = "ok" if abs(self.tris / max(self.budget, 1) - 1.0) <= BUDGET_TOL else "warn"
         out.append((lvl, _fit(f"Triangles: {self.tris:,} of {self.budget:,}")))
         if lvl == "warn" and self.tris > self.budget:
-            out.append(("", "  (its curves need more: raise Triangles)"))
+            if any(p.out is not None and p.out.result is None for p in self.pieces):
+                out.append(("", "  (pieces kept as they were count in full)"))
+            else:
+                out.append(("", "  (its curves need more: raise Triangles)"))
         for p in self.pieces:
             if p.out is None or p.out.rung in ("R0", "R1"):
                 continue
