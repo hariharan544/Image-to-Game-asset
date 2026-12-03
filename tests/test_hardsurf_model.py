@@ -103,6 +103,8 @@ def test_a2_every_seen_piece_passes_its_gates(car):
     M = car["M"]
     kept = [p for p in M.pieces if p.out is not None and p.out.result is not None]
     assert len(kept) == len(M.pieces) >= 10                        # (the inside box is not a piece)
+    body = max(M.pieces, key=lambda p: p.dense)
+    assert body.out.rung == "R1", body.out.tried                    # rebuilt along its panel lines
     for p in kept:
         assert p.out.rung in ("R0", "R1", "R2"), (p.where, p.out.tried)
         g = p.out.tried[-1][1]
@@ -115,6 +117,34 @@ def test_a2_every_seen_piece_passes_its_gates(car):
     texts = [t for _lv, t in rows]
     assert "Slivers: none under 8 degrees" in texts and "Outline: within 1 pixel from 8 views" in texts
     assert f"Triangles: {M.tris:,} of {BUDGET:,}" in texts, texts
+
+
+def test_a2_feature_lines_followed(car):
+    """As A1, on every piece rebuilt along its panel lines (the body among them): each feature
+    edge of its source (faces turning FEATURE_DEG or more) has a new edge within a quarter of a
+    target edge."""
+    M = car["M"]
+    L = M.edge / M.frame.s
+    done = 0
+    for p in M.pieces:
+        if p.out.rung != "R1":
+            continue
+        T = H.Topo(p.F, len(p.V))
+        N, _A = H._cross_area(p.V, p.F)
+        f0, f1 = H._edge_faces(T, len(p.F))
+        two = (f0 >= 0) & (f1 >= 0)
+        turn = np.degrees(np.arccos(np.clip((N[np.maximum(f0, 0)] * N[np.maximum(f1, 0)]).sum(1), -1, 1)))
+        feat = np.flatnonzero(two & (turn >= H.FEATURE_DEG))
+        P = 0.5 * (p.V[T.E[feat, 0]] + p.V[T.E[feat, 1]])
+        res = p.out.result
+        Tn = H.Topo(res.tris, len(res.V))
+        d = np.full(len(P), np.inf)
+        for s0 in range(0, len(Tn.E), 2000):
+            e = Tn.E[s0:s0 + 2000]
+            d = np.minimum(d, H._seg_dist(P, res.V[e[:, 0]], res.V[e[:, 1]]))
+        assert not len(d) or d.max() <= H.SURFACE * L, (p.where, d.max() / L)
+        done += len(feat)
+    assert done > 50                          # (the body's panel lines are there to be followed)
 
 
 def test_a2_chips_dropped_and_counted(car):

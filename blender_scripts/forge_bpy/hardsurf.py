@@ -57,7 +57,8 @@ TINY = 0.25            # ... or smaller than this many target edges squared
 FLAT_MIN = 1.0         # a flat region holds at least this many target edges squared
 CORNER_DEG = 35.0      # a border turning this much over one target edge has a corner (P9.4)
 SNAP = 0.03            # a border run within 3% of its length of a line or arc is snapped (P9.7)
-SNAP_MOVE = 0.2        # ... moving no point more than this many target edges
+SNAP_MOVE = 0.2        # ... moving no point more than this many target edges; a rung whose
+                       # outline gate fails is made again with every snap held to half a pixel
 QUAD_LO, QUAD_HI = 45.0, 135.0   # corners of a quad made of two flat triangles (P2.16)
 PIXELS = 512           # outline check: pixels across the model's largest size
 OUTLINE_PX = 1.0       # p99 outline difference, in pixels (P9.3)
@@ -640,13 +641,15 @@ def _turning(P: np.ndarray, s: np.ndarray, h: float, closed: bool) -> np.ndarray
     return np.where((nu > 0) & (nw > 0), ang, 0.0)
 
 
-def _fit_run(P: np.ndarray, L: float):
+def _fit_run(P: np.ndarray, L: float, snap: float = math.inf):
     """Where the points of a border run go when it is snapped (P9.7): onto the chord between its
-    ends when it is near-straight, onto its circle when it is near-round, else None."""
+    ends when it is near-straight, onto its circle when it is near-round, else None. No point
+    moves more than `snap` (half a pixel of the outline check when the outline showed a snap: a
+    straighter line there was a change of shape, not of noise)."""
     S = float(np.linalg.norm(np.diff(P, axis=0), axis=1).sum())
     if S <= 0 or len(P) < 3:
         return None
-    tol = min(SNAP * S, SNAP_MOVE * L)
+    tol = min(SNAP * S, SNAP_MOVE * L, snap)
     a, b = P[0], P[-1]
     d = b - a
     dd = float(d @ d)
@@ -684,9 +687,9 @@ def _fit_run(P: np.ndarray, L: float):
     return c0 + (cx + dx * k)[:, None] * ex + (cy + dy * k)[:, None] * ey
 
 
-def plan_chain(ch: Chain, V: np.ndarray, L: float, junction: np.ndarray) -> None:
+def plan_chain(ch: Chain, V: np.ndarray, L: float, junction: np.ndarray, snap: float = math.inf) -> None:
     """Pick the chain's pinned vertices: its ends, a vertex on every corner (P9.4) and one every
-    target edge between them; and where each snaps to (P9.7)."""
+    target edge between them; and where each snaps to (P9.7), moving no point more than `snap`."""
     P = V[ch.verts]
     seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
     s = np.concatenate([[0.0], np.cumsum(seg)])
@@ -738,7 +741,7 @@ def plan_chain(ch: Chain, V: np.ndarray, L: float, junction: np.ndarray) -> None
             prev = k
         run.append(i1)
         picks.extend(run[:-1])
-        fit = _fit_run(P[i0:i1 + 1], L)
+        fit = _fit_run(P[i0:i1 + 1], L, snap)
         if fit is not None:
             for k in run[1:-1]:
                 ch.snap[int(ch.verts[k])] = fit[k - i0]
@@ -1531,7 +1534,8 @@ def _pin_shared(chains, pinned, use) -> None:
     pinned |= hits[:len(pinned)] >= 2
 
 
-def region_rebuild(V, F, L, *, scale=None, curved=(), px: float = 0.5 / PIXELS) -> Result:
+def region_rebuild(V, F, L, *, scale=None, curved=(), px: float = 0.5 / PIXELS,
+                   snap: float = math.inf) -> Result:
     """R1: the region rebuild of one dense piece (6.1 steps 1-5) at target edge L (unit frame).
     `scale` (per face, default 1) widens the target edge where faces are never seen."""
     from mathutils.bvhtree import BVHTree
@@ -1549,7 +1553,7 @@ def region_rebuild(V, F, L, *, scale=None, curved=(), px: float = 0.5 / PIXELS) 
     touch = []
     for ch in chains:
         lc = L * min(rs[ch.a], rs[ch.b] if ch.b >= 0 else rs[ch.a])
-        plan_chain(ch, V, lc, junction)
+        plan_chain(ch, V, lc, junction, snap)
         pinned[ch.verts[ch.picks]] = True
         touch.append(bool(curved_reg[ch.a] or (ch.b >= 0 and curved_reg[ch.b])))
     fc = curved_reg[R.label]
@@ -1634,7 +1638,8 @@ def region_rebuild(V, F, L, *, scale=None, curved=(), px: float = 0.5 / PIXELS) 
     return res
 
 
-def whole_collapse(V, F, L, *, scale=None, target=None, px: float = 0.5 / PIXELS) -> Result:
+def whole_collapse(V, F, L, *, scale=None, target=None, px: float = 0.5 / PIXELS,
+                   snap: float = math.inf) -> Result:
     """R2: the guarded collapse of the whole piece as one region, open borders kept."""
     V = np.asarray(V, np.float64)
     F = np.asarray(F, np.int64)
@@ -1652,7 +1657,7 @@ def whole_collapse(V, F, L, *, scale=None, target=None, px: float = 0.5 / PIXELS
     cv = np.full(nv, -1, np.int64)
     cons = []
     for ch in chains:
-        plan_chain(ch, V, L, junction)
+        plan_chain(ch, V, L, junction, snap)
         pinned[ch.verts[ch.picks]] = True
     _pin_shared(chains, pinned, [True] * len(chains))
     for i, ch in enumerate(chains):
@@ -2145,23 +2150,23 @@ def sweep_slivers(res: Result, L: float) -> Result:
     return out
 
 
-def r1(V, F, L, scale=None, px: float = 0.5 / PIXELS):
+def r1(V, F, L, scale=None, px: float = 0.5 / PIXELS, snap: float = math.inf):
     """R1 with its own retry: a flat region whose outline will not lie flat is rebuilt as a
     curved one instead (at most twice); then the last sweep over thin corners."""
     curved: list = []
     for _ in range(3):
         try:
-            return sweep_slivers(region_rebuild(V, F, L, scale=scale, curved=curved, px=px), L)
+            return sweep_slivers(region_rebuild(V, F, L, scale=scale, curved=curved, px=px, snap=snap), L)
         except FlatFail as exc:
             bad = exc.args[0] if exc.args and isinstance(exc.args[0], list) else None
             if not bad:
                 raise
             curved = sorted(set(curved) | set(bad))
-    return region_rebuild(V, F, L, scale=scale, curved=curved, px=px)
+    return region_rebuild(V, F, L, scale=scale, curved=curved, px=px, snap=snap)
 
 
-def r2(V, F, L, scale=None, target=None, px: float = 0.5 / PIXELS):
-    return sweep_slivers(whole_collapse(V, F, L, scale=scale, target=target, px=px), L)
+def r2(V, F, L, scale=None, target=None, px: float = 0.5 / PIXELS, snap: float = math.inf):
+    return sweep_slivers(whole_collapse(V, F, L, scale=scale, target=target, px=px, snap=snap), L)
 
 
 def r3(V, F, L, scale=None, target=None):
@@ -2208,18 +2213,20 @@ def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scal
             out.result, out.rung = res, "R0"
             out.tried.append(("R0", g, ""))
             return out
-    for rung in RUNGS:
+    tries = [(r, math.inf) for r in RUNGS]
+    while tries:
+        rung, snap = tries.pop(0)
         try:
             if Vs is V:
                 Vs, Fs, scs = seed(V, F, L, scale)
-            if rung == "R1" and first is not None:
+            if rung == "R1" and first is not None and snap == math.inf:
                 if isinstance(first, Exception):
                     raise first
                 res = first
             elif rung == "R1":
-                res = r1(Vs, Fs, L, scs, px)
+                res = r1(Vs, Fs, L, scs, px, snap)
             elif rung == "R2":
-                res = r2(Vs, Fs, L, scs, target, px)
+                res = r2(Vs, Fs, L, scs, target, px, snap)
             else:
                 # (from the seed: Blender's collapse again, not over the whole dense piece)
                 res = r3(Vs, Fs, L, scs, target)
@@ -2230,6 +2237,10 @@ def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scal
         g = check(V, F, res, L, sz, seen, rough=(rung == "R3"))
         if rung == "R1":
             target = len(res.tris)
+        if not g["ok"] and rung != "R3" and snap == math.inf and g.get("outline_px", 0.0) > OUTLINE_PX:
+            # the outline shows a snapped line: the same rung again, no snap moving a point more
+            # than half a pixel (a straight panel line stays straight where no view sees it)
+            tries.insert(0, (rung, px))
         if g["ok"]:
             res.V = fr.back(res.V)
             out.result, out.rung = res, rung
