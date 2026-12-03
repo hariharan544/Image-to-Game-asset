@@ -1277,11 +1277,14 @@ def _rebuild_parts(obj, pieces, quads, args, timeout, body_me, full_me, budget, 
 
 
 def _rebuild_lost(obj, rb_ids, full_me, args, timeout, budget, keep_tmp):
-    """Generator, Symmetry 'auto' (the remesher mirrored the body itself, the fit put the
-    one-sided details back): a planned part the result lost (off the original by more than
-    REBUILD_FIT allows) is rebuilt the same way, kept only when every check passes and the part
-    comes out closer to the original than it was; else the mesh is exactly as it was. Returns
-    a record per part judged."""
+    """Generator, Symmetry 'auto' (the remesher mirrored the body itself, the fit and the
+    thin-part rescue put the one-sided details back): a planned part the result lost is rebuilt
+    the same way, kept only when every check passes and the part comes out closer to the
+    original than it was; else the mesh is exactly as it was. Lost = a share of it is missing:
+    more than 5% of its points stand off by more than REBUILD_FIT's half quad edge (its p95).
+    One point standing further off (the crease of a root the rescue rebuilt) is not a lost
+    part: judged by it, a part already back would be remeshed again and, refused, reported
+    missing while it is there. Returns a record per part judged."""
     import math
 
     import numpy as np
@@ -1300,13 +1303,13 @@ def _rebuild_lost(obj, rb_ids, full_me, args, timeout, budget, keep_tmp):
             continue
         e_p = _piece_edge(edge, plugs[0])
         was = _part_fit(obj.data, full_me, region, None, e_p)
-        if was["p95"] <= REBUILD_FIT[0] and was["max"] <= REBUILD_FIT[1]:
-            continue                                        # the result kept it: nothing to do
+        if was["p95"] <= REBUILD_FIT[0]:
+            continue                                        # the result has it: nothing to do
         keep = keep_tmp(obj.data.copy())
         quads = _quads_for(R.area(pme), e_p)
         why, rec = yield from _rebuild_one(obj, k, pme, plugs, region, quads, args, timeout, None, full_me,
                                            budget, keep_tmp, {}, weld_ok=False)
-        if not why and rec.get("fit", {}).get("max", math.inf) >= was["max"]:
+        if not why and rec.get("fit", {}).get("p95", math.inf) >= was["p95"]:
             why = "its rebuilt shape is no closer to the original"
         rec.update(was={"p95": round(was["p95"], 3), "max": round(was["max"], 3)}, kept=not why)
         if why:
@@ -1833,10 +1836,10 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
             used += f"+{len(rebuilt)} part(s) rebuilt"
         rb_auto: list = []
         if ok and side == "auto" and rb_ids is not None and obj.get("forge_symmetry_x") and args.get("shape_check", True):
-            # Symmetry 'auto': the remesher mirrored the body by itself and the fit put the
-            # one-sided details back. A planned part it lost (off the original by more than the
-            # checks allow) is rebuilt the same way; kept only when every check passes and the
-            # part comes out closer to the original than it was, else the mesh stays as it is
+            # Symmetry 'auto': the remesher mirrored the body by itself, the fit and the
+            # thin-part rescue put the one-sided details back. A planned part still lost (a
+            # share of it missing, _rebuild_lost) is rebuilt the same way; kept only when every
+            # check passes and the part comes out closer to the original, else the mesh stays
             rb_auto = yield from _rebuild_lost(obj, rb_ids, full_backup or backup, args, timeout, budget,
                                                keep_tmp)
             for j in rb_auto:
