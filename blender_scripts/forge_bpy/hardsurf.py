@@ -33,6 +33,8 @@ box centre, its largest extent 1); Blender is touched to read and write a mesh, 
 from __future__ import annotations
 
 import math
+import threading
+import time
 
 import numpy as np
 
@@ -66,6 +68,120 @@ SEED = 10.0            # a piece denser than this many times its share is first 
 EQ_TRI = math.sqrt(3.0) / 4.0    # area of an equilateral triangle of edge 1
 
 RUNGS = ("R1", "R2", "R3")
+
+
+# ------------------------------------------------------------------------- running off Blender
+# A whole model is worked on a thread of its own, so Blender stays free while it runs (the
+# panel's Stop can be pressed): what the work says is passed on by a generator on Blender's
+# thread, and the few calls into Blender (a temporary mesh for a tree, Blender's own collapse)
+# are handed to that generator to run there. Stop sets a flag the long loops look at.
+
+class Stopped(Exception):
+    """The run was stopped from the panel."""
+
+
+_CTX = threading.local()
+
+
+def _tick() -> None:
+    """In a long loop: end the run here when it was stopped."""
+    run = getattr(_CTX, "run", None)
+    if run is not None and run.stop:
+        raise Stopped("stopped")
+
+
+def _on_main(fn):
+    """fn() on Blender's own thread: at once when already there, else handed to the run's
+    generator and waited for."""
+    run = getattr(_CTX, "run", None)
+    if run is None:
+        return fn()
+    box: dict = {}
+    ev = threading.Event()
+    with run.lock:
+        if run.stop:
+            raise Stopped("stopped")
+        run.calls.append((fn, box, ev))
+    run.wake.set()
+    ev.wait()
+    if "exc" in box:
+        raise box["exc"]
+    return box["val"]
+
+
+class _Run:
+    def __init__(self):
+        self.stop = False
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.calls: list = []
+        self.said: list = []
+        self.done = False
+        self.value = None
+        self.exc = None
+
+    def say(self, text: str) -> None:
+        _tick()
+        with self.lock:
+            self.said.append(text)
+        self.wake.set()
+
+    def serve(self, fail: bool = False) -> None:
+        with self.lock:
+            calls, self.calls = self.calls, []
+        for fn, box, ev in calls:
+            try:
+                if fail:
+                    raise Stopped("stopped")
+                box["val"] = fn()
+            except BaseException as exc:      # (handed back to the worker as it is)
+                box["exc"] = exc
+            ev.set()
+
+
+def _threaded(work, *args, **kw):
+    """Generator: work(*args, say=..., **kw) on a worker thread; yields what it says (or the
+    last thing it said, every twentieth of a second, so the caller can let Blender run), runs
+    its calls into Blender here and returns its value or raises its error. Closed early (Stop),
+    it stops the work at its next look at the flag."""
+    run = _Run()
+
+    def body():
+        _CTX.run = run
+        try:
+            run.value = work(*args, say=run.say, **kw)
+        except BaseException as exc:          # (raised again on Blender's thread)
+            run.exc = exc
+        finally:
+            run.done = True
+            run.wake.set()
+    th = threading.Thread(target=body, name="forge-hardsurf", daemon=True)
+    last = "Hard surface: working"
+    th.start()
+    try:
+        while True:
+            run.wake.wait(0.05)
+            run.wake.clear()
+            run.serve()
+            with run.lock:
+                said, run.said = run.said, []
+            for text in said:
+                last = text
+                yield text
+            if run.done:
+                th.join()
+                if run.exc is not None:
+                    raise run.exc
+                return run.value
+            if not said:
+                yield last
+    except GeneratorExit:
+        run.stop = True
+        end = time.monotonic() + 10.0
+        while th.is_alive() and time.monotonic() < end:
+            run.serve(fail=True)
+            th.join(0.05)
+        raise
 
 
 # ------------------------------------------------------------------------------- small helpers
@@ -848,6 +964,7 @@ def guarded_collapse(V, F, flab, pinned, cv, cons, target: int, L: float, guard:
     phase = 0
     rounds = 0
     while rounds < 1000 and len(F):
+        _tick()
         rounds += 1
         m = len(F)
         if phase == 0 and m <= target:
@@ -1473,6 +1590,7 @@ def region_rebuild(V, F, L, *, scale=None, curved=(), px: float = 0.5 / PIXELS) 
     failed = []
     f0, f1 = _edge_faces(T, len(F))
     for r in np.flatnonzero(R.flat).tolist():
+        _tick()
         pairs = []
         for ch in chains:
             if ch.a == r or ch.b == r:
@@ -1573,7 +1691,11 @@ def share(V, F, L, scale=None) -> int:
 
 def blender_collapse(V, F, target: int):
     """Blender's own quadric collapse of a triangle mesh to about `target` triangles:
-    (points, triangles)."""
+    (points, triangles). (Run on Blender's own thread.)"""
+    return _on_main(lambda: _blender_collapse(V, F, target))
+
+
+def _blender_collapse(V, F, target: int):
     import bpy
     me = bpy.data.meshes.new("forge_hs_r3")
     ob = bpy.data.objects.new("forge_hs_r3", me)
@@ -1722,6 +1844,7 @@ def _raster(P2: np.ndarray, F: np.ndarray, W: int, H: int) -> np.ndarray:
     step = 4_000_000
     i = 0
     while i < len(tid):
+        _tick()
         c = np.cumsum(cnt[tid[i:]])
         j = i + max(1, int(np.searchsorted(c, step, side="right")))
         t = tid[i:j]
@@ -1780,6 +1903,7 @@ def outline_error(Va, Fa, Vb, Fb, size: float, pixels: int = PIXELS) -> dict:
     dists = []
     worst = []
     for d in VIEWS:
+        _tick()
         u, w = _basis(d)
         A2 = np.stack([Va @ u, Va @ w], 1) / px
         B2 = np.stack([Vb @ u, Vb @ w], 1) / px
@@ -1826,7 +1950,9 @@ def flipped_faces(Va, Fa, Vb, Fb, L: float = 0.0) -> int:
     N, A = _cross_area(Vb, Fb)
     c = Vb[Fb].mean(1)
     n = 0
-    for p, q, a in zip(c, N, A):
+    for i, (p, q, a) in enumerate(zip(c, N, A)):
+        if i % 20000 == 0:
+            _tick()
         if a <= 0:
             continue
         hit = ta.find_nearest(Vector(p))
@@ -2066,7 +2192,7 @@ def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scal
             return out
     for rung in RUNGS:
         try:
-            if rung != "R3" and Vs is V:
+            if Vs is V:
                 Vs, Fs, scs = seed(V, F, L, scale)
             if rung == "R1" and first is not None:
                 if isinstance(first, Exception):
@@ -2077,7 +2203,8 @@ def rebuild(co, tris, edge: float, *, size: float | None = None, seen=None, scal
             elif rung == "R2":
                 res = r2(Vs, Fs, L, scs, target, px)
             else:
-                res = r3(V, F, L, scale, target)
+                # (from the seed: Blender's collapse again, not over the whole dense piece)
+                res = r3(Vs, Fs, L, scs, target)
             res = finish(res)
         except Exception as exc:     # a rung that breaks is refused, never kept
             out.tried.append((rung, None, _plain(exc)))
@@ -2270,7 +2397,11 @@ SOLVE_MAX = 2.0        # the edge never grows past this many times the even shar
 
 def _tree(V, F):
     """A BVH tree of triangles F (its face index is the row of F), built through a temporary
-    mesh: lean on millions of faces."""
+    mesh: lean on millions of faces. (Built on Blender's own thread.)"""
+    return _on_main(lambda: _tree_main(V, F))
+
+
+def _tree_main(V, F):
     import bpy
     from mathutils.bvhtree import BVHTree
     F = np.asarray(F, np.int64).reshape(-1, 3)
@@ -2324,6 +2455,8 @@ def weld_seams(V, F):
         kd.balance()
         a, b = [], []
         for i, p in enumerate(P):
+            if i % 20000 == 0:
+                _tick()
             for _c, j, d in kd.find_range(p, lb[i]):
                 if j > i and d <= min(lb[i], lb[j]):
                     a.append(i)
@@ -2417,6 +2550,7 @@ def seen_faces(V, F, edge: float, dirs: int = SEEN_DIRS, step: float = SEEN_STEP
     R = 0.5 * float(np.linalg.norm(hi - lo)) + s
     hit = np.zeros(m, bool)
     for d in view_dirs(dirs):
+        _tick()
         u, w = _basis(d)
         pu, pw = (V - c) @ u, (V - c) @ w
         xs = np.arange(math.floor(pu.min() / s), math.ceil(pu.max() / s) + 1) * s
@@ -2631,9 +2765,13 @@ def model_steps(sources, budget: int, *, gets_in: bool = False):
     """Generator: the hard-surface branch for a whole model. `sources` is a list of (world
     points, triangles, material per triangle or None), one per mesh; `budget` the triangles for
     all of them together; `gets_in` keeps the faces never seen from outside (with a coarser
-    edge) instead of removing them. Yields progress text; returns a Model. Nothing is changed in
-    Blender."""
-    import time
+    edge) instead of removing them. Yields progress text, often (the work runs on a thread of
+    its own); returns a Model. Nothing is changed in Blender. Closing it stops the work."""
+    return (yield from _threaded(_model_work, sources, budget, gets_in=gets_in))
+
+
+def _model_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: None):
+    """model_steps' work; `say` passes progress text on."""
     M = Model()
     M.budget = int(budget)
     M.gets_in = bool(gets_in)
@@ -2644,7 +2782,7 @@ def model_steps(sources, budget: int, *, gets_in: bool = False):
         return M
     fr = Frame(allco)
     M.frame = fr
-    yield "Hard surface: finding the pieces"
+    say("Hard surface: finding the pieces")
     # 1. pieces: split seams joined, loose shells, tiny chips dropped
     raw = []
     for si, (co, tr, _mt) in enumerate(srcs):
@@ -2677,7 +2815,7 @@ def model_steps(sources, budget: int, *, gets_in: bool = False):
     # 2. seen from outside
     t1 = time.time()
     L0 = math.sqrt(total_area / (EQ_TRI * max(M.budget, 1)))
-    yield "Hard surface: looking from every side"
+    say("Hard surface: looking from every side")
     offs = np.cumsum([0] + [len(p.V) for p in pieces])
     Vall = np.concatenate([p.V for p in pieces]) if pieces else np.zeros((0, 3))
     Fall = np.concatenate([p.F + o for p, o in zip(pieces, offs[:-1].tolist())]) if pieces else np.zeros((0, 3), np.int64)
@@ -2717,8 +2855,7 @@ def model_steps(sources, budget: int, *, gets_in: bool = False):
     for k in range(SOLVE_TRIES):
         n = 0
         for j, p in enumerate(pieces):
-            if j % 8 == 0:
-                yield f"Hard surface: sizing ({k + 1}), piece {j + 1} of {len(pieces)}"
+            say(f"Hard surface: sizing ({k + 1}), piece {j + 1} of {len(pieces)}")
             n += _r1_count(p, L)
         n = max(n, 1)
         pts.append((abs(math.log(n / M.budget)), L, n))
@@ -2740,7 +2877,7 @@ def model_steps(sources, budget: int, *, gets_in: bool = False):
     # 4. the ladder, piece by piece
     t3 = time.time()
     for j, p in enumerate(pieces):
-        yield f"Hard surface: piece {j + 1} of {len(pieces)}"
+        say(f"Hard surface: piece {j + 1} of {len(pieces)}")
         p.out = rebuild(p.V, p.F, L, size=1.0, seen=p.seen, scale=p.scale, first=p.r1.get(L),
                         seeded=p.seeded[:3] if p.seeded else None)
         for q in p.r1:
@@ -2748,7 +2885,7 @@ def model_steps(sources, budget: int, *, gets_in: bool = False):
     M.times["ladder"] = time.time() - t3
     # 5. the whole model: results per source, whole-model gates
     t4 = time.time()
-    yield "Hard surface: checking the whole model"
+    say("Hard surface: checking the whole model")
     per = [[] for _ in srcs]
     for p in pieces:
         res = p.out.result if p.out.result is not None else _as_kept(p)

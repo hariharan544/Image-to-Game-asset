@@ -660,13 +660,16 @@ def _run_hardsurface(args: dict):
         obj.data.polygons.foreach_get("material_index", mi)
         srcs.append((co @ mw[:3, :3].T + mw[:3, 3], tr, mi[pi]))
     gen = H.model_steps(srcs, total, gets_in=bool(args.get("gets_in")))
-    while True:
-        try:
-            STATUS["text"] = next(gen)
-        except StopIteration as stop:
-            M = stop.value
-            break
-        yield 0.01
+    try:
+        while True:
+            try:
+                STATUS["text"] = next(gen)
+            except StopIteration as stop:
+                M = stop.value
+                break
+            yield 0.01
+    finally:
+        gen.close()          # (Stop: the work ends at its next look; nothing was changed yet)
     STATUS["text"] = "Hard surface: writing the new meshes"
     report: dict = {}
     for i, obj in enumerate(lows):
