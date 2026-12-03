@@ -983,7 +983,7 @@ def _run(arm, objs, frames, deform, rests, sizes):
         plugged into)."""
         sa, sb = int(tshell[a]), int(tshell[b])
         if sa == sb:
-            sb = next((int(x) for pr in plugged if sa in pr for x in pr if x != sa), sa)
+            sb = min((int(x) for pr in plugged if sa in pr for x in pr if x != sa), default=sa)
         na, nb = int((tshell == sa).sum()), int((tshell == sb).sum())
         s = sa if na <= nb else sb
         if s not in root_word:
@@ -1112,12 +1112,14 @@ def _run(arm, objs, frames, deform, rests, sizes):
         # ---- openings: a hidden root lifting off the body, seen from one of 8 views
         if hidden.any():
             seen, views = openings(co, tris, hidden)
-            area = float(tri_area0[seen].sum()) / max(quad0, 1e-30)
-            if seen.any() and area >= OPEN_QUADS:
-                a = int(np.flatnonzero(seen)[0])
-                key = ("opening", hidden_root(a, a))
-                if key not in crossing or int(seen.sum()) > crossing[key]["faces"]:
-                    crossing[key] = {"faces": int(seen.sum()), "frame": f, "views": int(views.max()),
+            by_root: dict = {}                          # (each part's root on its own)
+            for a in np.flatnonzero(seen).tolist():
+                by_root.setdefault(hidden_root(a, a), []).append(a)
+            for where, fs in sorted(by_root.items()):
+                area = float(tri_area0[fs].sum()) / max(quad0, 1e-30)
+                key = ("opening", where)
+                if area >= OPEN_QUADS and (key not in crossing or len(fs) > crossing[key]["faces"]):
+                    crossing[key] = {"faces": len(fs), "frame": f, "views": int(views[fs].max()),
                                      "quads": round(area, 1)}
         # ---- Unity: the same pose with its 4-bone weights
         if len(u_rows):

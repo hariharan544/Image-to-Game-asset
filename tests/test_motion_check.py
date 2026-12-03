@@ -783,6 +783,7 @@ def test_the_hidden_root_of_a_separate_part_is_told_as_such_never_as_a_touch():
     wheres = [e["where"] for e in cr["regions"]]
     assert not any(w.endswith("touches tail") and "thigh" not in w for w in wheres), wheres
     assert cr["hidden_roots"] > 0 and "hidden root of the tail" in wheres, wheres
+    assert cr["openings"] == 0, wheres                    # (its sunk root never lifts off: no opening seen)
     f = next(e for e in cr["regions"] if e["where"] == "hidden root of the tail")
     text, why = late._finding_text(f["where"], {**f, "check": "crossing"})
     assert why == ["hidden"] and "come out through the body" in text and " in at " not in text, text
