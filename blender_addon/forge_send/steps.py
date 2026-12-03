@@ -157,17 +157,10 @@ def prepare_retopo(only=None) -> list:
         low[c.ROLE_PROP] = "low"
         low[c.PART_PROP] = part
         low[G.ROLE] = p[G.ROLE]
-        lo, hi = G.world_bounds(p)
-        size = max(hi - lo)
-        # mirror symmetry only for parts centred on the body's middle (body, bell, collar)
-        # mirror symmetry only for parts centred on the body AND really symmetric: otherwise the
-        # remesher copies one-sided details (a notch in one ear) to the other side
-        centred = abs((lo.x + hi.x) / 2) < 0.02 * size
-        asym = _mod("density").asymmetry(p.data) if centred else 1.0
+        # mirror symmetry only for parts centred on the body's middle AND really symmetric
+        sym, asym = auto_mirror(p)
         low["forge_asymmetry"] = round(asym, 4)
-        # mostly symmetric (a notch in one ear, a scar): remesh symmetric for even topology,
-        # then "fit to original" puts the one-sided details back
-        low["forge_symmetry_x"] = centred and asym < 0.10
+        low["forge_symmetry_x"] = sym
         p.hide_set(True)
         out.append(low)
     return out
@@ -334,12 +327,69 @@ def _mirror_keeps(arr, m, thick: float) -> bool:
     return float(parts_mod.mirror_found(arr.co, arr.co[idx], cell).mean()) > 0.5
 
 
+def _held_sides(arr, m, thick: float) -> dict:
+    """The halves holding what the mirror would copy or delete of this region (parts.
+    mirror_sides, on the points _mirror_keeps samples, within the same cell)."""
+    import numpy as np
+    idx = np.nonzero(m)[0]
+    idx = idx[:: max(1, -(-len(idx) // 4000))]
+    return _mod("parts").mirror_sides(arr.co, arr.co[idx], max(float(thick), 2.0 * arr.edge_len))
+
+
+# A one-sided part with no clean cut stops the mirror (it would be copied or deleted) unless it is
+# small: then the body is mirrored from the half without it and the part is rebuilt on its own
+# from the unmirrored original after the mirror (retopo). Small = all such parts together cover at
+# most this share of the body's surface. Calibrated on the test zoo: the smallest one-sided part
+# with no clean cut there that must keep the body unmirrored is a sword held up through a hand
+# (6.1% of the surface; a forearm shield found as two pieces of 6.7% and 6.9%, a bat wing in four
+# pieces of 25% together, a whole wing 19%, a cape 16%): parts that size are held or strapped on,
+# and their root shapes the body under them, which the mirror replaces with the other half. The
+# director's bull, mirrored cleanly on its other half, is 3.9% one-sided in all, so its part is
+# smaller still. 5% lies between the two. Summed over the body: a wing found in several small
+# pieces is still a wing.
+REBUILD_SHARE = 0.05
+REBUILT_ROW = "with the body (no clean cut): rebuilt after the mirror"
+AUTO_REBUILT_ROW = "with the body (no clean cut): rebuilt if the mirror loses it"
+KEPT_ROW = "with the body (no clean cut): the mirror keeps it"
+
+
+def _vertex_area(me):
+    """Each vertex's share of the surface (a third / quarter of each face round it)."""
+    import numpy as np
+    fa = np.empty(len(me.polygons), np.float64)
+    me.polygons.foreach_get("area", fa)
+    lt = np.empty(len(me.polygons), np.int64)
+    me.polygons.foreach_get("loop_total", lt)
+    lv = np.empty(len(me.loops), np.int64)
+    me.loops.foreach_get("vertex_index", lv)
+    return np.bincount(lv, weights=np.repeat(fa / np.maximum(lt, 1), lt), minlength=len(me.vertices))
+
+
+def auto_mirror(p) -> tuple:
+    """Symmetry 'auto' for an original part: (Quad Remesher mirrors it, its asymmetry). Only a
+    part centred on the body's middle AND really symmetric is mirrored: otherwise the remesher
+    copies one-sided details (a notch in one ear) to the other side. Mostly symmetric (a notch
+    in one ear, a scar): remeshed symmetric for even topology, then the fit to the original puts
+    the one-sided details back."""
+    lo, hi = G.world_bounds(p)
+    size = max(hi - lo)
+    centred = abs((lo.x + hi.x) / 2) < 0.02 * size
+    asym = _mod("density").asymmetry(p.data) if centred else 1.0
+    return bool(centred and asym < 0.10), asym
+
+
 def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budget: int = 0) -> dict:
     """The parts plan, made ONCE and used by the run (what the director sees is what runs):
     - thin parts without a twin (tail, antenna, trunk) are cut at their neck and remeshed on
       their own, then joined back (welded into one skin where the joint comes out clean);
     - when a side is chosen for mirroring, parts that mirroring would copy or delete (a tail
       curling to one side) are cut the same way; pairs in another pose are not parts;
+    - a thin one-sided part with no clean cut stays with the body: its own mirror image (a
+      fin on the middle line) never stops the mirror; a small one on one half (REBUILD_SHARE)
+      is rebuilt from the unmirrored original after the body is mirrored from the other half
+      (forge_rebuild); any other stops the mirror for a side asked. Symmetry 'auto' never
+      stops (the remesher decides by the body's asymmetry) and rebuilds the small ones where
+      the remesher mirrors;
     - thick rigid parts (horns) get fewer quads, as far as their curve allows (the root keeps
       the body's density); ears stay with the body;
     - the limb guard has the last word on every one of them: a region it refuses for what the
@@ -382,6 +432,11 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
         guard = _mod("limb_guard").Guard(arr=arr)    # measured once, asked for every region
         found = np.zeros(len(me.vertices), bool)     # every region the finder reported
         rm: list = []
+        # Symmetry 'auto' never stops the mirror (the remesher mirrors a centred, mostly
+        # symmetric body by itself and the fit puts one-sided details back): its rows say so
+        stop = ": body NOT mirrored" if mirror else ""
+        kept_by_rows: list = []                  # masks kept by their own row, not cut again below
+        small: list = []                         # (name, mask, cell, halves): one-sided, no clean cut
 
         def twin_root(ring) -> bool:
             if not rm:                          # (the ring mesh: once, when first needed)
@@ -407,21 +462,33 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                 out[a["name"]] = IGNORED + why
                 if one_sided and not _mirror_keeps(arr, m, thick):
                     blocked.append((a["name"], m))
-                    out[a["name"]] += ": body NOT mirrored"
+                    out[a["name"]] += stop
                 continue
             regions.append((a, m))
             # split only thin parts WITHOUT a twin; paired ears/horns stay with the mirrored
             # body, where they come out symmetric without extra seams near the face
             if a.get("thin") and not twin and a["kind"] not in ("ear", "horn") and not a.get("cut_ok", True):
-                # one-sided and thin, but no clean cut (it rests against a leg...): mirroring
-                # would copy or delete it, so this body must not be mirrored
+                # one-sided and thin, but no clean cut (it rests against a leg...): kept with the
+                # body. Its own mirror image (a fin on the middle line, a pair found as one
+                # region) is left as it is by the mirror: it never stops it. _mirror_keeps alone
+                # (most of it) is not enough here: a cape whose fold rests on one calf mirrors
+                # onto itself for 96% and the mirror would still copy or delete the fold
+                held = _held_sides(arr, m, thick)
+                kept_by_rows.append(m)
+                if _mirror_keeps(arr, m, thick) and not any(held.values()):
+                    out[a["name"]] = KEPT_ROW
+                    continue
+                # mirroring would copy or delete it: the body is not mirrored - unless it is
+                # small and on one half only (decided below, over all such parts together)
                 blocked.append((a["name"], m))
-                out[a["name"]] = "with the body (no clean cut): body NOT mirrored"
+                out[a["name"]] = "with the body (no clean cut)" + stop
+                if sum(1 for v in held.values() if v) == 1:
+                    small.append((a["name"], m, max(float(thick), 2.0 * arr.edge_len), held))
             elif a.get("thin") and not twin and a["kind"] not in ("ear", "horn") and twin_root(a.get("ring")):
                 # one of a pair whose twin no longer matches it (an arm bent at the elbow, or
                 # holding a sword): a limb, never cut at its root; mirroring would change it
                 blocked.append((a["name"], m))
-                out[a["name"]] = "with the body (one of a pair, its twin differs): body NOT mirrored"
+                out[a["name"]] = "with the body (one of a pair, its twin differs)" + stop
             elif a.get("thin") and not twin and a["kind"] not in ("ear", "horn"):
                 k += 1
                 ids[m & (ids == 0)] = k
@@ -436,7 +503,7 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
             # a part whose cut was refused above is not cut again when found a second time
             # (grown wider by the mirror test: the hand with the sword)
             extra = parts_mod.one_sided_parts(me, taken=ids, arr=arr, report=rep, terminals=terms,
-                                              refused=[m for _name, m in blocked if m is not None])
+                                              refused=[m for _name, m in blocked if m is not None] + kept_by_rows)
             for kk in [int(x) for x in np.unique(extra) if x > 0]:
                 m = extra == kk
                 name = next((a["name"] for a, am in regions if (am & m).sum() > 0.3 * m.sum()), f"part_{kk}")
@@ -466,6 +533,25 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
         # (a part whose cut was refused - by the cut check or by the limb guard - stays refused:
         # the mirror test does not cut it again when it finds it a second time, so it keeps
         # blocking the mirror)
+        # small one-sided parts with no clean cut, all on one half: rebuilt after the mirror
+        # (retopo), never a reason to stop it. Symmetry 'auto' rebuilds them too where the
+        # remesher mirrors the body. The mask is stored like the split ids
+        rb_ids = np.zeros(len(me.vertices), np.int32)
+        rb_names: dict = {}
+        rb_cells: dict = {}
+        if small:
+            va = _vertex_area(me)
+            share = float(sum(va[m].sum() for _n, m, _c, _h in small)) / max(float(va.sum()), 1e-30)
+            halves = {s for *_x, held in small for s, v in held.items() if v}
+            if share <= REBUILD_SHARE and len(halves) == 1 and (mirror or auto_mirror(p)[0]):
+                for j, (name, m, cell, _h) in enumerate(small, start=1):
+                    rb_ids[m & (rb_ids == 0) & (ids == 0)] = j
+                    rb_names[str(j)] = name
+                    rb_cells[str(j)] = cell / max(arr.size, 1e-30)      # (a share of the model's size)
+                    out[name] = REBUILT_ROW if mirror else AUTO_REBUILT_ROW
+                gone = set(rb_names.values())
+                blocked = [(n, m) for n, m in blocked if n not in gone]
+        dens.write_rebuild(me, rb_ids, rb_names, rb_cells)
         blocked = [name for name, _m in blocked]
         if mirror and blocked:
             me["forge_mirror_blocked"] = ", ".join(blocked)[:120]

@@ -397,6 +397,18 @@ def mirror_found(co_all: np.ndarray, pts: np.ndarray, cell: float) -> np.ndarray
     return found
 
 
+def mirror_sides(co_all: np.ndarray, pts: np.ndarray, cell: float) -> dict:
+    """What mirroring would copy or delete of these points, per half ('left' = +X): how many of
+    them lie farther than `cell` from the middle with no vertex near their mirror image. A part
+    that is its own mirror image holds none on either half; a part on one side holds some on
+    that half alone (mirrored from the other half, it is dropped; from its own, copied)."""
+    if not len(pts):
+        return {"left": 0, "right": 0}
+    far = ~mirror_found(co_all, pts, cell)
+    x = pts[:, 0]
+    return {"left": int((far & (x > cell)).sum()), "right": int((far & (x < -cell)).sum())}
+
+
 def has_twin(arr: MeshArrays, mask: np.ndarray, part_thickness: float) -> bool:
     """The part's mirror image lies on the surface (within about the part's own thickness)
     for most of it: there is a twin on the other side - an arm in another pose, an ear at

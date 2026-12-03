@@ -1176,6 +1176,38 @@ def read_split(me):
     return ids if ids.any() else None
 
 
+# per vertex: 0 = body, k = a small one-sided part with no clean cut (k > 0), kept with the body
+# and rebuilt after the mirror from the unmirrored original (retopo). Its names and the mirror
+# test's cell (a share of the model's size) are mesh properties beside it
+REBUILD_ATTR = "forge_rebuild"
+REBUILD_PROPS = ("forge_rebuild_names", "forge_rebuild_cells")
+
+
+def write_rebuild(me, ids, names: dict | None = None, cells: dict | None = None) -> None:
+    """The plan's rebuild parts, stored like the split ids; nothing (or all zeros) clears them."""
+    a = me.attributes.get(REBUILD_ATTR)
+    if a is not None:
+        me.attributes.remove(a)
+    for k in REBUILD_PROPS:
+        if k in me:
+            del me[k]
+    if ids is None or not np.asarray(ids).any():
+        return
+    a = me.attributes.new(REBUILD_ATTR, "INT", "POINT")
+    a.data.foreach_set("value", np.asarray(ids, np.int32))
+    me["forge_rebuild_names"] = {str(k): str(v) for k, v in (names or {}).items()}
+    me["forge_rebuild_cells"] = {str(k): float(v) for k, v in (cells or {}).items()}
+
+
+def read_rebuild(me):
+    a = me.attributes.get(REBUILD_ATTR)
+    if a is None or a.domain != "POINT" or a.data_type != "INT":
+        return None
+    ids = np.empty(len(me.vertices), np.int32)
+    a.data.foreach_get("value", ids)
+    return ids if ids.any() else None
+
+
 FINGERPRINT_STEP = 1e-6          # coordinates are compared on a grid this fine against the mesh's size
 FINGERPRINT_RINGS = 16           # points on one spot are told apart by their neighbours this many rings out
 
