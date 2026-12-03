@@ -1082,6 +1082,9 @@ def test_the_bulls_tail_on_the_chosen_side_mirrors_from_the_other_side(monkeypat
         assert rescue.mesh_defects(ob.data) == (0, 0, 0) and not r["stacked"], r
         (j,) = r["joints"]
         assert j["rung"] in ("W1", "W2", "W3") and RUNG_ROW[j["rung"]] in text, (j, rows)
+        # (a W2 joint is P3.6's row join: its loops within 1.5x in count - its root's 24 body
+        # edges were once bridged to the tail's 10, with 30 triangles)
+        assert j["rung"] != "W2" or max(j["loops"]) <= 1.5 * min(j["loops"]), j
         assert max(len(t) for t in rows) <= 44, rows
         got[asked] = (r, rows, bodies.coords(ob.data))
     (rl, rows_l, co_l), (rr, rows_r, co_r) = got["left"], got["right"]
@@ -1254,6 +1257,62 @@ def test_weld_ladder_rows_name_each_outcome():
     assert "less than one ring inside the body" in t4 and late.WARN in [i for i, _t in w4], w4
     for r in (w1, w2, w3, w4):
         assert max(len(t) for _i, t in r) <= 44, r
+
+
+def _two_loops(hole: int, sides: int, k: float = 1.0):
+    """A bmesh with two marked open loops, as a weld has them before the bridge: a short wide
+    tube open at its top, `hole` edges round (the body's opening, mark 2), and above it a
+    capped tube open at its bottom, `sides` edges round (the part's loop, mark 1); each with
+    rows of quads along it, scaled by k."""
+    import bmesh
+    from mathutils import Matrix
+    from forge_bpy import rescue
+    bm = bmesh.new()
+    for n, z, drop in ((hole, -0.2, "top"), (sides, 0.5, "bottom")):
+        made = set(bmesh.ops.create_cone(bm, cap_ends=True, segments=n, radius1=0.3, radius2=0.3, depth=0.4,
+                                         matrix=Matrix.Translation((0, 0, z)))["verts"])
+        caps = sorted((f for f in bm.faces if len(f.verts) == n and set(f.verts) <= made),
+                      key=lambda f: f.calc_center_median().z)
+        bmesh.ops.delete(bm, geom=[caps[-1] if drop == "top" else caps[0]], context="FACES_ONLY")
+        bmesh.ops.subdivide_edges(bm, edges=[e for e in bm.edges if set(e.verts) <= made and
+                                             abs(e.verts[0].co.z - e.verts[1].co.z) > 0.3], cuts=3)
+    bm.transform(Matrix.Scale(k, 4))
+    lay = bm.edges.layers.int.new(rescue.OPEN_LAYER)
+    for e in bm.edges:
+        if e.is_boundary:
+            e[lay] = 1 if min(v.co.z for v in e.verts) > 0.1 * k else 2         # (the part stands above)
+    return bm, lay
+
+
+def test_row_join_makes_one_ring_of_quads_with_its_poles_apart():
+    """P3.6, join rows with different counts, on a body opening of 12 edges and a part loop of
+    16: the smaller loop gets two insets (each two more edges, a 3/5 pole pair at each end),
+    so both loops have 16 edges and the bridge is one ring of quads - no triangles, the poles
+    at least 3 edges apart. The same mesh at x0.01 and x100. Not joined: loops more than 1.5x
+    apart in count (12 and 20), or an odd difference (12 and 15: a ring of quads needs an even
+    one)."""
+    import bmesh
+
+    from forge_bpy import rescue
+    got = []
+    for k in (0.01, 1.0, 100.0):
+        bm, lay = _two_loops(12, 16, k)
+        why, made = rescue._row_join(bm, lay)
+        assert why is None and made, why
+        assert [sum(1 for e in bm.edges if e[lay] == m) for m in (1, 2)] == [16, 16]
+        res = bmesh.ops.bridge_loops(bm, edges=[e for e in bm.edges if e[lay]])
+        joint = list(res["faces"])
+        assert len(joint) == 16 and rescue._rows_faults(bm, joint + list(made)) is None
+        bm.verts.index_update()
+        got.append((sorted(len(f.verts) for f in bm.faces), sorted(len(v.link_edges) for v in bm.verts)))
+        bm.free()
+    assert got[0] == got[1] == got[2]                                      # the same at any scale
+    for hole, sides, want in ((12, 20, "rows differ"), (12, 15, "odd count")):
+        bm, lay = _two_loops(hole, sides)
+        before = sorted(len(f.verts) for f in bm.faces)
+        assert rescue._row_join(bm, lay)[0] == want
+        assert sorted(len(f.verts) for f in bm.faces) == before                # (refused: nothing made)
+        bm.free()
 
 
 def test_weld_rolls_back_and_attaches_when_the_bridge_fails(monkeypatch):
