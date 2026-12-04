@@ -79,6 +79,10 @@ def _decimate(obj, target_tris: int) -> bool:
     mod.decimate_type = "COLLAPSE"
     mod.ratio = max(target_tris / current, 0.001)
     mod.use_collapse_triangulate = True
+    if obj.get("forge_symmetry_x"):
+        # a mirrored body stays mirrored (its middle is x = 0 while Step 4 works on it)
+        mod.use_symmetry = True
+        mod.symmetry_axis = "X"
     C.apply_modifier(obj, mod.name)
     return True
 
@@ -324,7 +328,7 @@ BUMP_CLASSES = ("add-on", "loose")    # one side only: a pad, a pouch, a loose p
 IN_PART = 0.5                        # an island mostly on a planned part is that part (cut, joined back)
 
 
-def one_sided_bumps(me, budget: int | None = None, ids=None) -> dict:
+def one_sided_bumps(me, budget: int | None = None, ids=None, isl=None) -> dict:
     """The uncut one-sided bumps that mirroring from each side would copy onto the other:
     {'left': [island...], 'right': [island...]}. symmetry.islands that matter at this budget
     (significant), of one side only (BUMP_CLASSES) and sticking out past the other side - the
@@ -335,7 +339,7 @@ def one_sided_bumps(me, budget: int | None = None, ids=None) -> dict:
     import numpy as np
     from . import symmetry
     out = {"left": [], "right": []}
-    for isl in symmetry.islands(me, budget=budget):
+    for isl in (symmetry.islands(me, budget=budget) if isl is None else isl):
         if not (isl["significant"] and isl["cls"] in BUMP_CLASSES and isl.get("sticks_out")):
             continue
         if ids is not None and len(ids) == len(me.vertices) and \
@@ -347,44 +351,154 @@ def one_sided_bumps(me, budget: int | None = None, ids=None) -> dict:
     return out
 
 
-def best_side(me, budget: int | None = None) -> tuple:
-    """Symmetry 'Best': (side, why in plain words). Mirroring from a side copies what lies only
-    on it onto the other: its uncut one-sided bumps (one_sided_bumps; the fit does not take a
-    copy back off) and the lids of cuts on it (cut_lids: a dent where no part covers it). The
-    side that copies fewer bumps comes first, then the one that copies fewer lids (a lid-free
-    side), then the side with more surface detail (density.pick_side). A side with a lid is
-    chosen over one with a bump: the run then mirrors from the other side, or - a bump there
-    too - not at all, and says why; a bump copied would go unsaid."""
+# The body itself, its one-sided parts taken off, is mirrored unless it is not symmetric in shape
+# or pose: where the two sides differ beyond the body's own noise (symmetry.islands, significant
+# at the budget) as a pair in another pose ('posed'), a pair of another shape ('differ') or a
+# middle that is not its own mirror image ('off-centre': a turned head) - over this share of its
+# surface. Measured on the test zoo: one raised arm differs over 9% of the surface on each side;
+# a symmetric body with an AI mesh's noise and skew shows no such island at all (2% is the
+# acceptance line the zoo's +ain bodies are read at). One-sided parts and bumps are not counted:
+# they are cut off and joined back (their islands lie on them).
+ASYM_CLASSES = ("posed", "differ", "off-centre")
+ASYM_SHARE = 0.02
+
+
+def body_asymmetry(me, parts=None, budget: int | None = None, isl=None) -> dict:
+    """How far the body itself is from symmetric, its one-sided parts (`parts`: a bool per
+    vertex) taken off: {'share': the share of its surface in islands of ASYM_CLASSES that do not
+    lie mostly (IN_PART) on a part, 'where': the largest one's place in plain words, 'what':
+    its class, 'symmetric': share <= ASYM_SHARE}. Unread (no mirror plane, an error) is not
+    symmetric."""
+    import numpy as np
+    from . import symmetry
+    out = {"share": 0.0, "where": "", "what": "", "symmetric": True}
+    try:
+        isl = symmetry.islands(me, budget=budget) if isl is None else isl
+    except Exception as exc:                            # noqa: BLE001 - unread is not symmetric
+        print(f"[forge] body symmetry not read: {exc}")
+        return {"share": 1.0, "where": "", "what": "unread", "symmetric": False}
+    fa = np.empty(len(me.polygons), np.float64)
+    me.polygons.foreach_get("area", fa)
+    total = float(fa.sum()) or 1.0
+    on = np.asarray(parts, bool) if parts is not None and len(parts) == len(me.vertices) else None
+    big = None
+    for i in isl:
+        if not i["significant"] or i["cls"] not in ASYM_CLASSES:
+            continue
+        if on is not None and float(on[i["verts"]].mean()) > IN_PART:
+            continue
+        out["share"] += float(i["area"]) / total
+        if big is None or i["area"] > big["area"]:
+            big = i
+    if big is not None:
+        out["where"], out["what"] = str(big.get("words", "")), str(big["cls"])
+    out["share"] = round(out["share"], 4)
+    out["symmetric"] = out["share"] <= ASYM_SHARE
+    return out
+
+
+ASYM_WORDS = {"posed": "a pose differs", "differ": "a shape differs", "off-centre": "the middle is turned"}
+
+
+def asym_reason(a: dict) -> str:
+    """What differs from side to side and where, in plain words ('a pose differs (upper body)')."""
+    what = ASYM_WORDS.get(a.get("what", ""), "its sides differ")
+    where = str(a.get("where", "")).split(",")[0].strip()
+    return what + (f" ({where})" if where else "")
+
+
+def not_symmetric_words(a: dict) -> str:
+    """The plan's and the run's reason for leaving a body unmirrored, in plain words."""
+    return f"not symmetric: {asym_reason(a)}"
+
+
+def mirror_plan(me, parts, budget: int | None = None) -> tuple:
+    """What a mirror needs beyond the parts found (`parts`: a bool per vertex), from one read
+    of the body's symmetry: ([(mask, name)]: each raised one-sided bump not on a part
+    (one_sided_bumps, either half), grown one ring so its cut lies on the skin round it - cut
+    out before the mirror and rebuilt from the original after it, as a part with no clean cut;
+    the body's own asymmetry (body_asymmetry), every part and bump off). A flat one-sided
+    detail (a scar, a painted mark) is no bump: the fit and the bake from the unmirrored
+    original keep it."""
+    import numpy as np
+    from . import symmetry
     from . import density as _dens
+    n = len(me.vertices)
+    on = np.zeros(n, bool) if parts is None or len(parts) != n else np.asarray(parts, bool).copy()
     try:
-        lids = cut_lids(me)
-    except (RuntimeError, ValueError) as exc:          # (a cut Blender refused: the next rules decide)
-        print(f"[forge] trial cut for Best failed: {exc}")
-        lids = {}
-    try:
-        bumps = one_sided_bumps(me, budget, _dens.read_split(me))
-        nb = {s: len(bumps[s]) for s in SIDES}
-    except Exception as exc:                            # noqa: BLE001 - the next rules still decide
-        print(f"[forge] one-sided bumps not read: {exc}")
-        nb = {"left": 0, "right": 0}
-    nl = {s: len(lids.get(s, [])) for s in SIDES}
-    # a part to rebuild after the mirror counts as a lid: mirroring from its half would copy it
-    rb_ids = _dens.read_rebuild(me)
-    rb = rebuild_sides(me, rb_ids, _dens.mirror_plane(me)) if rb_ids is not None and _dens.straddles_middle(me) \
-        else {s: [] for s in SIDES}
-    nr = {s: len(rb[s]) for s in SIDES}
-    if nb["left"] != nb["right"]:
-        s = "left" if nb["left"] < nb["right"] else "right"
-        o = OTHER[s]
-        if nb[s]:
-            return s, "fewer one-sided bumps"
-        return s, f"a one-sided bump on the {o}" if nb[o] == 1 else f"one-sided bumps on the {o}"
-    if nl["left"] + nr["left"] != nl["right"] + nr["right"]:
-        s = "left" if nl["left"] + nr["left"] < nl["right"] + nr["right"] else "right"
-        if nl["left"] == nl["right"]:
-            return s, f"a one-sided part on the {OTHER[s]}"      # (its Best row: within 44 characters)
-        return s, f"a cut lies on the {OTHER[s]} side"
-    return _dens.pick_side(me), "it keeps more detail"
+        isl = symmetry.islands(me, budget=budget)
+    except Exception as exc:                            # noqa: BLE001 - unread is not symmetric
+        print(f"[forge] body symmetry not read: {exc}")
+        return [], {"share": 1.0, "where": "", "what": "unread", "symmetric": False}
+    bumps = []
+    sides = one_sided_bumps(me, budget, ids=on.astype(np.int32), isl=isl)
+    for s in SIDES:
+        for b in sorted(sides[s], key=lambda i: int(np.min(i["verts"]))):
+            m = np.zeros(n, bool)
+            m[np.asarray(b["verts"], np.int64)] = True
+            m = _dens._dilate(m, me, 1) & ~on
+            if m.any():
+                bumps.append((m, f"bump on the {s}"))
+                on |= m
+    return bumps, body_asymmetry(me, on, budget, isl=isl)
+
+
+def _vertex_area(me):
+    """Each vertex's share of the surface (its share of each face round it)."""
+    import numpy as np
+    fa = np.empty(len(me.polygons), np.float64)
+    me.polygons.foreach_get("area", fa)
+    lt = np.empty(len(me.polygons), np.int64)
+    me.polygons.foreach_get("loop_total", lt)
+    lv = np.empty(len(me.loops), np.int64)
+    me.loops.foreach_get("vertex_index", lv)
+    return np.bincount(lv, weights=np.repeat(fa / np.maximum(lt, 1), lt), minlength=len(me.vertices))
+
+
+def surface_noise(me, skip=None) -> dict:
+    """Each half's surface noise: every point's distance to a smoothed copy of the surface (two
+    rounds of neighbour averaging), over the median edge, area-weighted, on each half away from
+    the middle band (two median edges, across the body's own mirror plane) and off `skip` (a
+    bool per vertex: the parts, cut off before the mirror). {'left': n, 'right': n}."""
+    import numpy as np
+    from . import density as _dens
+    co, _nrm, ev = _dens._arrays(me)
+    n = len(co)
+    if n == 0 or not len(ev):
+        return {"left": 0.0, "right": 0.0}
+    sm = np.stack([_dens._smooth(co[:, k], ev, n, 2) for k in range(3)], axis=1)
+    edge = float(np.median(np.linalg.norm(co[ev[:, 0]] - co[ev[:, 1]], axis=1))) or 1.0
+    d = np.linalg.norm(co - sm, axis=1) / edge
+    w = _vertex_area(me)
+    x = co[:, 0] - (_dens.mirror_plane(me) if _dens.straddles_middle(me) else 0.0)
+    use = np.ones(n, bool) if skip is None else ~_dens._dilate(np.asarray(skip, bool), me, 2)
+    out = {}
+    for s, m in (("left", x > 2 * edge), ("right", x < -2 * edge)):
+        m = m & use
+        out[s] = float((d[m] * w[m]).sum() / max(float(w[m].sum()), 1e-300)) if m.any() else 0.0
+    return out
+
+
+NOISE_TIE = 0.02          # halves whose noise differs by less than this share are alike
+
+
+def best_side(me, budget: int | None = None) -> tuple:
+    """Symmetry 'Best': (side, why in plain words). Every one-sided part is cut off before the
+    mirror and joined back after it (its root patched), so what a mirror copies is the bare
+    body: the cleaner half is copied - the one with less surface noise (surface_noise, off the
+    planned parts). Halves alike within NOISE_TIE: the left (a fixed choice)."""
+    import numpy as np
+    from . import density as _dens
+    skip = np.zeros(len(me.vertices), bool)
+    for ids in (_dens.read_split(me), _dens.read_rebuild(me)):
+        if ids is not None:
+            skip |= ids > 0
+    nz = surface_noise(me, skip)
+    hi = max(nz.values())
+    if hi <= 0 or (hi - min(nz.values())) / hi < NOISE_TIE:
+        return "left", "both halves alike"
+    s = "left" if nz["left"] < nz["right"] else "right"
+    return s, f"{round(100 * (hi - nz[s]) / hi)}% less surface noise"
 
 
 def _symmetric_part(me, ids, k: int) -> bool:
@@ -1318,22 +1432,162 @@ def _rebuild_one(obj, k, pme, plugs, region, quads, args, timeout, body_me, full
                 bpy.data.meshes.remove(m)
 
 
-def _rebuild_parts(obj, pieces, quads, args, timeout, body_me, full_me, budget, keep_tmp):
-    """Generator, once the mirrored body is done (and its cut-off parts joined): each planned
-    part rebuilt from the unmirrored original on its own, joined and checked. Returns
-    (why, records): why '' when every part was kept; else the first check that failed (the
-    caller keeps nothing of this try)."""
-    trees: dict = {}
-    out = []
-    for (k, pme, plugs, region), q in zip(pieces, quads):
-        keep = keep_tmp(obj.data.copy())
-        why, rec = yield from _rebuild_one(obj, k, pme, plugs, region, q, args, timeout, body_me, full_me,
-                                           budget, keep_tmp, trees)
-        if why:
-            _replace_mesh(obj, keep.copy())
-            return why, out + [dict(rec, refused=why)]
-        out.append(rec)
-    return "", out
+def _median_edge(me) -> float:
+    import numpy as np
+    co = _co(me)
+    ev = np.empty(len(me.edges) * 2, np.int64)
+    me.edges.foreach_get("vertices", ev)
+    ev = ev.reshape(-1, 2)
+    return float(np.median(np.linalg.norm(co[ev[:, 0]] - co[ev[:, 1]], axis=1))) if len(ev) else 0.0
+
+
+# a part's way into the body, best first (rescue's weld ladder): one skin at each root (W1, W2),
+# its own piece with its root sunk in the body (W3) or showing (W4), and the floor: the original
+# part itself, reduced to its share (never lost). One row each in the panel
+RUNG_WORDS = {"W1": "joined as one skin", "W2": "joined as one skin (re-cut)",
+              "W3": "own piece, root sunk", "W4": "own piece, root shows",
+              "original": "original kept, reduced"}
+
+
+def _part_checks(obj, d0, full_me, region, body_me, e_p, plugs, budget, rec, joined: bool) -> str:
+    """The checks a part's rung passes before it is kept: no more openings or faces on faces
+    than before it (the final gate's own tidy judged now), its shape against the unmirrored
+    original (REBUILD_FIT), for a join its corners (_join_faults), and the triangle budget.
+    '' when kept, else why."""
+    from . import rescue as R
+    d1 = _defects(obj.data)
+    if any(x > y for x, y in zip(d1, d0)):
+        R.tidy(obj.data)
+        d1 = _defects(obj.data)
+    rec["defects"] = list(d1)
+    if any(x > y for x, y in zip(d1[:3], d0[:3])):
+        return "its join left openings"
+    if d1[3] > d0[3]:
+        return "its join left faces on faces"
+    fit = _part_fit(obj.data, full_me, region, body_me, e_p)
+    rec["fit"] = {"p95": round(fit["p95"], 3), "max": round(fit["max"], 3)}
+    if fit["p95"] > REBUILD_FIT[0] or fit["max"] > REBUILD_FIT[1]:
+        return "its rebuilt shape is off the original"
+    if joined:
+        bad, rec["join"] = _join_faults(obj.data, full_me, body_me, plugs, e_p)
+        if bad:
+            return bad
+    if C.tri_count(obj) > budget * REBUILD_OVER:
+        return "it would go over the triangle budget"
+    return ""
+
+
+def _join_part(obj, k, pme, plugs, region, quads, args, timeout, body_me, full_me, budget, keep_tmp, trees):
+    """Generator, once the mirrored body is remeshed: one part taken off before the mirror (or
+    lying on the half it drops) - `pme`, rescue.extract of the UNMIRRORED original with a plug
+    at each root - remeshed on its own at the body's quad size where it sits and joined down
+    the ladder (RUNG_WORDS): W1/W2 one skin at each root (_weld_roots), W3/W4 its own piece in
+    the same mesh, root sunk in the body; the floor, the original part reduced to its share as
+    its own piece. Each rung is checked (_part_checks) before it is kept; a refused rung leaves
+    the mesh exactly as it was before it. A part never stops the mirror and is never lost.
+    Returns its record ({'part', 'rung', 'tried', ...})."""
+    import numpy as np
+
+    from . import density as D
+    from . import rescue as R
+    rec = {"part": int(k), "tried": []}
+    edge = _local_edge(obj.data, plugs[0]) or _median_edge(obj.data) or 1e-3
+    e_p = _piece_edge(edge, plugs[0])
+    src = keep_tmp(pme.copy())                        # (the part as the original has it, with its plugs)
+    piece = bpy.data.objects.new(f"{obj.name}_rebuild{k}", pme)
+    piece.matrix_world = obj.matrix_world.copy()
+    piece["forge_rescue"] = True
+    for col in obj.users_collection:
+        col.objects.link(piece)
+    piece["forge_symmetry_x"] = False
+    d0 = _defects(obj.data)
+    if D.read_fit_src(obj.data) is None:
+        D.write_fit_src(obj.data, D.FIT_MIRRORED)
+
+    def fitted_near():
+        """The points on and round the part were fitted to the original as it is."""
+        fs = D.read_fit_src(obj.data)
+        if fs is None:
+            fs = np.full(len(obj.data.vertices), D.FIT_MIRRORED, np.int32)
+        near = _dist(_faces_tree(full_me, _region_faces(full_me, region)), _co(obj.data)) < 1.5 * e_p
+        D.write_fit_src(obj.data, np.where(near & (fs != D.FIT_NONE), D.FIT_WHOLE, fs).astype(np.int32))
+
+    def own_piece(m) -> None:
+        """`m` joined to the body as its own shell (sealed, tidied), fitted to the original."""
+        D.write_fit_src(m, D.FIT_WHOLE)
+        _unfitted(m, src, _plug_faces(src))          # (its plug, hidden in the body, is not)
+        ob = bpy.data.objects.new(f"{obj.name}_own{k}", m)
+        ob.matrix_world = obj.matrix_world.copy()
+        try:
+            R.attach(obj, ob)
+        finally:
+            bpy.data.objects.remove(ob)
+    try:
+        STATUS["text"] = f"{_short(obj.name)}: one-sided part {k} on its own"
+        okp = yield from _qr_part(piece, quads, args, timeout)
+        if okp:
+            D.conform(piece.data, src, relax=1)
+            for a in list(piece.data.color_attributes):      # no detail-map colours on the result
+                piece.data.color_attributes.remove(a)
+            D.write_fit_src(piece.data, D.FIT_WHOLE)            # (fitted to the original as it is)
+            _unfitted(piece.data, src, _plug_faces(src))       # (its plug, hidden in the body, is not)
+        else:
+            rec["tried"].append("its remesh failed")
+        STATUS["text"] = f"{_short(obj.name)}: joining one-sided part {k} to the body"
+        yield 0.05
+        if okp and body_me is not None and plugs[0] is not None:
+            keep = keep_tmp(obj.data.copy())
+            how, tried = _weld_roots(obj, piece, src, plugs, body_me, full_me, trees, e_p)
+            rec["tried"] += tried
+            if how:
+                why = _part_checks(obj, d0, full_me, region, body_me, e_p, plugs, budget, rec, True)
+                if why:
+                    _replace_mesh(obj, keep.copy())
+                    rec["tried"].append(f"{how}: {why}")
+                else:
+                    rec["rung"] = "W2" if "W2" in how else "W1"
+                    rec["joint"] = how
+                    fitted_near()
+                    return rec
+        if okp:
+            keep = keep_tmp(obj.data.copy())
+            sunk, shows = R.sunk_root(obj, piece, plugs[0]) if plugs[0] is not None else (0.0, 1.0)
+            own_piece(keep_tmp(piece.data.copy()))
+            why = _part_checks(obj, d0, full_me, region, body_me, e_p, plugs, budget, rec, False)
+            if why:
+                _replace_mesh(obj, keep.copy())
+                rec["tried"].append(f"own piece: {why}")
+            else:
+                rec["rung"] = "W3" if sunk >= R.SUNK_RINGS and shows <= R.PLUG_SHOWS else "W4"
+                rec["joint"] = "own piece"
+                rec["sunk"] = round(float(sunk), 2)
+                if shows > R.PLUG_SHOWS:
+                    rec["plug_out"] = round(float(shows), 3)
+                return rec
+        # the floor: the part as the original has it, reduced to its share, its own piece
+        red = keep_tmp(src.copy())
+        ro = bpy.data.objects.new(f"{obj.name}_reduced{k}", red)
+        ro.matrix_world = obj.matrix_world.copy()
+        for col in obj.users_collection:
+            col.objects.link(ro)
+        try:
+            if C.tri_count(ro) > 2 * quads:
+                _decimate(ro, 2 * quads)
+            red = ro.data
+        finally:
+            bpy.data.objects.remove(ro)
+        own_piece(red)
+        rec["defects"] = list(_defects(obj.data))
+        rec["rung"] = "original"
+        rec["joint"] = "own piece"
+        return rec
+    finally:
+        names = {piece.data.name, src.name}
+        bpy.data.objects.remove(piece)
+        for n in names:
+            m = bpy.data.meshes.get(n)
+            if m is not None and m.users == 0:
+                bpy.data.meshes.remove(m)
 
 
 def _rebuild_lost(obj, rb_ids, full_me, args, timeout, budget, keep_tmp):
@@ -1380,46 +1634,33 @@ def _rebuild_lost(obj, rb_ids, full_me, args, timeout, budget, keep_tmp):
 
 
 def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
-    """One part through Quad Remesher (generator). A body whose plan holds parts to rebuild
-    after the mirror (forge_rebuild) is tried with them; when a rebuilt part fails a check,
-    nothing of that try is kept: the part is run again from the very same mesh as it was run
-    before the rule (those parts stop the mirror), with a row saying why."""
-    from . import density as _dens
-    if _dens.read_rebuild(obj.data) is None or str(args.get("symmetry", "auto")) not in SIDES:
-        return (yield from _qr_one_try(obj, budget, args, timeout, report))
-    orig = obj.data
-    sym0 = obj.get("forge_symmetry_x")
-    orig.use_fake_user = True                     # (kept while the try works on a copy)
-    obj.data = orig.copy()
-    res = None
-    try:
-        res = yield from _qr_one_try(obj, budget, args, timeout, report)
-    finally:
-        orig.use_fake_user = False
-        refused = isinstance(res, dict) and res.get("refused")
-        if refused:
-            tried = obj.data
-            obj.data = orig                      # the very mesh the part came with
-            if tried.users == 0:
-                bpy.data.meshes.remove(tried)
-            if sym0 is None:
-                obj.pop("forge_symmetry_x", None)
-            else:
-                obj["forge_symmetry_x"] = sym0
-            report.pop(obj.get(C.PART_PROP), None)
-        elif orig.users == 0:
-            bpy.data.meshes.remove(orig)
-    if not refused:
-        return res
-    return (yield from _qr_one_try(obj, budget, args, timeout, report, refused=res))
+    """One part through Quad Remesher (generator)."""
+    return (yield from _qr_one_try(obj, budget, args, timeout, report))
 
 
-def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refused: dict | None = None):
+RB_CUT = 1000             # a part whose planned cut was refused is rebuilt as part RB_CUT + k
+
+
+def _reaches(co, region, sign: float, cell: float) -> bool:
+    """Some of the region lies on the half `sign` keeps (beyond `cell` of the middle)."""
+    import numpy as np
+    return bool(region.any()) and bool((sign * co[np.asarray(region, bool), 0] > cell).any())
+
+
+def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict):
     """One part through Quad Remesher (generator). Every temporary mesh of the part is freed
     in the end, also when the director presses Stop half-way (each is a copy of a part that
-    can have millions of vertices). `refused`: a first try's refused rebuild ({'refused': why,
-    'names': [...]}): the planned parts stop the mirror, as before the rule. Returns that
-    {'refused': ...} when a rebuilt part fails its checks (the caller puts the mesh back)."""
+    can have millions of vertices).
+
+    A body mirrored (a side asked; or Symmetry 'auto' on a body its plan found symmetric once its
+    one-sided parts are off) is cut, mirrored and welded: every one-sided part is taken off -
+    those with a clean cut by split_off, every other one (no clean cut, a cut refused) cut out
+    of the body where the mirror would copy it - each root's lid shaped into the surface round
+    it (rescue.patch_lids), the body mirrored from the kept side and remeshed with symmetry,
+    then each part remeshed on its own and joined back down its ladder (_join_part, from the
+    unmirrored original). A part never stops the mirror: only the body itself not symmetric
+    (the plan's measure, body_asymmetry) does. In 'auto' the mirrored body is then fitted to
+    the body as it is, so each side keeps its own shape while the topology stays mirrored."""
     temp: list = []
 
     def keep_tmp(me):
@@ -1430,22 +1671,30 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
         backup = keep_tmp(obj.data.copy())
         headroom = float(args.get("carve_headroom", 0.94))
         target = budget * headroom / 2              # quads; room left for carving
-        # ---- plan before remeshing: split off thin one-sided parts (tail...), make the body
-        # symmetric from the chosen side. The remesher then gets a clean symmetric body and
-        # nothing has to be rescued afterwards.
+        # ---- plan before remeshing: take the one-sided parts off, make the body symmetric
+        # from the kept side. The remesher then gets a clean symmetric body
         from . import density as _dens
         from . import rescue as _rescue
+        import numpy as np
         full_backup = None
         split_pieces = []
         split_report: list = []
         split_names: dict = {}                      # part k -> 'the tail' (for the report)
         side = str(args.get("symmetry", "auto"))
-        kept = side                                 # the side really mirrored from (see clean_side)
-        mirror_rec = None                           # how the side was chosen, when not as asked
+        # Symmetry 'auto' on a body planned for it (its one-sided parts found, the body itself
+        # measured symmetric): the same cut, mirror and weld, from the cleaner side
+        planned_auto = side not in SIDES and side != "none" and backup.get("forge_plan_for") == "auto" \
+            and bool(backup.get("forge_onesided_planned"))
+        auto_cut = planned_auto and not backup.get("forge_mirror_blocked")
+        if planned_auto and not auto_cut:
+            split_report.append((0, f"not mirrored, the body is {backup.get('forge_mirror_blocked')}"))
+        fit_body = None
+        kept = side                                 # the side mirrored from
+        mirror_rec = None                           # which side, and why
         # the director's side applies to parts that straddle the body's middle (body, collar,
         # bell on the chest). A part off to one side (a prop laid out beside the body, an
         # earring) has no mirror twin across X = 0: mirroring it would make a second copy
-        mirror = side in ("left", "right") and _dens.straddles_middle(backup)
+        mirror = (side in SIDES or auto_cut) and _dens.straddles_middle(backup)
         # mirror across the body's own middle, measured from its symmetry (not its box):
         # work in a frame where that middle is x = 0, and move the result back at the end
         shift = _dens.mirror_plane(backup) if mirror else 0.0
@@ -1455,153 +1704,134 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
             backup.update()
         ids = _dens.read_split(backup) if args.get("split_thin", True) else None
         rb_ids = _dens.read_rebuild(backup) if args.get("split_thin", True) else None
-        rebuild: list = []                          # parts rebuilt after the mirror (forge_rebuild k)
-        rb_held = {s: [] for s in SIDES}            # the halves holding them
-        lids = None                                 # (lid_sides of the capped body, read once)
-        guard_kept = ""                             # why the limb guard kept a one-sided part
+        rebuild: list = []                          # (k, region on the original, name): joined after the mirror
+        rb_names = {k: v for k, v in dict(backup.get("forge_rebuild_names") or {}).items() if v}
+        blocked = str(backup.get("forge_mirror_blocked") or "")
         if mirror and not backup.get("forge_onesided_planned"):
-            # (normally the parts plan made this decision and the director saw it; this is
-            # for a body that never had a plan) whatever mirroring would copy or delete is
-            # split off too and keeps its own shape
-            import numpy as np
-            extra = _dens.one_sided_parts(backup, ids)
-            if extra.any():
-                # the limb guard has the last word, as in the plan: a region it refuses is
-                # not cut, and as the mirror would copy or delete it, the body is not mirrored
-                # (said once, with the guard's reason, in the 'not mirrored' row below)
-                from .limb_guard import Guard
-                guard = Guard(backup)
-                for k in [int(x) for x in np.unique(extra) if x > 0]:
-                    ok, why = guard.check(extra == k, "cut")
-                    if not ok:
-                        extra[extra == k] = 0
-                        guard_kept = guard_kept or why
-                ids = np.where(extra > 0, extra, ids if ids is not None else 0).astype(np.int32)
-                if not ids.any():
-                    ids = None
+            # (normally the parts plan made these decisions and the director saw them; this is
+            # for a body that never had a plan) the one-sided parts are found now: those with a
+            # clean cut are cut, the others rebuilt; the limb guard's refusals stay with the
+            # body, and the body itself is measured as the plan measures it
+            from .limb_guard import Guard
+            kept_m: list = []
+            extra = _dens.one_sided_parts(backup, ids, kept=kept_m)
+            guard = Guard(backup) if extra.any() or kept_m else None
+            for k in [int(x) for x in np.unique(extra) if x > 0]:
+                if not guard.check(extra == k, "cut")[0]:
+                    extra[extra == k] = 0
+            ids = np.where(extra > 0, extra, ids if ids is not None else 0).astype(np.int32)
+            ids = ids if ids.any() else None
+            rbx = np.zeros(len(backup.vertices), np.int32) if rb_ids is None else rb_ids.copy()
+            from .parts import TWIN_DIFFERS
+            for m, why in kept_m:
+                if why != TWIN_DIFFERS and guard.check(m, "part")[0]:
+                    j = int(rbx.max()) + 1
+                    rbx[m & (rbx == 0) & ((ids if ids is not None else rbx * 0) == 0)] = j
+                    rb_names[str(j)] = f"part on the {'left' if float(_co(backup)[m, 0].mean()) > 0 else 'right'}"
+            parts_m = (ids > 0 if ids is not None else np.zeros(len(backup.vertices), bool)) | (rbx > 0)
+            bumps, asym = mirror_plan(backup, parts_m, budget)
+            for m, name in bumps:
+                j = int(rbx.max()) + 1
+                rbx[m & (rbx == 0)] = j
+                rb_names[str(j)] = name
+            rb_ids = rbx if rbx.any() else None
+            if not asym["symmetric"]:
+                blocked = not_symmetric_words(asym)
+        if mirror and blocked:
+            # the body itself is not symmetric (a turned head, a bent pose): not mirrored
+            mirror = False
+            if side in SIDES:
+                split_report.append((0, f"not mirrored, the body is {blocked}" if blocked.startswith("not symmetric")
+                                     else f"not mirrored: {blocked}"))
+        if mirror and side not in SIDES:
+            kept, why = best_side(backup, budget)
+            mirror_rec = {"asked": side, "used": kept, "why": why}
+        elif mirror:
+            mirror_rec = {"asked": side, "used": side, "why": "as asked"}
         if ids is not None or mirror:
             full_backup = backup
             backup = keep_tmp(full_backup.copy())
+            if mirror:
+                _rescue._write_int(backup, "forge_src_index", np.arange(1, len(backup.vertices) + 1))
             if ids is not None:
                 STATUS["text"] = f"{_short(obj.name)}: cutting off the parts (tail...)"
                 yield 0.05
                 split_pieces = _rescue.split_off(backup, ids, split_report)
                 for _k, pme, _p in split_pieces:
                     keep_tmp(pme)
-            blocked = backup.get("forge_mirror_blocked") or full_backup.get("forge_mirror_blocked")
             from .appendages import plain_name
             names = {k: "the " + plain_name(v) for k, v in dict(full_backup.get("forge_split_names") or {}).items()
                      if v}
             split_names = names
-            # a part kept with the body that is its own mirror image (a fin on the middle line)
-            # is left as it is by the mirror: only a one-sided one blocks it
-            lopsided = [k for k, _w in split_report if k and not _symmetric_part(full_backup, ids, k)]
-            # small one-sided parts with no clean cut (the plan's forge_rebuild): the body is
-            # mirrored from the half without them and each is rebuilt after, from the unmirrored
-            # original. When anything else stops the mirror, or when a first try's rebuild
-            # failed its checks, they stop the mirror as before (said in the same row). A cut's
-            # lid on the half without them is the side choice's (below): no half is clean, the
-            # body is not mirrored, and the rows say which half holds what - never that the
-            # parts could not be cut off
-            rb_names = {k: v for k, v in dict(full_backup.get("forge_rebuild_names") or {}).items() if v}
-            if rb_ids is not None and mirror:
-                import numpy as np
-                if not (lopsided or blocked or guard_kept) and refused is None:
-                    rb_held = rebuild_sides(full_backup, rb_ids)
-                    lids = lid_sides(backup) if split_pieces else {s: [] for s in SIDES}
-                    rebuild = sorted(int(k) for k in np.unique(rb_ids) if k > 0)
-                if not rebuild:
-                    blocked = ", ".join([str(blocked)] * bool(blocked) + [rb_names[k] for k in sorted(rb_names)])
-            if mirror and (lopsided or blocked or guard_kept):
-                # a one-sided part that could not be cut would be copied or deleted by the
-                # mirror: this body is NOT mirrored (the director is told why)
-                mirror = False
-                obj["forge_symmetry_x"] = False
-                if blocked or lopsided:
-                    what = ", ".join("the " + plain_name(n.strip()) for n in str(blocked).split(",") if n.strip()) \
-                        if blocked else ", ".join(names.get(str(k)) or "a one-sided part" for k in lopsided)
-                    split_report.append((0, f"not mirrored: {what} could not be cut off"))
-                if guard_kept:
-                    split_report.append((0, f"not mirrored: a one-sided part was not cut ({guard_kept})"))
-                if refused is not None:
-                    split_report.append((0, f"{_said_parts(refused.get('names', []))}: not rebuilt cleanly "
-                                            f"after the mirror ({refused['refused']})"))
-            elif mirror and split_report:
-                split_report.append((0, "still mirrored: the part kept with the body is symmetric"))
-            if mirror and (split_pieces or rebuild):
-                # a cut whose lid lies on the kept half would be copied as a lid onto the other
-                # half: a dent, and a joint that no longer fits. Mirror from the half that holds
-                # no lid (the other half's lid is dropped and its part joins the mirrored skin);
-                # only when both halves hold one is the body not mirrored (until each part can
-                # take its skin from the other half). A part to rebuild counts as a lid: the
-                # mirror would copy it from its own half
-                if lids is None:
-                    lids = lid_sides(backup) if split_pieces else {s: [] for s in SIDES}
-                use = clean_side({s: list(lids[s]) + rb_held[s] for s in SIDES}, side)
-                raw = dict(full_backup.get("forge_split_names") or {})       # (the parts plan's own names)
-
-                def said(ks) -> str:
-                    return ", ".join(names.get(str(k)) or "a cut-off part" for k in ks)
-                bumps: list = []
-                if use is not None and use != side:
-                    # the other half is copied onto the asked one: an uncut one-sided bump on it
-                    # (a pouch) would be copied too, and the fit does not take a copy back off.
-                    # That half is then not clean either (read on the uncut body; its planned
-                    # parts are cut and joined back, never copied). Unread is not clean
-                    try:
-                        bumps = [isl["words"] for isl in one_sided_bumps(full_backup, budget, ids)[use]]
-                    except Exception as exc:                # noqa: BLE001 - a flip is kept only when checked
-                        print(f"[forge] one-sided bumps not read: {exc}")
-                        bumps = [""]
-                if use is None or bumps:
-                    mirror = False
-                    obj["forge_symmetry_x"] = False
-                    mirror_rec = {"asked": side, "used": "", "lids": lids}
-                    if rb_held[side]:
-                        split_report.append((0, f"not mirrored: {_said_parts(rb_names.get(str(k)) for k in rb_held[side])}"
-                                                f" lies on the {side} half, mirroring would copy it"))
-                    # (one cut crossing the middle off-centre is listed on both halves: told as
-                    # such, never as a lid on each half)
-                    across = sorted(set(lids["left"]) & set(lids["right"]))
-                    only = {s: [k for k in lids[s] if k not in across] for s in SIDES}
-                    if only[side]:
-                        split_report.append((0, f"not mirrored: the cut for {said(only[side])} sits to one side "
-                                                f"of the middle, mirroring would copy it to the other side"))
-                    o = OTHER[side]
-                    if use is None and rebuild and (rb_held[side] or rb_held[o]):
-                        # a part to rebuild on one half, a cut's lid on the other: the other half
-                        # is not clean either, said for it too (what it holds, cut or part)
-                        what = [f"the cut for {said(lids[o])}"] * bool(lids[o]) + \
-                            [_said_parts(rb_names.get(str(k)) for k in rb_held[o])] * bool(rb_held[o])
-                        split_report.append((0, f"not mirrored from the {o} either: {' and '.join(what)} lies on it"))
-                    rebuild = []
-                    if across:
-                        split_report.append((0, f"not mirrored: the cut for {said(across)} crosses the middle "
-                                                f"off-centre, mirroring from either side would copy part of it"))
-                    if bumps:
-                        mirror_rec["bumps"] = {use: [b for b in bumps if b]}
-                        split_report.append((0, f"not mirrored from the {use} either: " + (
-                            f"it would copy its one-sided bump ({'; '.join(bumps)}) onto the {side}" if all(bumps)
-                            else "its one-sided bumps could not be checked")))
-                    # one row per half, so a short count never wraps onto a row of its own
-                    for s in SIDES:
-                        split_report.append((0, f"cuts on the {s} half: {len(only[s])}"
-                                                + (f" ({said(only[s])})" if only[s] else "")))
-                    if across:
-                        split_report.append((0, f"cuts across the middle: {len(across)} ({said(across)})"))
-                elif use != side:
-                    mirror_rec = {"asked": side, "used": use, "lids": lids,
-                                  "why": [str(raw.get(str(k)) or "") for k in lids[side]]}
-                    if rb_held[side]:                   # (a part to rebuild lies on the asked half)
-                        mirror_rec["parts"] = [str(rb_names.get(str(k)) or "") for k in rb_held[side]]
-                    kept = use
             if mirror:
+                # a part whose cut was refused: its own mirror image (a fin on the middle line)
+                # is left as it is by the mirror; any other is rebuilt from the original
+                for k, _why in [(k, w) for k, w in split_report if k]:
+                    if _symmetric_part(full_backup, ids, k):
+                        split_report.append((0, "still mirrored: the part kept with the body is symmetric"))
+                        continue
+                    rebuild.append((RB_CUT + int(k), ids == k, str(dict(full_backup.get("forge_split_names") or {})
+                                                                  .get(str(k), ""))))
+                if rb_ids is not None:
+                    for k in sorted(int(x) for x in np.unique(rb_ids) if x > 0):
+                        rebuild.append((k, rb_ids == k, str(rb_names.get(str(k), ""))))
+                # the body without its parts: each part the mirror would copy (one reaching into
+                # the kept half) is cut out; the others go with the half the mirror drops
+                co_f = _co(full_backup)
+                cell = 2.0 * _median_edge(full_backup)
+                src_ix = _rescue._read_int(backup, "forge_src_index") - 1
+                on = src_ix >= 0
+                masks = {}
+                for k, region, _n in rebuild:
+                    m = np.zeros(len(backup.vertices), bool)
+                    m[on] = region[src_ix[on]]
+                    masks[k] = m
+                out_rep: list = []
+                after_split = keep_tmp(backup.copy())
+                if masks:
+                    STATUS["text"] = f"{_short(obj.name)}: taking the one-sided parts off the body"
+                    yield 0.05
+                    _rescue.cut_out(backup, masks, out_rep)
+                # a part that cannot be cut out stays in the body: the mirror must drop it, so it
+                # is mirrored from the half without it (said in one row); one on both halves
+                # (or two on either) leaves no such half - the only case a part keeps the body
+                # unmirrored, said plainly
+                stuck = {s: [n for k, _w in out_rep for kk, r, n in rebuild
+                             if kk == k and _reaches(co_f, r, 1.0 if s == "left" else -1.0, cell)] for s in SIDES}
+                if stuck[kept]:
+                    if not stuck[OTHER[kept]]:
+                        mirror_rec = {"asked": side, "used": OTHER[kept],
+                                      "why": f"{_said_parts(stuck[kept])} could not be cut out"}
+                        kept = OTHER[kept]
+                    else:
+                        mirror = False
+                        obj["forge_symmetry_x"] = False
+                        split_report.append((0, f"not mirrored: {_said_parts(stuck['left'] + stuck['right'])} "
+                                                "could not be cut out of the body"))
+                        rebuild = []
+                        backup = after_split                # (the body as cut, its parts kept on it)
+            if mirror:
+                # every root's lid on the kept half shaped into the surface round it: the mirror
+                # copies skin, never a lid (rule: lids no longer decide the side)
+                patched = _rescue.patch_lids(backup, kept)
+                if patched.get("flat"):
+                    split_report.append((0, f"{patched['flat']} cut root(s) left flat (no smooth patch fit)"))
+                if "forge_src_index" in backup.attributes:
+                    backup.attributes.remove(backup.attributes["forge_src_index"])
+                fit_body = None
+                if side not in SIDES:
+                    fit_body = keep_tmp(backup.copy())          # ('auto': the body as it is, parts off)
                 STATUS["text"] = f"{_short(obj.name)}: making it symmetric from the {kept} side"
                 yield 0.05
                 _dens.symmetrize(backup, kept)
                 obj["forge_symmetry_x"] = True
+            elif "forge_src_index" in backup.attributes:
+                backup.attributes.remove(backup.attributes["forge_src_index"])
             _replace_mesh(obj, backup.copy())
-        if side == "none" or (side in ("left", "right") and not mirror):
+        qr_in = backup                              # what the remesher gets (made symmetric)
+        if mirror and side not in SIDES and fit_body is not None:
+            backup = fit_body                       # ('auto': fitted to the body as it is)
+        if side == "none" or (side in SIDES and not mirror) or (auto_cut and not mirror):
             obj["forge_symmetry_x"] = False
         piece_quads: list = []
         whole = target                              # quads for the body AND its cut-off parts
@@ -1631,13 +1861,12 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
         rb_pieces: list = []                        # (k, piece, its plugs widest first, region)
         rb_quads: list = []
         if rebuild and mirror:
-            # each part to rebuild: taken from the UNMIRRORED original with a couple of rings of
-            # the body round its root (rescue.extract), remeshed on its own at the body's quad
-            # size where it sits; its quads come out of the body's budget, like a cut part's
+            # each part taken off: taken from the UNMIRRORED original (rescue.extract, a plug at
+            # each root going under the mirrored body's skin), remeshed on its own at the body's
+            # quad size where it sits; its quads come out of the body's budget, like a cut part's
             import math
-            t_cap = _rescue._tree_of(backup)                # (the mirrored body: the plugs go under its skin)
-            for k in rebuild:
-                region = rb_ids == k
+            t_cap = _rescue._tree_of(backup)                # (the body as fitted: the plugs go under its skin)
+            for k, region, _n in rebuild:
                 pm = keep_tmp(_rescue.extract(full_backup, region, grow_rings=REBUILD_RINGS, name=f"forge_rebuild_{k}",
                                               inward=True, into=t_cap))
                 rb_pieces.append((k, pm, _plugs_of(pm), region))
@@ -1680,6 +1909,15 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
         STATUS["text"] = f"{_short(obj.name)}: Quad Remesher"
         ok = yield from _qr_part(obj, target, args, timeout)
         used = "quadremesher"
+        if not ok and mirror:
+            # no result for the mirrored body: the fallback chain remeshes the same symmetric
+            # body (the mirror stays - neither a part nor this failure unmirrors it)
+            _replace_mesh(obj, qr_in.copy())
+            step = _retopo_part(obj, int(2 * target), "quadremesher", _opts(args))
+            ok = step != "failed" and len(obj.data.polygons) > 0
+            used = f"quadremesher-failed>{step}"
+            if not ok:
+                _replace_mesh(obj, qr_in.copy())
         got = C.tri_count(obj) if ok else 0
         # what counts: the body's triangles alone, or - with cut-off parts - the body and its
         # parts at the body's quad size where each sits (known now: what a part reserved and
@@ -1692,10 +1930,13 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
             # QR's count is a target, not a cap (and a density map can make it undershoot):
             # one corrected re-run before any decimation
             target = target * (aim / max(have, 1)) * (0.95 if have > aim else 1.0)
-            _replace_mesh(obj, backup.copy())
+            first = keep_tmp(obj.data.copy())
+            _replace_mesh(obj, qr_in.copy())
             STATUS["text"] = f"{_short(obj.name)}: Quad Remesher again (triangle count)"
-            ok = yield from _qr_part(obj, target, args, timeout)
-            used = "quadremesher(rerun)"
+            if (yield from _qr_part(obj, target, args, timeout)):
+                used = "quadremesher(rerun)"
+            else:
+                _replace_mesh(obj, first.copy())    # (no second result: the first one stays)
         if ok and args.get("conform", True):
             # fit to the original: after a symmetric remesh this restores one-sided details
             STATUS["text"] = f"{_short(obj.name)}: fitting to the original, carving face creases"
@@ -1719,7 +1960,7 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
                     break      # a thin part lost while mirrored: rebuild just that part (below)
                 boost(backup, shape["mask"])          # includes flattened face details
                 keep = keep_tmp(obj.data.copy())
-                _replace_mesh(obj, backup.copy())
+                _replace_mesh(obj, qr_in.copy())
                 STATUS["text"] = (f"{_short(obj.name)}: face details flattened, Quad Remesher again denser there"
                                   if face_only else f"{_short(obj.name)}: shape lost, Quad Remesher again with more detail")
                 ok2 = yield from _qr_part(obj, target, args, timeout)
@@ -1789,7 +2030,7 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
                 # which is why this comes last)
                 obj["forge_symmetry_x"] = False
                 keep = keep_tmp(obj.data.copy())
-                _replace_mesh(obj, backup.copy())
+                _replace_mesh(obj, qr_in.copy())
                 STATUS["text"] = f"{_short(obj.name)}: shape lost while mirrored, Quad Remesher without mirror"
                 ok2 = yield from _qr_part(obj, target, args, timeout)
                 if ok2:
@@ -1814,7 +2055,7 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
         # as the remesher got it - made symmetric from the kept side, or the original as it is
         # (no mirror, or the fallback, which remeshes the whole unmirrored original). Cut-off
         # parts and the weld band are written where they are fitted (below, rescue._bridge)
-        _dens.write_fit_src(obj.data, _dens.FIT_MIRRORED if ok and mirror else _dens.FIT_WHOLE)
+        _dens.write_fit_src(obj.data, _dens.FIT_MIRRORED if ok and mirror and side in SIDES else _dens.FIT_WHOLE)
         if ok and split_pieces:
             # the lids that closed the cuts are not on the original: points fitted to a lid
             # have no fit record (0: the fix tools pin them and do not judge them)
@@ -1891,19 +2132,19 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
             used += f"+{len(split_pieces)} part(s) separate"
         rebuilt: list = []
         if ok and mirror and rb_pieces:
-            # the mirrored body is done: each planned part rebuilt on its own and joined, kept
-            # only when every check passes; else nothing of this try is kept (_qr_one runs the
-            # part again as before: the parts stop the mirror)
-            why, rebuilt = yield from _rebuild_parts(obj, rb_pieces, rb_settle(), args, timeout, backup,
-                                                     full_backup, budget, keep_tmp)
-            if why:
-                return {"refused": why, "names": [rb_names.get(str(k), "") for k, *_x in rb_pieces],
-                        "records": rebuilt}
-            for j in rebuilt:
-                j["name"] = rb_names.get(str(j["part"]), "")
+            # the mirrored body is done: each part taken off is remeshed on its own and joined
+            # back down its ladder (_join_part); a part never unmirrors the body, never is lost
+            trees: dict = {}
+            names_rb = {k: n for k, _r, n in rebuild}
+            for (k, pme, plugs, region), q in zip(rb_pieces, rb_settle()):
+                rec = yield from _join_part(obj, k, pme, plugs, region, q, args, timeout, backup, full_backup,
+                                            budget, keep_tmp, trees)
+                rec["name"] = names_rb.get(k, "")
+                rebuilt.append(rec)
             used += f"+{len(rebuilt)} part(s) rebuilt"
         rb_auto: list = []
-        if ok and side == "auto" and rb_ids is not None and obj.get("forge_symmetry_x") and args.get("shape_check", True):
+        if ok and side == "auto" and not mirror and rb_ids is not None and obj.get("forge_symmetry_x") \
+                and args.get("shape_check", True):
             # Symmetry 'auto': the remesher mirrored the body by itself, the fit and the
             # thin-part rescue put the one-sided details back. A planned part still lost (a
             # share of it missing, _rebuild_lost) is rebuilt the same way; kept only when every
@@ -1930,8 +2171,6 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
         r = report[obj.get(C.PART_PROP)]
         if rebuilt or rb_auto:
             r["rebuilt"] = rebuilt + rb_auto
-        if refused is not None:
-            r["rebuild_refused"] = {"why": refused["refused"], "records": refused.get("records", [])}
         if joints:
             r["joints"] = joints
             bad = [j["joint"] for j in joints if j["joint"] != "welded"]
@@ -1956,7 +2195,7 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict, refu
         r["stacked"] = st
         # what the fix tools need to reproduce the fit: the mirror (the kept side and the plane,
         # x = x0 in the part's own space) and the new mesh exactly as Step 4 left it
-        r["fit_target"] = {"mirror": kept if ok and mirror else "", "x0": float(shift), "side": side}
+        r["fit_target"] = {"mirror": kept if ok and mirror and side in SIDES else "", "x0": float(shift), "side": side}
         if mirror_rec is not None:
             r["mirror_side"] = dict(mirror_rec, used=mirror_rec["used"] if ok and mirror else "")
         r["low_fp"] = _dens.low_fp(obj.data)

@@ -2001,3 +2001,254 @@ def sunk_root(target, piece_obj, plug) -> tuple:
     # own chord error, part of the skin to the eye; farther out it is a collar that shows)
     shows = float((plugged & (depth < -PLUG_OUT_EDGE * edge)).sum()) / max(int(plugged.sum()), 1)
     return float(max(depth.max(), 0.0)) / max(edge, 1e-12), shows
+
+
+# ------------------------------------------------------------------ the body without its parts
+
+PATCH_RINGS = 6           # at most this many rings of points are put inside a lid before it is shaped
+PATCH_RISE = 1.0          # a patch may stand off its flat lid by at most this many of its ring's radii
+PREV_RIM = "forge_rim_prev"
+
+
+def _read_int(me, name):
+    a = me.attributes.get(name)
+    if a is None or a.domain != "POINT" or a.data_type != "INT":
+        return None
+    out = np.zeros(len(me.vertices), np.int32)
+    a.data.foreach_get("value", out)
+    return out
+
+
+def _write_int(me, name, values) -> None:
+    a = me.attributes.get(name)
+    if a is not None:
+        me.attributes.remove(a)
+    a = me.attributes.new(name, "INT", "POINT")
+    a.data.foreach_set("value", np.asarray(values, np.int32))
+
+
+def cut_out(me, regions: dict, report: list | None = None) -> list:
+    """The body without these parts (before the mirror): each region's points taken out of `me`
+    and its openings closed with a fan, all in one pass (_rim_cut, as split_off cuts its parts),
+    each opening tagged in forge_rim with the region's key. Cut tags already on `me` (split_off's)
+    are kept. A region whose cut would leave the body open is moved one ring further into the
+    body (at most twice); one that still fails stays in the body, (key, why) to `report`.
+    `regions`: {key > 0: a bool per vertex of `me`}. Returns the keys taken out."""
+    regs = {int(k): np.asarray(m, bool).copy() for k, m in sorted(regions.items()) if np.asarray(m, bool).any()}
+    if not regs:
+        return []
+    prev = _read_int(me, "forge_rim")
+    _write_int(me, PREV_RIM, prev if prev is not None else np.zeros(len(me.vertices), np.int32))
+    tries = {k: 0 for k in regs}
+    done = False
+    while regs:
+        remove = np.zeros(len(me.vertices), bool)
+        owner = np.zeros(len(me.vertices), np.int32)
+        for k in sorted(regs):
+            remove |= regs[k]
+            owner[regs[k]] = k
+        bm, bad = _rim_cut(me, remove, owner)
+        failed = [k for k in sorted(regs) if bad.get(k)]
+        if not failed:
+            bm.to_mesh(me)
+            bm.free()
+            me.update()
+            done = True
+            break
+        bm.free()
+        for k in failed:
+            if tries[k] < 2:
+                tries[k] += 1
+                others = np.zeros(len(me.vertices), bool)
+                for j, r in regs.items():
+                    if j != k:
+                        others |= r
+                regs[k] = _dilate(regs[k], me, 1) & ~others
+            else:
+                o, b = _rim_cut.last_why.get(k, [0, 0])
+                regs.pop(k)
+                if report is not None:
+                    report.append((k, f"cutting it out would leave the body open ({o} open, {b} broken edges)"))
+    old = _read_int(me, PREV_RIM)
+    me.attributes.remove(me.attributes[PREV_RIM])
+    if done:
+        rim = _read_int(me, "forge_rim")
+        rim = old if rim is None else np.where(rim > 0, rim, old)
+        _write_int(me, "forge_rim", rim)
+    return sorted(regs) if done else []
+
+
+def _components_of(faces: list) -> list:
+    """Faces grouped into pieces joined along edges (each piece in mesh order, pieces by their
+    first face)."""
+    left = set(faces)
+    out = []
+    for f0 in faces:
+        if f0 not in left:
+            continue
+        comp, stack = [f0], [f0]
+        left.discard(f0)
+        while stack:
+            f = stack.pop()
+            for e in f.edges:
+                for g in e.link_faces:
+                    if g in left:
+                        left.discard(g)
+                        comp.append(g)
+                        stack.append(g)
+        out.append(comp)
+    return out
+
+
+PATCH_FREE = 1            # a lid the body's ring leaves too steeply is shaped again with this many rings of
+                          # the body round it free too (the flare of the part's root smoothed with it)
+
+
+def _rings_out(bm, first: list, seen: set) -> list:
+    """The points next to `first` not in `seen` (in mesh order)."""
+    return _in_order(bm, {w for v in first for e in v.link_edges for w in (e.other_vert(v),) if w not in seen})
+
+
+def _edge_dots(edges) -> dict:
+    """Each edge's two faces' normals' dot (edges with two faces)."""
+    return {e: e.link_faces[0].normal.dot(e.link_faces[1].normal) for e in edges if len(e.link_faces) == 2}
+
+
+def _shape_lid(bm, comp: list, rad: float, free: int) -> bool:
+    """One lid (its faces `comp`, refined) shaped as a thin plate (patch_lids): its inner points
+    - and `free` rings of the body's points round it - put where the surface bends least (the
+    uniform Laplacian over them and the next ring least, the two rings after held). Checked:
+    no point further than PATCH_RISE ring radii from where it was, no fold the shaping made (two
+    faces next to each other facing apart that did not before), no moved face crossing another
+    face. On refusal every point is back where it was. True when kept."""
+    from mathutils.bvhtree import BVHTree
+    cs = set(comp)
+    verts = _in_order(bm, {v for f in comp for v in f.verts})
+    rings = [[v for v in verts if all(g in cs for g in v.link_faces)]]
+    rings.append([v for v in verts if any(g not in cs for g in v.link_faces)])
+    if not rings[0] or len(rings[1]) < 3:
+        return False
+    seen = set(verts)
+    while len(rings) < free + 4:
+        nxt = _rings_out(bm, rings[-1], seen)
+        seen |= set(nxt)
+        rings.append(nxt)
+    U = [v for r in rings[:free + 1] for v in r]           # moved
+    rows = U + rings[free + 1]
+    cols = rows + rings[free + 2]
+    pos = {v: i for i, v in enumerate(cols)}
+    nU = len(U)
+    A = np.zeros((len(rows), len(cols)))
+    for r, v in enumerate(rows):
+        nb = [w for w in (e.other_vert(v) for e in v.link_edges) if w in pos]
+        if not nb:
+            continue
+        A[r, r] = -1.0
+        for w in nb:
+            A[r, pos[w]] += 1.0 / len(nb)
+    X = np.array([v.co[:] for v in cols], np.float64)
+    was = X[:nU].copy()
+    sol, *_ = np.linalg.lstsq(A[:, :nU], -A[:, nU:] @ X[nU:], rcond=None)
+    if not (np.isfinite(sol).all() and float(np.linalg.norm(sol - was, axis=1).max()) <= PATCH_RISE * rad):
+        return False
+    faces = list({g for v in U for g in v.link_faces})
+    edges = list({e for f in faces for e in f.edges})
+    before = _edge_dots(edges)
+    for v, q in zip(U, sol):
+        v.co = q
+    for f in faces:
+        f.normal_update()
+    ok = not any(d < 0.0 and before.get(e, 1.0) >= 0.0 for e, d in _edge_dots(edges).items())
+    if ok:
+        pts = [v.co.copy() for v in bm.verts]
+        ptree = BVHTree.FromPolygons(pts, [tuple(v.index for v in f.verts) for f in faces])
+        tree_all = BVHTree.FromBMesh(bm)
+        own = [set(v.index for v in f.verts) for f in faces]
+        ok = not any(not own[i] & set(v.index for v in bm.faces[j].verts) for i, j in ptree.overlap(tree_all))
+    if not ok:
+        for v, q in zip(U, was):
+            v.co = q
+        for f in faces:
+            f.normal_update()
+    return ok
+
+
+def patch_lids(me, keep_side: str | None = None) -> dict:
+    """Shape every lid that closes a cut (the faces with every corner tagged in forge_rim: a
+    cut's ring and its fan) into a smooth patch that continues the surface round it - the
+    surface the body would have without the part - so a mirror copies skin, never a flat lid
+    (a dent on the other side where no part covers it). keep_side 'left' / 'right': only the
+    lids reaching into that half (a mirror drops the others).
+
+    Each lid's fan is refined into concentric rings of quads (as many as its radius holds ring
+    spacings, at most PATCH_RINGS), then its inner points are put where the patch bends least together
+    with the body's first ring of faces round it (a thin plate, _shape_lid: the body's ring and
+    the points next to it held), so the patch leaves the ring along the body's own slope. A
+    ring the body leaves too steeply (the flare of the part's root: the patch would fold
+    against it) is shaped again with PATCH_FREE rings of the body free too. Sizes are the
+    ring's own: the same at any scale. Each try is checked before it is kept (_shape_lid);
+    a lid no try passes stays flat, exactly as it was. Returns {'patched': n, 'flat': n}."""
+    out = {"patched": 0, "flat": 0}
+    if _read_int(me, "forge_rim") is None or not len(me.polygons):
+        return out
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(me)
+        tag = bm.verts.layers.int.get("forge_rim")
+        lay = bm.faces.layers.int.new("forge_lid_tmp")
+        bm.faces.index_update()
+        lids = [f for f in bm.faces if all(v[tag] > 0 for v in f.verts)]
+        comps = _components_of(lids)
+        sign = {"left": 1.0, "right": -1.0}.get(keep_side or "", 0.0)
+        todo = []
+        for ci, comp in enumerate(comps, start=1):
+            if sign and max(sign * v.co.x for f in comp for v in f.verts) <= 0.0:
+                continue                                  # (wholly on the half the mirror drops)
+            cs = set(comp)
+            ring_e = _in_order(bm, {e for f in comp for e in f.edges
+                                    if len(e.link_faces) == 2 and (e.link_faces[0] in cs) != (e.link_faces[1] in cs)})
+            if len(ring_e) < 3:
+                continue
+            ring_v = _in_order(bm, {v for e in ring_e for v in e.verts})
+            rc = np.array([v.co[:] for v in ring_v])
+            c = rc.mean(axis=0)
+            rad = float(np.median(np.linalg.norm(rc - c, axis=1)))
+            spacing = float(np.median([e.calc_length() for e in ring_e]))
+            if rad <= 0 or spacing <= 0:
+                continue
+            cuts = int(min(PATCH_RINGS, max(0, round(rad / spacing) - 1)))
+            for f in comp:
+                f[lay] = ci
+            todo.append((ci, rad, cuts))
+        for ci, rad, cuts in todo:
+            # concentric rings of quads (each an inset of the lid), a small fan left in the
+            # middle: points the shaping can spread evenly (it puts every inner point anew)
+            for _ in range(cuts):
+                comp = [f for f in bm.faces if f[lay] == ci]
+                res = bmesh.ops.inset_region(bm, faces=comp, thickness=rad / (cuts + 1), depth=0.0,
+                                             use_even_offset=True, use_boundary=False)
+                for f in res["faces"]:
+                    f[lay] = ci
+        bm.verts.index_update()
+        bm.faces.index_update()
+        bm.faces.ensure_lookup_table()
+        bm.normal_update()
+        for ci, rad, _cuts in todo:
+            comp = [f for f in bm.faces if f[lay] == ci]
+            if not any(_shape_lid(bm, comp, rad, free) for free in range(PATCH_FREE + 1)):
+                out["flat"] += 1
+                continue
+            B = [v for f in comp for v in f.verts if v[tag] > 0]
+            k = next((v[tag] for v in B), 1)
+            for f in comp:
+                for v in f.verts:
+                    if v[tag] <= 0:
+                        v[tag] = k
+            out["patched"] += 1
+        bm.faces.layers.int.remove(lay)
+        bm.normal_update()
+        bm.to_mesh(me)
+        me.update()
+    finally:
+        bm.free()
+    return out
