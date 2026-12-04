@@ -791,10 +791,13 @@ def _wheel_object(body, piece):
 def _run_vehicle(args: dict):
     """Generator: a vehicle's Step 4 (design 6.1, HS2): the whole car made again from its skin by
     vehicle.car_steps, one closed body and each wheel its own piece. The body (with the inside,
-    when the player gets in) goes into the largest new mesh; the other new meshes are emptied
-    (their faces are in the body now); each wheel becomes an object of its own. A refused run
+    when the player gets in) goes into the body part's new mesh (the largest when no part is the
+    body); the other parts' new meshes go (their faces are in the body now: the body and the
+    wheels name them in JOINED_PROP, so Steps 5 to 7 and the export never meet an empty mesh, and
+    the bake reads every original); each wheel becomes an object of its own. A refused run
     writes nothing: every new mesh stays a copy of its original, and the rows say why.
-    Returns the report: per part as the other methods, plus 'hardsurface' (the rows)."""
+    Returns the report: per part as the other methods (the joined parts listed in
+    'hardsurface'.'joined'), plus 'hardsurface' (the rows)."""
     import numpy as np
 
     from . import density as _dens
@@ -817,21 +820,28 @@ def _run_vehicle(args: dict):
         gen.close()          # (Stop: the work ends at its next look; nothing was changed yet)
     report: dict = {}
     wrote = []
+    joined = []
     if car.refused is None and lows:
         STATUS["text"] = "Vehicle: writing the new meshes"
-        body = max(lows, key=lambda o: (befores[o.name], o.name))
+        bodies = [o for o in lows if o.get("forge_kind") == "body"] or lows
+        body = max(bodies, key=lambda o: (befores[o.name], o.name))
         keep = [p for p in car.pieces if p.wheel is None]
         res = H._assemble([p.result for p in keep]) if len(keep) > 1 else keep[0].result
         inv = np.linalg.inv(np.array(body.matrix_world, np.float64))
         res.V = res.V @ inv[:3, :3].T + inv[:3, 3]
         H.write_mesh(body.data, res)
-        for o in lows:
-            if o is not body:
-                o.data.clear_geometry()            # (its faces are in the body's new mesh)
+        joined = [o.get(C.PART_PROP) for o in lows if o is not body]
+        for o in [o for o in lows if o is not body]:
+            _remove_object(o)                      # (its faces are in the body's new mesh)
+        lows = [body]
+        if joined:
+            body[C.JOINED_PROP] = "\n".join(joined)
         for p in car.pieces:
             if p.wheel is not None:
                 p.scale = car.frame.s
                 wrote.append(_wheel_object(body, p))
+                if joined:
+                    wrote[-1][C.JOINED_PROP] = "\n".join(joined)
     for obj in lows + wrote:
         _keep_low_data(obj)
         _dens.write_fit_src(obj.data, _dens.FIT_WHOLE)
@@ -849,7 +859,7 @@ def _run_vehicle(args: dict):
           "holes": car.holes, "loose": car.loose, "sheets": car.sheets, "inside_faces": car.inside_faces,
           "tris": car.tris, "budget": car.budget, "gets_in": car.gets_in, "gates": car.gates,
           "times": car.times, "peak_mb": car.peak, "refused": list(car.refused) if car.refused else None,
-          "rung": car.rung, "tried": car.tried}
+          "rung": car.rung, "tried": car.tried, "joined": joined}
     return {"parts": report, "total_tris": sum(r["tris_after"] for r in report.values()), "hardsurface": hs}
 
 

@@ -800,9 +800,13 @@ def part_names(objs) -> list:
 
 
 def missing_lows() -> list:
-    """Parts that have no new mesh yet (e.g. after redoing only some parts)."""
+    """Parts that have no new mesh yet (e.g. after redoing only some parts). A part a vehicle's
+    Step 4 joined into the body's new mesh has one: the body's."""
     c = C()
-    have = {o.get(c.PART_PROP) for o in lows()}
+    have = set()
+    for o in lows():
+        have.add(o.get(c.PART_PROP))
+        have.update(c.joined_parts(o))
     return [c.safe_name(p.name) for p in parts() if c.safe_name(p.name) not in have]
 
 
@@ -1204,6 +1208,8 @@ def finish_bake(*reports) -> dict:
                                                             int(r["cage"].get("unenclosed", 0)))}
             if "buried_faces_removed" in r:
                 e["buried_faces_removed"] = r["buried_faces_removed"]
+            if "baked_from" in r:               # (a new mesh made from several parts' originals)
+                e["baked_from"] = r["baked_from"]
     for low in lows():
         part = low.get(C().PART_PROP)
         e = out.get(part)

@@ -1297,6 +1297,40 @@ def _refill_misses(img, high, low, mat, mtype, size, non_color, extrusion, margi
     return int(got.sum())
 
 
+def _joined_highs(highs: list):
+    """A temporary object of several originals joined (their materials, UVs and colours kept),
+    where the first one is: what a new mesh made from all of them is baked from. It has no role
+    and no part, so no step takes it for an original."""
+    copies = []
+    try:
+        for o in highs:
+            c = o.copy()
+            c.data = o.data.copy()
+            c.name = "forge_bake_joined"
+            for k in (C.ROLE_PROP, C.PART_PROP):
+                if k in c:
+                    del c[k]
+            (o.users_collection[0] if o.users_collection else bpy.context.scene.collection).objects.link(c)
+            copies.append(c)
+        C.select_only(*copies, active=copies[0])
+        others = [c.data for c in copies[1:]]
+        with bpy.context.temp_override(active_object=copies[0], object=copies[0],
+                                       selected_objects=copies, selected_editable_objects=copies):
+            bpy.ops.object.join()
+        for me in others:
+            if me.name in bpy.data.meshes and me.users == 0:
+                bpy.data.meshes.remove(me)
+    except Exception:
+        for c in copies:
+            if c.name in bpy.data.objects:
+                me = c.data
+                bpy.data.objects.remove(c)
+                if me.users == 0:
+                    bpy.data.meshes.remove(me)
+        raise
+    return copies[0]
+
+
 def run(args: dict) -> dict:
     """Plain call (headless pipeline): runs every step at once."""
     gen = run_iter(args)
@@ -1337,11 +1371,12 @@ def run_iter(args: dict):
     specks: dict = {}
     lows = C.meshes_with_role("low")
     for li, low in enumerate(lows):
-        high = C.high_for(low)
+        highs = C.highs_for(low)
         part = low.get(C.PART_PROP)
-        if high is None:
+        if not highs:
             report[part] = {"skipped": "no high mesh"}
             continue
+        high = highs[0]
         diag = max(low.dimensions.length, 1e-6)
         plain = diag * extrusion_ratio                     # the old fixed distance
         extrusion, max_ray = plain, plain * 4
@@ -1357,6 +1392,13 @@ def run_iter(args: dict):
         refilled = {}
         gutter = {}
         try:
+            if len(highs) > 1:
+                # a new mesh made from several parts (a vehicle): the rays meet all their
+                # originals, joined for the bake into one temporary object
+                high = src = _joined_highs(highs)
+                temps.append(high)
+                solid_me = None
+                entry["baked_from"] = [h.get(C.PART_PROP) for h in highs]
             if fitted:                                     # step-by-step panel turns it on
                 STATUS["text"] = f"{part}: fitting the bake cage"
                 yield 0.05

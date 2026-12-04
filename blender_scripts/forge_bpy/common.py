@@ -15,6 +15,8 @@ RIG_COLLECTION = "FORGE_RIG"
 
 PART_PROP = "forge_part"         # custom property: logical part name on every object
 ROLE_PROP = "forge_role"         # "high" | "low" | "lod" | "rig"
+JOINED_PROP = "forge_joined_parts"   # a new mesh made from several parts (a vehicle): their names,
+                                     # one per line; those parts have no new mesh of their own
 
 
 def ensure_object_mode() -> None:
@@ -74,6 +76,27 @@ def high_for(low: bpy.types.Object) -> bpy.types.Object | None:
         if o.get(PART_PROP) == part:
             return o
     return None
+
+
+def joined_parts(low: bpy.types.Object) -> list:
+    """The parts a new mesh was made from besides its own (a vehicle's Step 4 makes the whole car
+    from all of its parts: their faces are in the body's new mesh)."""
+    return [p for p in str(low.get(JOINED_PROP, "")).split("\n") if p]
+
+
+def highs_for(low: bpy.types.Object) -> list:
+    """Every original a new mesh is baked from: high_for's, then those of the parts joined into
+    it (joined_parts)."""
+    out = []
+    first = high_for(low)
+    if first is not None:
+        out.append(first)
+    joined = joined_parts(low)
+    if joined:
+        for o in meshes_with_role("high"):
+            if o.get(PART_PROP) in joined and o not in out:
+                out.append(o)
+    return out
 
 
 def tri_count(obj: bpy.types.Object) -> int:

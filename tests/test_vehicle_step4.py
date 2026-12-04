@@ -5,7 +5,9 @@ Quad Remesher or QuadriFlow; the body's new mesh has its hard edges sharp and se
 is an object of its own, named plainly, its origin at the wheel's middle and its X axis the spin
 axis; the rows and the Step 4 box are at most 44 characters; Undo brings the original back
 untouched and leaves no wheel behind. Stop in a long stage ends the work within seconds and
-leaves nothing behind. (Any other kind still takes today's path: test_hardsurf_model.py.)
+leaves nothing behind. A vehicle of two parts: the second part's faces join the body's new
+mesh, its own new mesh goes (a row says so), and Steps 5 and 6 run on the result, the bake
+reading both originals. (Any other kind still takes today's path: test_hardsurf_model.py.)
 """
 
 import importlib
@@ -54,16 +56,33 @@ def addon(monkeypatch):
     F.unregister()
 
 
-def _scene():
+def _scene(roof_box: bool = False):
+    import bmesh
+
     import bodies_hs
     G = importlib.import_module("forge_send.geometry")
     car = bodies_hs.crumpled_car()
-    for c in list(car.users_collection):
-        c.objects.unlink(car)
     col = bpy.data.collections.new("Forge Parts")
     bpy.context.scene.collection.children.link(col)
-    col.objects.link(car)
-    car[G.ROLE] = "body"
+    parts = [(car, "body")]
+    if roof_box:                                       # a second part: a box on the roof
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.scale(bm, vec=(0.2, 0.3, 0.05), verts=bm.verts)
+        bmesh.ops.translate(bm, vec=(0.0, 0.05, 0.39), verts=bm.verts)
+        me = bpy.data.meshes.new("RoofBox")
+        bm.to_mesh(me)
+        bm.free()
+        box = bpy.data.objects.new("RoofBox", me)
+        bpy.context.scene.collection.objects.link(box)
+        parts.append((box, "prop"))
+    for ob, role in parts:
+        mat = bpy.data.materials.new(ob.name + "_paint")
+        ob.data.materials.append(mat)
+        for c in list(ob.users_collection):
+            c.objects.unlink(ob)
+        col.objects.link(ob)
+        ob[G.ROLE] = role
     st = bpy.context.scene.forge_stage
     st.repair, st.asset_kind, st.budget, st.gets_in = "approved", "vehicle", BUDGET, False
     bpy.context.view_layer.update()
@@ -117,6 +136,54 @@ def test_v3_vehicle_step4_goes_through_the_vehicle_path(addon):
     assert S.lows() == [] and not car.hide_get() and st.retopo == "todo"
     assert not any(n in bpy.data.objects for n in WHEELS)
     assert density.exact_hash(car.data) == before
+
+
+def _drive(gen):
+    while hasattr(gen, "__next__"):
+        try:
+            next(gen)
+        except StopIteration as stop:
+            return stop.value
+    return gen
+
+
+def test_v3_two_parts_go_through_steps_4_to_6(addon, tmp_path, monkeypatch):
+    """The roof box's faces join the body's new mesh: its own new mesh goes, a row says so, no
+    part is said to have no new mesh, and Steps 5 and 6 run on every new mesh (none empty), the
+    body and the wheels baked from both originals. Undo brings both originals back."""
+    L = importlib.import_module("forge_send.stages_late")
+    S = importlib.import_module("forge_send.steps")
+    C = importlib.import_module("forge_bpy.common")
+    car, st = _scene(roof_box=True)
+    box = bpy.data.objects["RoofBox"]
+    before = (density.exact_hash(car.data), density.exact_hash(box.data))
+    assert bpy.ops.forge.step(action="retopo_run") == {"FINISHED"}, st.error
+    assert st.retopo == "review", st.error
+    rep = json.loads(st.retopo_rep)
+    assert rep["hardsurface"]["refused"] is None, rep["hardsurface"]["rows"]
+    assert rep["hardsurface"]["joined"] == ["RoofBox"]
+    lows = {o.name: o for o in S.lows()}
+    assert sorted(lows) == sorted(["CrumpledCar_low", *WHEELS]), sorted(lows)
+    assert all(len(o.data.polygons) for o in lows.values())
+    assert S.missing_lows() == [] and "RoofBox" not in rep["parts"]
+    rows = [t for _icon, t in L._retopo_rows(rep)]
+    assert "    RoofBox: joined into the body" in rows and all(len(r) <= 44 for r in rows), rows
+    for o in lows.values():
+        assert [h.name for h in C.highs_for(o)] == ["CrumpledCar", "RoofBox"], o.name
+
+    uv = _drive(S.run_uv(256, use_uvpm=False, use_uvgami=False))
+    assert sorted(uv["parts"]) == sorted(o.get("forge_part") for o in lows.values()), uv["parts"]
+    assert all(r.get("has_uv") for r in uv["parts"].values()), uv["parts"]
+    monkeypatch.setattr(S, "work_dir", lambda: tmp_path)       # (the textures: the test's folder)
+    bake = _drive(S.run_bake(64, samples=1, device="CPU"))
+    for part, r in bake["parts"].items():
+        assert sorted(r["maps"]) == sorted(["normal", "ao", "basecolor", "roughness", "metallic"]), (part, r)
+        assert r["baked_from"] == ["CrumpledCar", "RoofBox"], (part, r)
+    assert "forge_bake_joined" not in bpy.data.objects
+
+    assert bpy.ops.forge.step(action="retopo_undo") == {"FINISHED"}
+    assert S.lows() == [] and not car.hide_get() and not box.hide_get()
+    assert (density.exact_hash(car.data), density.exact_hash(box.data)) == before
 
 
 def test_v3_stop_ends_a_long_stage(monkeypatch):

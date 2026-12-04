@@ -801,6 +801,8 @@ HS_ICONS = {"ok": GOOD, "warn": WARN, "bad": BAD}
 def _hardsurf_rows(rep):
     """A vehicle's Step 4 (hard surface): the model's rows, then any part left not clean."""
     out = [(HS_ICONS.get(lv, "BLANK1"), text) for lv, text in rep["hardsurface"].get("rows", [])]
+    for part in rep["hardsurface"].get("joined", []):
+        out += _row("BLANK1", f"{S.part_words(part)}: joined into the body")
     for part, r in rep.get("parts", {}).items():
         r = fix_ui.shown(r)
         if r.get("bad_edges") or r.get("loose"):
