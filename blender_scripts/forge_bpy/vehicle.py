@@ -15,18 +15,22 @@ stages, each checked before it is kept:
 2. Wheels: every round shape standing on the ground (a tyre's lower arc within ROUND of its
    radius of a circle, about an axis across the car) is cut out of the skin as its own piece,
    its pivot at the wheel centre and its spin axis across the car.
-3. Each piece gets its share of the budget by the area seen from outside, and is reduced to it:
-   Blender's collapse to a few times its share, then Forge's guarded collapse (no corner under
-   SLIVER_DEG made), then thin triangles are mended by flips, snaps and collapses that each
-   move the surface less than MEND target edges.
+3. The budget is shared by the area seen from outside (what is never seen gets little). The
+   body and wheels are first reduced together (the shape decides where triangles go, so the
+   wheels' spokes are not starved); when that fails a check, each piece is reduced to its own
+   share of the area seen. A reduction is Blender's collapse to a few times the target, then
+   Forge's guarded collapse (no corner under SLIVER_DEG made), then thin triangles are mended
+   by flips, snaps and collapses that each move the surface less than MEND target edges, and
+   the last few on rods and knots thinner than a target edge are pinched (unknot).
 4. Hard edges (SHARP_DEG and more) are sharp and seam; normals are weighted by face area and
    corner angle.
 
 Every stage is checked before it is kept: a closed surface with no edge of three faces, the
 outline from 8 views within OUTLINE_PX pixels (p99) of the original's, the surface within
-SURFACE target edges (p99), no corner under SLIVER_DEG, at most THIN_SHARE_MAX of the triangles
-on curves with one under GUARD_DEG, the triangles within BUDGET_TOL of the budget. A stage that fails says
-what and where in plain words, and nothing of the run is written: the mesh stays as it was.
+SURFACE target edges (p99), no corner under SLIVER_DEG, at most THIN_SHARE_MAX of the model's
+triangles on curves with one under GUARD_DEG, the triangles within BUDGET_TOL of the budget. A
+stage that fails says what and where in plain words, and nothing of the run is written: the
+mesh stays as it was.
 
 Panel lines, grille, badges and lights come back in the detail and colour bakes (Steps 6 and 7)
 from the original model, which stays untouched.
@@ -69,13 +73,16 @@ WHEEL_SIDES = 64       # the cut is a round of this many sides
 SEED_X = 4.0           # a piece is first collapsed by Blender to this many times its share
 MEND = 0.5 * SURFACE   # a mend moves the surface at most this many target edges (half the gate)
 FOLD_DEG = 60.0        # a mend turning a face more than this folds the surface
-THIN_SHARE_MAX = 0.01  # at most this share of the triangles on curves with a corner under GUARD_DEG
-                       # (P14.4: 15 degrees on curves, where normals vary; 8 everywhere)
+THIN_SHARE_MAX = 0.01  # at most this share of the model's triangles on curves with a corner under
+                       # GUARD_DEG (P14.4: 15 degrees on curves, where normals vary; 8 everywhere).
+                       # A share of the whole model, as the budget is: a piece of a few hundred
+                       # triangles would fail it on its first few
 BUDGET_TOL = 0.10      # the whole model's triangles within this share of the budget
 INSIDE_SCALE = 2.0     # what is never seen gets at least this many times the target edge
-OUTLINE_MAX = 2.0      # the clean skin's largest outline difference, pixels: its voxel and one pixel
-                       # of rounding (the p99 gate is OUTLINE_PX). The reduced model's may be larger
-                       # by what the surface gate lets the surface move: SURFACE target edges
+OUTLINE_MAX = 2.0      # the most the clean skin's outline may move anywhere, pixels: its voxel and one
+                       # pixel of rounding (the p99 gate is OUTLINE_PX); grooves are closed no wider.
+                       # The reduced model's may move further by what the surface gate lets the
+                       # surface move: SURFACE target edges
 SEEN_DIRS = 64         # directions the model is looked at from, for the budget shares
 NAMES = ("body", "inside")
 RUNGS = ("together", "by area seen")   # how the seen pieces share the budget, in the order tried
@@ -343,6 +350,137 @@ def mend(V, F, L: float, below: float = SLIVER_DEG, share: float = 0.0, rounds: 
     Fl = M.F[M.F[:, 0] >= 0]
     Vc, Fc = _compact(M.V, Fl)
     return Vc, Fc, done
+
+
+def _fans(F, alive, w: int):
+    """The faces round point w (alive ones), as closed fans: lists of faces, or None when an edge
+    at w has more than two faces or one (not a clean surface)."""
+    nxt, face = {}, {}
+    for g in np.flatnonzero(alive & (F == w).any(1)).tolist():
+        t = F[g].tolist()
+        i = t.index(w)
+        p, q = t[(i + 1) % 3], t[(i + 2) % 3]
+        if p in nxt:
+            return None
+        nxt[p], face[p] = q, g
+    if sorted(nxt) != sorted(nxt.values()):
+        return None
+    fans, seen = [], set()
+    for start in sorted(nxt):
+        if start in seen:
+            continue
+        fan, x = [], start
+        while x not in seen:
+            seen.add(x)
+            fan.append(face[x])
+            x = nxt[x]
+        fans.append(fan)
+    return fans
+
+
+def _pinch(V, F, u: int, v: int, mid: bool, move: float, cosf: float, eps: float):
+    """Collapse u -> v (or both into the middle) where the surface is a rod or knot too thin for
+    a plain collapse (u and v share more neighbours than the two faces on the edge): faces laid
+    back to back by it (the same corners, turned opposite ways) bound nothing and go, and a point
+    where two fans of faces now meet is split, one point per fan (the rod is pinched to a point
+    there; the surface stays closed). Made only when no face turns more than FOLD_DEG, the
+    surface moves at most `move`, the smallest corner round it rises and the whole stays closed
+    with no edge of three faces. Returns (points, triangles) or None."""
+    inc_u = np.flatnonzero((F == u).any(1))
+    inc_v = np.flatnonzero((F == v).any(1))
+    both = np.intersect1d(inc_u, inc_v)
+    if len(both) != 2:
+        return None
+    Fn = F.copy()
+    Fn[Fn == u] = v
+    alive = np.ones(len(F), bool)
+    alive[both] = False
+    near = np.union1d(inc_u, inc_v)
+    near = near[alive[near]]
+    pairs: dict = {}
+    for g in near.tolist():
+        pairs.setdefault(tuple(sorted(Fn[g].tolist())), []).append(g)
+    touched = {v}
+    for gs in pairs.values():
+        if len(gs) == 1:
+            continue
+        a, b = Fn[gs[0]].tolist(), Fn[gs[1]].tolist()
+        if len(gs) != 2 or b not in ([a[0], a[2], a[1]], [a[2], a[1], a[0]], [a[1], a[0], a[2]]):
+            return None
+        alive[gs] = False
+        touched.update(a)
+    V2 = np.asarray(V, np.float64).copy()
+    pv = 0.5 * (V2[u] + V2[v]) if mid else V2[v].copy()
+    V2[v] = pv
+    extra = []
+    for w in sorted(touched):
+        fans = _fans(Fn, alive, w)
+        if fans is None:
+            return None
+        for fan in fans[1:]:
+            n = len(V2) + len(extra)
+            extra.append(V2[w])
+            for g in fan:
+                Fn[g][Fn[g] == w] = n
+    if extra:
+        V2 = np.concatenate([V2, np.array(extra)])
+    ch = near[alive[near]]
+    if not len(ch):
+        return None
+    no, _ao = _normals(np.asarray(V, np.float64)[F[ch]])
+    nn, an = _normals(V2[Fn[ch]])
+    if (an <= eps).any() or ((nn * no).sum(1) < cosf).any():
+        return None
+    gone = [u, v] if mid else [u]
+    for x in gone:
+        on = (F[ch] == x).any(1)
+        if on.any() and np.abs((nn[on] * (V[x] - V2[Fn[ch][on]][:, 0])).sum(1)).max() > move:
+            return None
+    old = _angles(np.asarray(V, np.float64)[F[np.concatenate([near, both])]]).min()
+    if _angles(V2[Fn[ch]]).min() <= old + 1e-9:
+        return None
+    Fk = Fn[alive]
+    if _open_and_broken(V2, Fk) != (0, 0):
+        return None
+    return V2, Fk
+
+
+def unknot(V, F, L: float, move: float, rounds: int = 64):
+    """The last thin triangles (a corner under SLIVER_DEG) that no flip, snap or plain collapse
+    mends, on rods and knots thinner than a target edge: each, worst first, gets the first
+    _pinch of its edges (the shortest first) that passes its checks. Returns (points,
+    triangles, how many were made)."""
+    V, F = np.asarray(V, np.float64), np.asarray(F, np.int64)
+    cosf = math.cos(math.radians(FOLD_DEG))
+    eps = 1e-10 * L * L
+    done = 0
+    for _r in range(rounds):
+        _tick()
+        ang = corner_angles(V, F)
+        mn = np.round(ang.min(1), 9)
+        bad = np.flatnonzero(mn < SLIVER_DEG)
+        if not len(bad):
+            break
+        made = None
+        for f in bad[np.lexsort((bad, mn[bad]))].tolist():
+            t = F[f].tolist()
+            el = [float(np.linalg.norm(V[t[(k + 1) % 3]] - V[t[k]])) for k in range(3)]
+            for k in sorted(range(3), key=lambda k: (round(el[k] / L, 9), k)):
+                a, b = t[k], t[(k + 1) % 3]
+                for u, w, mid in ((a, b, False), (b, a, False), (a, b, True)):
+                    made = _pinch(V, F, u, w, mid, move, cosf, eps)
+                    if made is not None:
+                        break
+                if made is not None:
+                    break
+            if made is not None:
+                break
+        if made is None:
+            break
+        V, F = made
+        done += 1
+    V, F = _compact(V, F)
+    return V, F, done
 
 
 # ----------------------------------------------------------------------------- Blender's side
@@ -723,18 +861,32 @@ def _views(V, F, pixels: int = PIXELS):
 
 
 def _outline_vs(views, V, F, pixels: int = PIXELS) -> dict:
-    """p99 and largest pixel distance between the outline of V, F and the source's (views)."""
+    """How far the outline of V, F is from the source's (views), in pixels. p99: of the distance
+    from each outline pixel of one to the other's outline. max: how far a pixel of one silhouette
+    lies from the other silhouette, the most it moved anywhere (a pinhole or a speck counts by its
+    own size, not by how far it lies from the edge)."""
     px = 1.0 / pixels
     E = Topo(F, len(V)).E
-    dists = []
+    dists, far = [], 0.0
     for u, w, lo, W, Hh, ma in views:
         _tick()
         B2 = np.stack([V @ u, V @ w], 1) / px - lo
         mb = _mask(B2, F, W, Hh, E)
         oa, ob = H._outline(ma), H._outline(mb)
         dists.append(np.concatenate([H._dist_to(ob)[oa], H._dist_to(oa)[ob]]))
+        far = max(far, _moved(ma, mb))
     d = np.concatenate(dists) if dists else np.zeros(1)
-    return {"p99": float(np.percentile(d, 99)) if len(d) else 0.0, "max": float(d.max()) if len(d) else 0.0}
+    return {"p99": float(np.percentile(d, 99)) if len(d) else 0.0, "max": far}
+
+
+def _moved(ma: np.ndarray, mb: np.ndarray) -> float:
+    """How far (pixels, chessboard; 9 is 9 or more) a pixel of one silhouette lies from the
+    other silhouette: the most the outline moved anywhere."""
+    if not ma.any() and not mb.any():
+        return 0.0
+    if not ma.any() or not mb.any():
+        return float(max(ma.shape))
+    return float(max(H._dist_to(mb)[ma].max(), H._dist_to(ma)[mb].max()))
 
 
 # ----------------------------------------------------------------------------- wheels
@@ -943,6 +1095,7 @@ class Car:
         self.done: list = []         # rows of the stages that passed
         self.rung = None             # how the budget was spread in the result kept (RUNGS)
         self.tried: list = []        # (rung, what failed or None), in the order tried
+        self.rung_checks: dict = {}  # each rung's checks per piece (for a harness to compare)
 
     @property
     def results(self) -> list:
@@ -1230,6 +1383,7 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
         fail = ("Reducing: nothing of it was left", lost[0]) if lost else _checks(C, pieces, views, pixels)
         _clock(C, "checks", t, add=True)
         C.tried.append((rung, list(fail) if fail else None))
+        C.rung_checks[rung] = {p.name: dict(p.checks) for p in pieces}
         if fail is None:
             C.rung = rung
             break
@@ -1263,11 +1417,12 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
 
 def _checks(C: Car, pieces: list, views, pixels: int):
     """The checks of the reduced pieces: each closed with no edge of three faces, no corner under
-    SLIVER_DEG, at most THIN_SHARE_MAX of its triangles on curves thin (a corner under GUARD_DEG),
-    its surface within SURFACE target edges of what it came from (p99); the whole car's outline
-    within OUTLINE_PX (p99) of the source's from 8 views, and at most the clean skin's largest
-    difference plus what SURFACE target edges show as; the triangles within BUDGET_TOL of the
-    budget. Fills p.checks and C.gates; returns None, or (what failed, where)."""
+    SLIVER_DEG, its surface within SURFACE target edges of what it came from (p99); of the whole
+    car's triangles on curves at most THIN_SHARE_MAX thin (a corner under GUARD_DEG; a refusal
+    names the piece with the largest share); its outline within OUTLINE_PX (p99) of the source's
+    from 8 views, and moved at most the clean skin's largest difference plus what SURFACE target
+    edges show as; the triangles within BUDGET_TOL of the budget. Fills p.checks and C.gates;
+    returns None, or (what failed, where)."""
     for p in pieces:
         _tick()
         r = p.result
@@ -1296,11 +1451,11 @@ def _checks(C: Car, pieces: list, views, pixels: int):
             return _fit(f"Not closed: {k['open']} open, {k['broken']} broken edges"), p.name
         if k["under8"]:
             return _fit(f"Slivers: {k['under8']} corners under 8 degrees"), p.name
-        if k["thin_curved"] > THIN_SHARE_MAX * k["curved"]:
-            share = 100.0 * k["thin_curved"] / max(k["curved"], 1)
-            return _fit(f"Thin on curves: {share:.1f}% under 15 degrees"), p.name
         if k["surface"] > SURFACE:
             return _fit(f"Surface: {k['surface']:.2f} target edges off"), p.name
+    if C.gates["thin_share"] > THIN_SHARE_MAX:
+        worst = max(pieces, key=lambda p: (p.checks["thin_curved"] / max(p.checks["curved"], 1), -pieces.index(p)))
+        return _fit(f"Thin on curves: {100 * C.gates['thin_share']:.1f}% under 15 degrees"), worst.name
     if o["p99"] > OUTLINE_PX or o["max"] > omax:
         return _fit(f"Outline: {o['p99']:.0f} px off from 8 views (max {o['max']:.0f})"), ""
     if abs(C.tris / C.budget - 1.0) > BUDGET_TOL:
@@ -1525,6 +1680,9 @@ def _reduce(V, F, share: int):
     if (corner_angles(V4, F4) < SLIVER_DEG).any():
         # the last few: a mend that may move the surface up to its gate
         V4, F4, counts["mend_last"] = mend(V4, F4, L, move=SURFACE * L)
+    if (corner_angles(V4, F4) < SLIVER_DEG).any():
+        # ... and on a rod or knot thinner than that, a pinch
+        V4, F4, counts["unknot"] = unknot(V4, F4, L, SURFACE * L)
     res = Result(V4, F4, np.zeros(len(F4), np.int64), np.zeros(1, bool), np.zeros((0, 2), np.int64), "V")
     res = H.finish(res)
     return res, L, counts

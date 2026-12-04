@@ -134,6 +134,55 @@ def test_v1_inside_kept_when_the_player_gets_in():
     assert abs(C.tris / BUDGET - 1.0) <= VH.BUDGET_TOL, C.tris
 
 
+def _knot():
+    """A closed rod of triangular cross-section with a knot in its middle: two points a hundredth
+    of its length apart, each joined to both rings round it (as a generated car's thin rods
+    come out of a collapse). Plain flips and collapses cannot mend its thin triangles: every
+    collapse of the short edge would pinch the rod, every flip folds it."""
+    a0, a1, a2, b0, b1, b2, u, v = range(8)
+    patch = [(a1, u, a0), (a1, v, u), (a1, a2, v), (v, a2, a0), (u, b0, b1), (u, v, b0), (a0, u, b1),
+             (b0, v, b2), (v, a0, b1), (b2, v, b1)]
+    ang = np.radians([90.0, 210.0, 330.0])
+    P = [[0.0, 0.1 * np.cos(t), 0.1 * np.sin(t)] for t in ang]
+    P += [[0.2, 0.1 * np.cos(t), 0.1 * np.sin(t)] for t in ang + np.radians(30.0)]
+    P += [[0.1, 0.0, 0.05], [0.11, 0.0, 0.06]]
+    F = [list(f) for f in patch]
+    edges = {(f[k], f[(k + 1) % 3]) for f in F for k in range(3)}
+    back = {b: a for a, b in edges if (b, a) not in edges}       # the rod's two open ends
+    for end in ([a0, a1, a2], [b0, b1, b2]):          # ... each closed by a point
+        m = len(P)
+        P.append(list(np.mean([P[i] for i in end], 0)))
+        F += [[x, back[x], m] for x in end]
+    return np.array(P), np.array(F, np.int64)
+
+
+def test_v1_a_knot_on_a_thin_rod_is_pinched():
+    V, F = _knot()
+    assert VH._open_and_broken(V, F) == (0, 0) and (H.corner_angles(V, F) < H.SLIVER_DEG).any()
+    L = 0.2
+    Vm, Fm, _m = VH.mend(V, F, L, move=H.SURFACE * L)
+    assert (H.corner_angles(Vm, Fm) < H.SLIVER_DEG).any()             # what the plain mends leave
+    Vu, Fu, made = VH.unknot(V, F, L, H.SURFACE * L)
+    assert made >= 1 and H.corner_angles(Vu, Fu).min() >= H.SLIVER_DEG
+    assert VH._open_and_broken(Vu, Fu) == (0, 0)                      # still closed, no edge of 3
+    # a pinch that would move the surface further than allowed is not made: nothing changes
+    V0, F0, none = VH.unknot(V, F, L, 0.0)
+    assert none == 0 and np.array_equal(V0, V) and np.array_equal(F0, F)
+
+
+def test_v1_outline_moves_by_a_pinhole_size():
+    """The outline's largest difference is how far a silhouette moved: a pinhole inside one
+    counts one pixel, not how far it lies from the edge; a side grown 3 pixels counts 3."""
+    a = np.zeros((40, 40), bool)
+    a[5:35, 5:35] = True
+    b = a.copy()
+    b[20, 20] = False
+    assert VH._moved(a, b) == 1.0
+    c = a.copy()
+    c[5:35, 35:38] = True
+    assert VH._moved(a, c) == 3.0
+
+
 # ------------------------------------------------------------------------------------- V2
 
 def _refused(C, what: str, where: str = ""):
