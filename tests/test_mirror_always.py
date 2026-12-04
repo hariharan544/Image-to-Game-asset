@@ -469,3 +469,54 @@ def test_the_same_decisions_and_points_at_any_scale_and_hash_seed(monkeypatch, t
     assert d0 == d1 and d0["mirror"] == "right" and d0["plan"] == base[0] and d0["rungs"] == base[2], (d0, d1)
     assert c0.shape == c1.shape == base[3].shape and np.array_equal(c0, c1)
     assert np.abs(c0 - base[3]).max() <= 1e-6 * size
+
+
+def _two_lid_ball(scale: float):
+    """A ball with two cuts closed (cut_out): one round the +X pole, one round the +Y pole."""
+    import bmesh
+    from forge_bpy import rescue
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=scale)
+    me = bpy.data.meshes.new("lid_ball")
+    bm.to_mesh(me)
+    bm.free()
+    co = np.array([v.co[:] for v in me.vertices]) / scale
+    assert rescue.cut_out(me, {1: co[:, 0] > 0.85, 2: co[:, 1] > 0.85}) == [1, 2]
+    return me
+
+
+@pytest.mark.parametrize("scale", [0.01, 1.0, 100.0])
+def test_a_lid_that_cannot_be_shaped_leaves_the_mesh_as_it_was(monkeypatch, scale):
+    """A refused lid patch keeps no trace: with every try of every lid refused the mesh is
+    exactly as it came (no rings of quads left inset in a flat lid - an inset of a long narrow
+    lid crosses itself); with one lid refused, that lid is exactly as it came and the other
+    is shaped. At any size."""
+    from forge_bpy import rescue
+    real = rescue._shape_lid
+    refuse = {"x": True, "y": True}
+
+    def shape(bm, comp, rad, free):
+        c = np.mean([v.co[:] for f in comp for v in f.verts], axis=0)
+        if refuse["x" if c[0] > c[1] else "y"]:
+            return False
+        return real(bm, comp, rad, free)
+    monkeypatch.setattr(rescue, "_shape_lid", shape)
+    for refused in ({"x": True, "y": True}, {"x": True, "y": False}):
+        refuse.update(refused)
+        me = _two_lid_ball(scale)
+        try:
+            before = np.array([v.co[:] for v in me.vertices])
+            faces = [tuple(p.vertices) for p in me.polygons]
+            out = rescue.patch_lids(me)
+            after = np.array([v.co[:] for v in me.vertices])
+            if refuse["y"]:
+                assert out == {"patched": 0, "flat": 2}, out
+                assert after.shape == before.shape and np.array_equal(after, before)
+                assert [tuple(p.vertices) for p in me.polygons] == faces
+            else:
+                assert out == {"patched": 1, "flat": 1}, out
+                xs = lambda a: a[a[:, 0] > 0.8 * scale]                         # noqa: E731
+                assert np.array_equal(xs(after), xs(before)), (len(xs(after)), len(xs(before)))
+                assert len(after) > len(before) and rescue.mesh_defects(me) == (0, 0, 0)
+        finally:
+            bpy.data.meshes.remove(me)
