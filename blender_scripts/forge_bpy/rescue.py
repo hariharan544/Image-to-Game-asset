@@ -1699,8 +1699,7 @@ def _seat_on_fold(mids, rim_b, rim_p, t_full) -> int:
 def _joint_faults(bm, band: set, t_full, before: int, rad: float = 0.0):
     """Why the welded joint is not acceptable, or None: it added open or broken edges, a
     joint face has a needle corner, faces the other way than the original surface, crosses
-    another face, or stands off the original farther than the better fitted side round it
-    (the body's faces or the part's) does."""
+    another face, or stands off the original farther than the body's faces round it do."""
     import math
     from mathutils.bvhtree import BVHTree
     bm.normal_update()
@@ -1737,16 +1736,15 @@ def _joint_faults(bm, band: set, t_full, before: int, rad: float = 0.0):
         # it follows the original as closely as the remeshed faces around the joint do (their
         # own chord error, half as much again; at least JOINT_FIT of the part's radius): nearly
         # every joint face (19 in 20) within that, and none farther than twice that
-        # (read on each side apart, the better fitted side is the measure: the joint is laid
-        # on the original itself, so a coarse part - a thin tail at a low count chords its own
-        # flare - never excuses a joint chording across the fold where it meets the body)
+        # (read on the body's side: the joint is body skin - the body gives up its rings for
+        # it - so it stands off no farther than the body's skin there does; a coarse part, a
+        # thin tail at a low count chording its own flare, never excuses a joint chording
+        # across the fold where it meets the body)
         def off(f) -> float:
             hit = t_full.find_nearest(f.calc_center_median())
             return hit[3] if hit[0] is not None else 0.0
         sl = bm.faces.layers.int.get(SIDE_LAYER)
-        sides = [[off(f) for f in ring if f[sl] == k] for k in (2, 1)] if sl is not None else []
-        sides = [a for a in sides if a] or [[off(f) for f in ring]]
-        around = min(sides, key=lambda a: float(np.percentile(a, 95)))
+        around = [off(f) for f in ring if sl is None or f[sl] == 2] or [off(f) for f in ring]
         joint = [off(f) for f in bfaces]
         typical = max(JOINT_FIT * rad, JOINT_FIT_SLACK * float(np.percentile(around, 95)))
         worst = max(2 * JOINT_FIT * rad, JOINT_FIT_SLACK * max(around))
