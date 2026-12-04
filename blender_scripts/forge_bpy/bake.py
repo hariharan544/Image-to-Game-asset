@@ -67,6 +67,39 @@ def _set_target(mat, img) -> None:
     nodes.active = node
 
 
+def _all_principled(objs) -> bool:
+    """Whether every material on objs is a node material with a Principled BSDF feeding its
+    active output (and there is at least one): its Base Color can then be baked as light."""
+    seen = False
+    for o in objs:
+        for slot in o.material_slots:
+            mat = slot.material
+            if not mat or not mat.use_nodes:
+                return False
+            nt = mat.node_tree
+            if not any(n.type == "OUTPUT_MATERIAL" and n.is_active_output for n in nt.nodes):
+                return False
+            if not any(n.type == "BSDF_PRINCIPLED" for n in nt.nodes):
+                return False
+            seen = True
+    return seen
+
+
+def _bake_map(mtype: str, src, extrusion: float, max_ray: float, margin: int) -> None:
+    """One map from the original src. Metallic and the base colour are baked as light from the
+    Principled input itself: Cycles' diffuse colour is the base colour times (1 - metallic), so
+    a metal (a car's paint, a wheel) would come out black. An original with a material that is
+    not a Principled one keeps the diffuse colour."""
+    if mtype == "metallic":
+        with _ChannelAsEmission([src], "Metallic"):
+            _bake(mtype, extrusion, max_ray, margin)
+    elif mtype == "basecolor" and _all_principled([src]):
+        with _ChannelAsEmission([src], "Base Color"):
+            _bake("basecolor_light", extrusion, max_ray, margin)
+    else:
+        _bake(mtype, extrusion, max_ray, margin)
+
+
 class _ChannelAsEmission:
     """Temporarily route a Principled input (e.g. Metallic) into the material output as emission."""
 
@@ -91,8 +124,11 @@ class _ChannelAsEmission:
                     from_sock = src.links[0].from_socket
                     nt.links.new(from_sock, emit.inputs["Color"])
                 else:
-                    v = float(src.default_value)
-                    emit.inputs["Color"].default_value = (v, v, v, 1.0)
+                    try:                                   # a value (Metallic) ...
+                        v = float(src.default_value)
+                        emit.inputs["Color"].default_value = (v, v, v, 1.0)
+                    except TypeError:                      # ... or a colour (Base Color)
+                        emit.inputs["Color"].default_value = tuple(src.default_value)
                 nt.links.new(emit.outputs["Emission"], out.inputs["Surface"])
                 self.saved.append((nt, out, prev, emit))
         return self
@@ -1044,7 +1080,7 @@ def _bake(map_type: str, extrusion: float, max_ray: float, margin: int) -> None:
         bpy.ops.object.bake(type="NORMAL", normal_space="TANGENT", **kw)
     elif map_type == "roughness":
         bpy.ops.object.bake(type="ROUGHNESS", **kw)
-    elif map_type in ("metallic",):
+    elif map_type in ("metallic", "basecolor_light"):
         bpy.ops.object.bake(type="EMIT", **kw)
     elif map_type == "ao":
         bpy.ops.object.bake(type="AO", **kw)
@@ -1245,11 +1281,7 @@ def _refill_misses(img, high, low, mat, mtype, size, non_color, extrusion, margi
     _set_target(mat, tmp)
     C.select_only(high, low, active=low)
     reach = 2.0 * (max_ray if max_ray else extrusion * 4)
-    if mtype == "metallic":
-        with _ChannelAsEmission([high], "Metallic"):
-            _bake(mtype, extrusion, reach, margin)
-    else:
-        _bake(mtype, extrusion, reach, margin)
+    _bake_map(mtype, high, extrusion, reach, margin)
     w, h = img.size
     a = np.empty(w * h * 4, dtype=np.float32)
     img.pixels.foreach_get(a)
@@ -1374,11 +1406,7 @@ def run_iter(args: dict):
                 img = _new_image(f"T_{part}_{mtype}", size, non_color, SENTINEL)
                 _set_target(mat, img)
                 C.select_only(src, low, active=low)
-                if mtype == "metallic":
-                    with _ChannelAsEmission([src], "Metallic"):
-                        _bake(mtype, extrusion, max_ray, margin)
-                else:
-                    _bake(mtype, extrusion, max_ray, margin)
+                _bake_map(mtype, src, extrusion, max_ray, margin)
                 if val is not None:
                     # texels whose ray had no clean hit: filled from their own UV island, and
                     # the gutter Blender grew from them grown again from the repaired texels

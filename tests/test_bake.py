@@ -898,3 +898,38 @@ def test_a_hidden_root_is_never_a_coarse_spot_nor_patched_texture():
                             "cage": {"unenclosed": 0, "hidden": int(fit["hidden"])}}}}))
     assert "hidden root" in text and "too coarse" not in text, text
     bake.clear_fit_cache()
+
+
+def test_a_metal_keeps_its_base_colour(tmp_path):
+    """Cycles' diffuse colour is the base colour times (1 - metallic): a metal original (a car's
+    paint, a wheel) baked that way comes out black. The base colour is baked from the Principled
+    input itself: a metal and the same colour without metal give the same map."""
+    import bmesh
+    import numpy as np
+
+    from forge_bpy import bake
+
+    def baked(metallic):
+        bpy.ops.wm.read_homefile(use_empty=True)
+        bm = bmesh.new()
+        bmesh.ops.create_uvsphere(bm, u_segments=48, v_segments=24, radius=0.2)
+        orig = _link("Paint", bm)
+        mat = _material("paint", (0.5, 0.5, 0.55))
+        bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+        bsdf.inputs["Metallic"].default_value = metallic
+        bsdf.inputs["Roughness"].default_value = 0.3
+        orig.data.materials.append(mat)
+        bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=2, radius=0.2)
+        low = _link("Paint_low", bm)
+        _unwrap(low)
+        _roles(low, orig, "Paint")
+        bake.clear_fit_cache()
+        rep = bake.run({**PANEL, "texture_size": 64, "texture_dir": str(tmp_path / str(metallic)),
+                        "maps": ["basecolor"]})
+        ys, xs, _P = _texel_points(low, 64)
+        return _pixels(rep["parts"]["Paint"]["maps"]["basecolor"], 64)[ys, xs, :3].mean(0)
+
+    metal, plain = baked(1.0), baked(0.0)
+    assert metal.min() > 0.6, metal                     # (0.5 linear is 0.74 in the sRGB file)
+    assert np.abs(metal - plain).max() <= 2.0 / 255.0, (metal, plain)
