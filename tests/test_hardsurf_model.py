@@ -7,9 +7,8 @@ bonnet's wall inside the body are removed, with it on they stay; the spoiler's o
 open; the triangles within 10% of the budget; the same result at x0.01, x1 and x100 and under two
 PYTHONHASHSEED values.
 
-A4: Step 4 for kind 'vehicle' goes through the hard-surface branch and never reaches Quad Remesher
-or QuadriFlow; sharp edges are seams on the new mesh; the rows are at most 44 characters; Undo
-brings the original back untouched. Any other kind still takes today's path.
+A4: any kind but 'vehicle' still takes today's Step 4 path, never the hard-surface or the vehicle
+branch. (Step 4 for kind 'vehicle' now goes through the vehicle path: test_vehicle_step4.py.)
 """
 
 import hashlib
@@ -71,7 +70,6 @@ if __name__ == "__main__":
 
 bpy = pytest.importorskip("bpy")
 
-from forge_bpy import density  # noqa: E402
 from forge_bpy import hardsurf as H  # noqa: E402
 
 
@@ -269,43 +267,6 @@ def _vehicle_scene():
     return car, st
 
 
-def test_a4_vehicle_step4_goes_through_hard_surface(addon):
-    eng, calls = addon
-    L = importlib.import_module("forge_send.stages_late")
-    S = importlib.import_module("forge_send.steps")
-    car, st = _vehicle_scene()
-    before = density.exact_hash(car.data)
-    assert bpy.ops.forge.step(action="retopo_run") == {"FINISHED"}, st.error
-    assert st.retopo == "review", st.error
-    assert calls == [] and eng.jobs == []                  # no Quad Remesher, no QuadriFlow
-    rep = json.loads(st.retopo_rep)
-    assert rep["parts"]["ToyCar"]["method"] == "hardsurface"
-    hs = rep["hardsurface"]
-    assert hs["chips"] == 3 and hs["removed"] > 0 and not hs["gets_in"]
-    assert abs(rep["total_tris"] / BUDGET - 1.0) <= H.BUDGET_TOL, rep["total_tris"]
-    lows = S.lows()
-    assert len(lows) == 1 and lows[0].get("forge_part") == "ToyCar"
-    me = lows[0].data
-    sharp, seam = np.empty(len(me.edges), bool), np.empty(len(me.edges), bool)
-    me.edges.foreach_get("use_edge_sharp", sharp)
-    me.edges.foreach_get("use_seam", seam)
-    assert sharp.any() and np.array_equal(sharp, seam)    # sharp edges reach Step 5 as seams
-    assert car.hide_get() and density.exact_hash(car.data) == before
-    rows = [t for _icon, t in L._retopo_rows(rep)]
-    assert rows and all(len(r) <= 44 for r in rows), rows
-    assert any("Triangles:" in r for r in rows) and any("Hard surface" in r for r in rows), rows
-    from test_stage_late import _Layout
-    lay = _Layout()
-    L._draw_retopo(lay, st)                                # the Step 4 box as the panel draws it
-    assert "Player gets in: no" in lay.labels and "Both sides kept (no mirror)" in lay.labels, lay.labels
-    assert all(len(t) <= 44 for t in lay.labels), lay.labels
-    assert lay.pressable("Undo retopology") == [True]
-
-    assert bpy.ops.forge.step(action="retopo_undo") == {"FINISHED"}
-    assert S.lows() == [] and not car.hide_get() and st.retopo == "todo"
-    assert density.exact_hash(car.data) == before
-
-
 def test_a4_other_kinds_keep_todays_step4(monkeypatch):
     """A biped's Step 4 never reaches the hard-surface branch."""
     import bmesh
@@ -317,6 +278,7 @@ def test_a4_other_kinds_keep_todays_step4(monkeypatch):
     def boom(*_a, **_k):
         raise AssertionError("hard surface reached")
     monkeypatch.setattr(retopo, "_run_hardsurface", boom)
+    monkeypatch.setattr(retopo, "_run_vehicle", boom)
     col = bpy.data.collections.new("Forge Parts")
     bpy.context.scene.collection.children.link(col)
     bm = bmesh.new()

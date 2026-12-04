@@ -800,22 +800,27 @@ def part_names(objs) -> list:
 
 
 def missing_lows() -> list:
-    """Parts that have no new mesh yet (e.g. after redoing only some parts)."""
+    """Parts that have no new mesh yet (e.g. after redoing only some parts). A part a vehicle's
+    Step 4 joined into the body's new mesh has one: the body's."""
     c = C()
-    have = {o.get(c.PART_PROP) for o in lows()}
+    have = set()
+    for o in lows():
+        have.add(o.get(c.PART_PROP))
+        have.update(c.joined_parts(o))
     return [c.safe_name(p.name) for p in parts() if c.safe_name(p.name) not in have]
 
 
 def run_retopo(budget: int, use_qr: bool = True, detail: float = 0.8, symmetry: str = "auto", only=None,
                kind: str = "", gets_in: bool = False):
     if kind == "vehicle":
-        # hard surface (design 6.1): the pieces are rebuilt along their panel lines, both sides
-        # kept; no remesher, no detail map, no mirror
+        # a vehicle (design 6.1, HS2): the whole car made again from its skin, each wheel its own
+        # piece, both sides kept; no remesher, no detail map, no mirror. Always the whole car:
+        # its parts become one body, so one part cannot be redone alone
         for p in parts():
             show_side(p, "")
-        prepare_retopo(only, mirror=False)
-        return _mod("retopo").run({"method": "hardsurface", "target_tris": int(budget), "gets_in": bool(gets_in),
-                                   "only": list(only or []), "min_tris_per_part": MIN_TRIS_PER_PART})
+        prepare_retopo(None, mirror=False)
+        return _mod("retopo").run({"method": "vehicle", "target_tris": int(budget), "gets_in": bool(gets_in),
+                                   "min_tris_per_part": MIN_TRIS_PER_PART})
     if use_qr:
         prepare_maps(detail, side=symmetry, budget=budget)
     for p in parts():                                  # a side preview must not reach the remesher
@@ -1203,6 +1208,8 @@ def finish_bake(*reports) -> dict:
                                                             int(r["cage"].get("unenclosed", 0)))}
             if "buried_faces_removed" in r:
                 e["buried_faces_removed"] = r["buried_faces_removed"]
+            if "baked_from" in r:               # (a new mesh made from several parts' originals)
+                e["baked_from"] = r["baked_from"]
     for low in lows():
         part = low.get(C().PART_PROP)
         e = out.get(part)

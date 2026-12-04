@@ -621,6 +621,8 @@ def run(args: dict):
 
 def _dispatch(args: dict):
     method = args.get("method", "quadriflow")
+    if method == "vehicle":
+        return _run_vehicle(args)
     if method == "hardsurface":
         return _run_hardsurface(args)
     if method == "quadremesher":
@@ -732,6 +734,132 @@ def _run_hardsurface(args: dict):
           "inside": M.inside, "merged": M.merged, "edge": M.edge, "tris": M.tris, "budget": M.budget,
           "gets_in": M.gets_in, "gates": M.gates, "times": {k: round(v, 2) for k, v in M.times.items()},
           "rungs": {p.where + f" #{j}": p.out.rung for j, p in enumerate(M.pieces)}}
+    return {"parts": report, "total_tris": sum(r["tris_after"] for r in report.values()), "hardsurface": hs}
+
+
+def _sources(lows) -> list:
+    """(world points, triangles, material per triangle) of each mesh, for hardsurf / vehicle."""
+    import numpy as np
+
+    from . import hardsurf as H
+    srcs = []
+    for obj in lows:
+        co, tr = H.read_arrays(obj.data)
+        mw = np.array(obj.matrix_world, np.float64)
+        pi = np.empty(len(obj.data.loop_triangles), np.int64)
+        obj.data.loop_triangles.foreach_get("polygon_index", pi)
+        mi = np.empty(len(obj.data.polygons), np.int64)
+        obj.data.polygons.foreach_get("material_index", mi)
+        srcs.append((co @ mw[:3, :3].T + mw[:3, 3], tr, mi[pi]))
+    return srcs
+
+
+def _wheel_object(body, piece):
+    """A wheel's own object next to the body's new mesh: named plainly ('front left wheel'), its
+    origin at the wheel's middle, its X axis the spin axis (across the car), Z up; the body's
+    materials; baked (Steps 6, 7) from the body's original (forge_high_part)."""
+    import numpy as np
+    from mathutils import Matrix
+
+    from . import hardsurf as H
+    x = np.asarray(piece.axis, np.float64)
+    z = np.array((0.0, 0.0, 1.0))
+    y = np.cross(z, x)
+    R = np.stack([x, y, z], 1)                       # columns: the object's axes in the world
+    me = bpy.data.meshes.new(piece.name)
+    for m in body.data.materials:
+        me.materials.append(m)
+    ob = bpy.data.objects.new(piece.name, me)
+    (body.users_collection[0] if body.users_collection else bpy.context.scene.collection).objects.link(ob)
+    M = np.eye(4)
+    M[:3, :3], M[:3, 3] = R, piece.pivot
+    ob.matrix_world = Matrix(M.tolist())
+    res = piece.result
+    res.V = (res.V - piece.pivot) @ R                # world = R local + pivot
+    H.write_mesh(me, res)
+    ob[C.ROLE_PROP] = "low"
+    ob[C.PART_PROP] = C.safe_name(piece.name)
+    ob["forge_high_part"] = body.get(C.PART_PROP)
+    for k in ("forge_kind", "forge_asymmetry"):
+        if k in body:
+            ob[k] = body[k]
+    ob["forge_symmetry_x"] = False
+    ob["forge_wheel_radius"] = float(piece.wheel.R * piece.scale)
+    return ob
+
+
+def _run_vehicle(args: dict):
+    """Generator: a vehicle's Step 4 (design 6.1, HS2): the whole car made again from its skin by
+    vehicle.car_steps, one closed body and each wheel its own piece. The body (with the inside,
+    when the player gets in) goes into the body part's new mesh (the largest when no part is the
+    body); the other parts' new meshes go (their faces are in the body now: the body and the
+    wheels name them in JOINED_PROP, so Steps 5 to 7 and the export never meet an empty mesh, and
+    the bake reads every original); each wheel becomes an object of its own. A refused run
+    writes nothing: every new mesh stays a copy of its original, and the rows say why.
+    Returns the report: per part as the other methods (the joined parts listed in
+    'hardsurface'.'joined'), plus 'hardsurface' (the rows)."""
+    import numpy as np
+
+    from . import density as _dens
+    from . import hardsurf as H
+    from . import rescue
+    from . import vehicle as VH
+    lows = sorted(C.meshes_with_role("low"), key=lambda o: o.name)
+    total = int(args["target_tris"])
+    befores = {o.name: C.tri_count(o) for o in lows}
+    gen = VH.car_steps(_sources(lows), total, gets_in=bool(args.get("gets_in")))
+    try:
+        while True:
+            try:
+                STATUS["text"] = next(gen)
+            except StopIteration as stop:
+                car = stop.value
+                break
+            yield 0.01
+    finally:
+        gen.close()          # (Stop: the work ends at its next look; nothing was changed yet)
+    report: dict = {}
+    wrote = []
+    joined = []
+    if car.refused is None and lows:
+        STATUS["text"] = "Vehicle: writing the new meshes"
+        bodies = [o for o in lows if o.get("forge_kind") == "body"] or lows
+        body = max(bodies, key=lambda o: (befores[o.name], o.name))
+        keep = [p for p in car.pieces if p.wheel is None]
+        res = H._assemble([p.result for p in keep]) if len(keep) > 1 else keep[0].result
+        inv = np.linalg.inv(np.array(body.matrix_world, np.float64))
+        res.V = res.V @ inv[:3, :3].T + inv[:3, 3]
+        H.write_mesh(body.data, res)
+        joined = [o.get(C.PART_PROP) for o in lows if o is not body]
+        for o in [o for o in lows if o is not body]:
+            _remove_object(o)                      # (its faces are in the body's new mesh)
+        lows = [body]
+        if joined:
+            body[C.JOINED_PROP] = "\n".join(joined)
+        for p in car.pieces:
+            if p.wheel is not None:
+                p.scale = car.frame.s
+                wrote.append(_wheel_object(body, p))
+                if joined:
+                    wrote[-1][C.JOINED_PROP] = "\n".join(joined)
+    for obj in lows + wrote:
+        _keep_low_data(obj)
+        _dens.write_fit_src(obj.data, _dens.FIT_WHOLE)
+        d = rescue.mesh_defects(obj.data)
+        part = obj.get(C.PART_PROP)
+        method = "vehicle" if car.refused is None else "vehicle (not rebuilt)"
+        report[part] = {"budget": int(total if obj is lows[0] else 0), "tris_before": befores.get(obj.name, 0),
+                        "tris_after": C.tri_count(obj), "method": method, "open_edges": int(d[0]),
+                        "bad_edges": int(d[1]), "loose": int(d[2]), "low_fp": _dens.low_fp(obj.data),
+                        "fit_target": {"mirror": "", "x0": 0.0, "side": "none"}}
+    pieces = [{"name": p.name, "kind": p.kind, "share": p.share, "tris": p.checks.get("tris", 0),
+               "pivot": None if p.pivot is None else [round(float(v), 6) for v in p.pivot],
+               "axis": None if p.axis is None else [float(v) for v in p.axis]} for p in car.pieces]
+    hs = {"rows": car.rows(), "vehicle": True, "pieces": pieces, "wheels": car.wheels_found,
+          "holes": car.holes, "loose": car.loose, "sheets": car.sheets, "inside_faces": car.inside_faces,
+          "tris": car.tris, "budget": car.budget, "gets_in": car.gets_in, "gates": car.gates,
+          "times": car.times, "peak_mb": car.peak, "refused": list(car.refused) if car.refused else None,
+          "rung": car.rung, "tried": car.tried, "joined": joined}
     return {"parts": report, "total_tris": sum(r["tris_after"] for r in report.values()), "hardsurface": hs}
 
 

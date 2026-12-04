@@ -154,7 +154,8 @@ def test_cut_follows_a_line_not_the_faces():
 def test_the_work_comes_back_often_and_stops_when_closed(monkeypatch):
     """A step that runs for seconds without a word (as a big body's collapse does): the
     generator still comes back every fraction of a second, so Blender gets its turn between;
-    closing it (the panel's Stop) in that step ends the work."""
+    closing it (the panel's Stop) in that step hands the panel back within STOP_WAIT, and the
+    work ends soon after (ending() says so until then)."""
     co, tris = _toy()
     real = H.seen_faces
     monkeypatch.setattr(H, "seen_faces", lambda *a, **k: (time.sleep(3.0), real(*a, **k))[1])
@@ -167,12 +168,18 @@ def test_the_work_comes_back_often_and_stops_when_closed(monkeypatch):
         last = now
     gen.close()
     assert max(gaps) < 1.5, max(gaps)
+    while H.ending():
+        time.sleep(0.05)
     gen = H.model_steps([(co, tris, None)], 6000)
     while "looking from every side" not in next(gen):
         pass
     t = time.time()
     gen.close()                                        # (the panel's Stop, in the long step)
-    assert time.time() - t < 10.0
+    took = time.time() - t
+    assert took < H.STOP_WAIT + 0.5, took
+    while H.ending() and time.time() - t < 30.0:       # (the step's 3 s, then its next look)
+        time.sleep(0.05)
+    assert not H.ending()
     assert not any(th.name == "forge-hardsurf" and th.is_alive() for th in threading.enumerate())
 
 
@@ -190,8 +197,9 @@ def test_rows_count_light_pieces_apart():
 
 def test_kept_as_it_was_gets_nothing_new(addon, monkeypatch):
     """Every rung refused on every piece: the new mesh is the source faces with no sharp edge,
-    no seam and no custom normals; the rows say what was still done; the Step 4 box shows the
-    report's rows only (no 'rebuilt' plan row, the mirror row once)."""
+    no seam and no custom normals; the rows say what was still done; the Step 4 rows show the
+    mirror row once. (Step 4 for a vehicle now takes the vehicle path, so the hard-surface
+    method is run here directly, as an optional rung.)"""
     monkeypatch.setattr(H, "r1", _boom)
     monkeypatch.setattr(H, "r2", _boom)
     monkeypatch.setattr(H, "r3", _boom)
@@ -203,15 +211,19 @@ def test_kept_as_it_was_gets_nothing_new(addon, monkeypatch):
             g["ok"], g["why"] = False, ["forced failure"]
         return g
     monkeypatch.setattr(H, "check", no_r0)
+    from forge_bpy import retopo
     L = importlib.import_module("forge_send.stages_late")
     S = importlib.import_module("forge_send.steps")
     car, st = _vehicle_scene()
-    from test_stage_late import _Layout
-    lay = _Layout()
-    L._draw_retopo(lay, st)                            # before a run: the plan
-    assert "Hard surface: rebuilds along panel lines" in lay.labels
-    assert bpy.ops.forge.step(action="retopo_run") == {"FINISHED"}, st.error
-    rep = json.loads(st.retopo_rep)
+    S.prepare_retopo(None, mirror=False)
+    gen = retopo.run({"method": "hardsurface", "target_tris": int(st.budget), "gets_in": False,
+                      "min_tris_per_part": S.MIN_TRIS_PER_PART})
+    while True:
+        try:
+            next(gen)
+        except StopIteration as stop:
+            rep = stop.value
+            break
     me = S.lows()[0].data
     sharp, seam = np.empty(len(me.edges), bool), np.empty(len(me.edges), bool)
     me.edges.foreach_get("use_edge_sharp", sharp)
@@ -223,9 +235,6 @@ def test_kept_as_it_was_gets_nothing_new(addon, monkeypatch):
     i = rows.index("the body: kept as it was")
     assert rows[i + 2] == "  (done: unseen faces removed)", rows[i:i + 3]
     assert all(len(t) <= 44 for t in rows)
-    lay = _Layout()
-    L._draw_retopo(lay, st)                            # after: the report's rows
-    assert "Hard surface: rebuilds along panel lines" not in lay.labels
-    assert "Hard surface: rebuilt along panel lines" not in lay.labels
-    assert lay.labels.count("Both sides kept (no mirror)") == 1, lay.labels
-    assert all(len(t) <= 44 for t in lay.labels), lay.labels
+    shown = [t for _icon, t in L._retopo_rows(json.loads(json.dumps(rep)))]
+    assert shown.count("Both sides kept (no mirror)") == 1, shown
+    assert all(len(t) <= 44 for t in shown), shown

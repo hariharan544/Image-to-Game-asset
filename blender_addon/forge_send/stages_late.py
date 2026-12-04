@@ -50,12 +50,34 @@ def _start_step(st, stage: str) -> None:
 _JOB: dict = {}     # the running job lives in memory only: never saved in the .blend
 
 
+ENDING_JOB = "ending the stopped run"
+
+
+def _worker_ending() -> bool:
+    """A stopped run whose worker is still ending (a long step on a big model): the panel stays
+    busy until it has ended, so no new step starts next to it."""
+    try:
+        return bool(S._mod("hardsurf").ending())
+    except Exception:                                     # noqa: BLE001
+        return False
+
+
 def job_running() -> bool:
-    return "on_done" in _JOB
+    return "on_done" in _JOB or _worker_ending()
 
 
 def job_label() -> str:
-    return _JOB.get("label", "") if job_running() else ""
+    if "on_done" in _JOB:
+        return _JOB.get("label", "")
+    return ENDING_JOB if _worker_ending() else ""
+
+
+def _redraw_when_ended():
+    """(Timer) the panel drawn again once a stopped run's worker has ended."""
+    if _worker_ending():
+        return 0.25
+    _redraw()
+    return None
 
 
 def _snapshot(st) -> tuple:
@@ -299,7 +321,7 @@ class FORGE_OT_step(bpy.types.Operator):
             _save_rep(st, "retopo_rep", rep)
             _fix_bases()
             st.retopo = "review"
-        run(st, "retopology (hard surface)" if hard else "retopology (Quad Remesher)" if qr else "retopology",
+        run(st, "retopology (vehicle)" if hard else "retopology (Quad Remesher)" if qr else "retopology",
             lambda: S.run_retopo(st.budget, qr, st.detail, st.symmetry, kind=st.asset_kind,
                                  gets_in=st.gets_in), done)
 
@@ -779,6 +801,8 @@ HS_ICONS = {"ok": GOOD, "warn": WARN, "bad": BAD}
 def _hardsurf_rows(rep):
     """A vehicle's Step 4 (hard surface): the model's rows, then any part left not clean."""
     out = [(HS_ICONS.get(lv, "BLANK1"), text) for lv, text in rep["hardsurface"].get("rows", [])]
+    for part in rep["hardsurface"].get("joined", []):
+        out += _row("BLANK1", f"{S.part_words(part)}: joined into the body")
     for part, r in rep.get("parts", {}).items():
         r = fix_ui.shown(r)
         if r.get("bad_edges") or r.get("loose"):
@@ -1464,8 +1488,8 @@ def _draw_retopo(col, st):
     if st.asset_kind == "vehicle":                # hard surface: no detail map, no mirror
         c = col.column(align=True)
         if not (st.retopo == "review" and json.loads(st.retopo_rep or "{}").get("hardsurface")):
-            c.label(text="Hard surface: rebuilds along panel lines")      # (the plan: after a run
-            c.label(text="Both sides kept (no mirror)")                   # its own rows say it)
+            c.label(text="Clean skin, each wheel its own piece")       # (the plan: after a run
+            c.label(text="Both sides kept (no mirror)")                # its own rows say it)
         c.label(text="Player gets in: " + ("yes" if st.gets_in else "no"))
         _draw_retopo_run(col, st)
         return
@@ -1837,6 +1861,8 @@ class FORGE_OT_stop_job(bpy.types.Operator):
             st.retopo = "todo"
             st.retopo_rep = "{}"
         st.error = "Stopped. Run the step again when ready (you can change the settings first)."
+        if _worker_ending() and not bpy.app.background:
+            bpy.app.timers.register(_redraw_when_ended, first_interval=0.25)
         _redraw()
         return {"FINISHED"}
 
