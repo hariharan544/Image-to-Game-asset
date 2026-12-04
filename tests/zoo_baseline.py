@@ -730,11 +730,13 @@ def execute(me, ids, side, ledger=None, as_run: bool = False) -> dict:
 def _taken_off(m2, full, ids, rep, side, mirror, blocked) -> tuple:
     """The run's mirror under the rule that every one-sided part comes off first (retopo.
     _qr_one_try): not mirrored only when the plan found the body itself not symmetric
-    (forge_mirror_blocked) or a part can be cut out of neither half; else each part to rebuild
-    (the plan's forge_rebuild, and a planned cut that was refused unless it is its own mirror
-    image) is cut out of the body, every root's lid on the kept half patched into the surface,
-    and the body mirrored. The rebuilt parts are stood for by the original parts themselves
-    (rescue.extract with the run's plugs). (mirror, why, note, kept, [(k, mesh)])."""
+    (forge_mirror_blocked); else each part to rebuild (the plan's forge_rebuild, and a planned
+    cut that was refused unless it is its own mirror image) is cut out of the body, every
+    root's lid on the kept half patched into the surface, and the body mirrored from the side
+    asked. A part that cannot be cut out before the mirror stays in the body through it: on
+    the kept half it and the mirror's copy are cleared after it (retopo._mark_uncut, as the
+    run does on the remeshed body). The rebuilt parts are stood for by the original parts
+    themselves (rescue.extract with the run's plugs). (mirror, why, note, kept, [(k, mesh)])."""
     import numpy as np
     from forge_bpy import density, rescue, retopo
     kept = side
@@ -754,6 +756,7 @@ def _taken_off(m2, full, ids, rep, side, mirror, blocked) -> tuple:
     if rb is not None:
         rebuild += [(int(k), rb == k) for k in sorted(int(x) for x in np.unique(rb) if x > 0)]
     note = ""
+    uncut: dict = {}
     if rebuild:
         src_ix = rescue._read_int(m2, "forge_src_index") - 1
         on = src_ix >= 0
@@ -762,33 +765,28 @@ def _taken_off(m2, full, ids, rep, side, mirror, blocked) -> tuple:
             m = np.zeros(len(m2.vertices), bool)
             m[on] = region[src_ix[on]]
             masks[k] = m
-        before = m2.copy()
         out_rep: list = []
         rescue.cut_out(m2, masks, out_rep)
         co_f = np.array([v.co[:] for v in full.vertices])
         cell = 2.0 * retopo._median_edge(full)
-        stuck = {s: [k for k, _w in out_rep for kk, r in rebuild
-                     if kk == k and retopo._reaches(co_f, r, 1.0 if s == "left" else -1.0, cell)]
-                 for s in retopo.SIDES}
-        if stuck[kept]:
-            if not stuck[retopo.OTHER[kept]]:
-                kept = retopo.OTHER[kept]
-                note = f"mirrored from {kept}: a part could not be cut out"
-            else:
-                m2.clear_geometry()
-                bm = __import__("bmesh").new()
-                bm.from_mesh(before)
-                bm.to_mesh(m2)
-                bm.free()
-                bpy_remove(before)
-                if "forge_src_index" in m2.attributes:
-                    m2.attributes.remove(m2.attributes["forge_src_index"])
-                return False, "not mirrored: a part could not be cut out of the body", "", kept, []
-        bpy_remove(before)
+        refused = {int(k) for k, _w in out_rep}
+        sign = 1.0 if kept == "left" else -1.0
+        uncut = {k: r for k, r in rebuild if int(k) in refused and retopo._reaches(co_f, r, sign, cell)}
+        if uncut:
+            note = "a part taken off after the mirror (no cut before it)"
     rescue.patch_lids(m2, kept)
     if "forge_src_index" in m2.attributes:
         m2.attributes.remove(m2.attributes["forge_src_index"])
     density.symmetrize(m2, kept)
+    if uncut:
+        # (the run clears them on the remeshed body, still mirrored; here on the mirrored body)
+        retopo._mark_uncut(m2, full, uncut)
+        clear = np.zeros(len(m2.vertices), bool)
+        for k in uncut:
+            clear |= retopo._uncut_marks(m2, k)
+            m2.attributes.remove(m2.attributes[f"{retopo.UNCUT}{int(k)}"])
+        if clear.any() and rescue.cut_out(m2, {1: clear}, []):
+            rescue.patch_lids(m2)
     t_cap = rescue._tree_of(m2)
     made = [(int(k), rescue.extract(full, region, grow_rings=retopo.REBUILD_RINGS, name=f"zoo_rebuild_{k}",
                                     inward=True, into=t_cap), None) for k, region in rebuild]
