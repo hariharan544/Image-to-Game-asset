@@ -25,7 +25,7 @@ stages, each checked before it is kept:
 Every stage is checked before it is kept: a closed surface with no edge of three faces, the
 outline from 8 views within OUTLINE_PX pixels (p99) of the original's, the surface within
 SURFACE target edges (p99), no corner under SLIVER_DEG, at most THIN_SHARE_MAX of the triangles
-with one under GUARD_DEG, the triangles within BUDGET_TOL of the budget. A stage that fails says
+on curves with one under GUARD_DEG, the triangles within BUDGET_TOL of the budget. A stage that fails says
 what and where in plain words, and nothing of the run is written: the mesh stays as it was.
 
 Panel lines, grille, badges and lights come back in the detail and colour bakes (Steps 6 and 7)
@@ -44,8 +44,8 @@ import time
 import numpy as np
 
 from . import hardsurf as H
-from .hardsurf import (EQ_TRI, GUARD_DEG, OUTLINE_PX, PIXELS, SLIVER_DEG, SURFACE, Frame, Result, Topo,
-                       Stopped, _compact, _cross_area, _on_main, _tick, corner_angles)
+from .hardsurf import (EQ_TRI, FLAT_DEG, GUARD_DEG, OUTLINE_PX, PIXELS, SHARP_DEG, SLIVER_DEG, SURFACE, Frame,
+                       Result, Topo, Stopped, _compact, _cross_area, _on_main, _tick, corner_angles)
 
 __all__ = ["Car", "Stopped", "car_steps", "rebuild_car", "find_wheels", "mend"]
 
@@ -56,6 +56,9 @@ LOST = 2.0             # a source face further than this many voxels off the fir
 SHEET_VOXELS = 1.0     # ... lost outside it (an open sheet): made again this many voxels thick each side
 CLOSE = 0.25           # grooves narrower than twice this many target edges are closed (P2.8: slivers)
 CHIP_PX = 2.0          # a loose bit under this many outline pixels across is dropped
+CAP_SHARE = 0.5        # an open border is a hole (capped for the grid) when a cap over it is smaller
+                       # than this share of its shell's area; a larger one is an open sheet's edge
+                       # (half a sphere, a dish, is a sheet: its cap is half its area)
 CONTACT = 0.01         # a tyre stands within this share of the model size of the ground
 ROUND = 0.02           # a wheel's tread lies within this share of its radius of a circle (rms) ...
 ROUND_ARC = 120.0      # ... over this many degrees of its lower arc
@@ -66,11 +69,13 @@ WHEEL_SIDES = 64       # the cut is a round of this many sides
 SEED_X = 4.0           # a piece is first collapsed by Blender to this many times its share
 MEND = 0.5 * SURFACE   # a mend moves the surface at most this many target edges (half the gate)
 FOLD_DEG = 60.0        # a mend turning a face more than this folds the surface
-THIN_SHARE_MAX = 0.01  # at most this share of the triangles with a corner under GUARD_DEG (P14.4)
+THIN_SHARE_MAX = 0.01  # at most this share of the triangles on curves with a corner under GUARD_DEG
+                       # (P14.4: 15 degrees on curves, where normals vary; 8 everywhere)
 BUDGET_TOL = 0.10      # the whole model's triangles within this share of the budget
 INSIDE_SCALE = 2.0     # what is never seen gets at least this many times the target edge
-OUTLINE_MAX = 2.0      # largest outline difference, pixels: one voxel of the skin plus one pixel of
-                       # the reduction (the p99 gate is OUTLINE_PX)
+OUTLINE_MAX = 2.0      # the clean skin's largest outline difference, pixels: its voxel and one pixel
+                       # of rounding (the p99 gate is OUTLINE_PX). The reduced model's may be larger
+                       # by what the surface gate lets the surface move: SURFACE target edges
 SEEN_DIRS = 64         # directions the model is looked at from, for the budget shares
 NAMES = ("body", "inside")
 
@@ -121,8 +126,9 @@ class _Mesh:
         return out
 
 
-def _try_collapse(M: _Mesh, u: int, v: int, move: float, cosf: float, eps: float):
-    """Half-edge collapse u -> v (no point moves): (new local min corner, changes) or None."""
+def _try_collapse(M: _Mesh, u: int, v: int, move: float, cosf: float, eps: float, mid: bool = False):
+    """Half-edge collapse u -> v (no point moves) or, with `mid`, both into the middle of the edge
+    (a short edge between two turns of the surface): (new local min corner, changes) or None."""
     Fu = M.faces(u)
     both = [f for f in Fu if v in M.F[f].tolist()]
     if len(both) != 2:
@@ -142,22 +148,29 @@ def _try_collapse(M: _Mesh, u: int, v: int, move: float, cosf: float, eps: float
     if any(c != 2 for c in cnt.values()):
         return None
     keep = [f for f in Fu if f not in both]
+    if mid:
+        keep += [f for f in M.faces(v) if f not in both]
     if not keep:
         return None
     Fo = M.F[keep]
     Fn = np.where(Fo == u, v, Fo)
-    Po, Pn = M.V[Fo], M.V[Fn]
+    pv = 0.5 * (M.V[u] + M.V[v]) if mid else M.V[v]
+    Po = M.V[Fo]
+    Pn = M.V[Fn]
+    Pn[Fn == v] = pv
     no, _ao = _normals(Po)
     nn, an = _normals(Pn)
     if (an <= eps).any() or ((nn * no).sum(1) < cosf).any():
         return None
-    if np.abs((nn * (M.V[u] - M.V[v])).sum(1)).max() > move:
+    # how far the surface moves: the old point off each new face it went into
+    gone = np.where((Fo == u).any(1), u, v)
+    if np.abs((nn * (M.V[gone] - pv)).sum(1)).max() > move:
         return None
-    old = min(_angles(M.V[M.F[Fu]]).min(), 180.0)
+    old = min(_angles(M.V[M.F[list(set(Fu) | (set(M.faces(v)) if mid else set()))]]).min(), 180.0)
     new = _angles(Pn).min()
     if new <= old + 1e-9:
         return None
-    return new, ("collapse", u, v, keep, Fn, both)
+    return new, ("collapse", u, v, keep, Fn, both, pv if mid else None)
 
 
 def _opposite(M: _Mesh, a: int, b: int):
@@ -232,10 +245,12 @@ def _try_flip(M: _Mesh, a: int, b: int, move: float, cosf: float, eps: float, sn
 
 def _apply(M: _Mesh, op) -> None:
     if op[0] == "collapse":
-        _k, u, v, keep, Fn, both = op
+        _k, u, v, keep, Fn, both, pv = op
         touched = set(M.F[keep].ravel().tolist()) | set(M.F[both].ravel().tolist())
         M.F[keep] = Fn
         M.F[both] = -1
+        if pv is not None:
+            M.V[v] = pv
     else:
         _k, f1, f2, new, c, pc, around = op
         touched = set(M.F[[f1, f2] + list(around)].ravel().tolist())
@@ -249,7 +264,7 @@ def mend(V, F, L: float, below: float = SLIVER_DEG, share: float = 0.0, rounds: 
     """Thin triangles mended in place (P2.8, P14.4): every triangle with a corner under `below`
     degrees (or, with `share`, until no more than that share of all triangles has one) gets
     the best of: a flip of one of its edges, a snap of its widest corner onto the edge across
-    (a thin cap lying along an edge), or a collapse of one of its edges into an end. Each
+    (a thin cap lying along an edge), or a collapse of one of its edges into an end or its middle. Each
     change must raise the smallest corner round it, turn no face more than FOLD_DEG and move
     the surface less than `move` (MEND target edges). A change that mends the triangle comes
     first, then one that keeps the triangle count (a flip or snap before a collapse), then the
@@ -289,14 +304,15 @@ def mend(V, F, L: float, below: float = SLIVER_DEG, share: float = 0.0, rounds: 
                 cands.append(("flip", a, b, False))
                 if ang[k] > 90.0:
                     cands.append(("flip", a, b, True))
-                cands.append(("collapse", a, b, None))
-                cands.append(("collapse", b, a, None))
+                cands.append(("collapse", a, b, False))
+                cands.append(("collapse", b, a, False))
+                cands.append(("collapse", a, b, True))
             for kind, a, b, snap in cands:
                 # every point the change would touch must be free this round
                 if kind == "collapse":
-                    if M.lock[list(M.ring(a) | {a})].any():
+                    if M.lock[list(M.ring(a) | {a} | (M.ring(b) if snap else set()))].any():
                         continue
-                    r = _try_collapse(M, a, b, move, cosf, eps)
+                    r = _try_collapse(M, a, b, move, cosf, eps, mid=snap)
                 else:
                     o = _opposite(M, a, b)
                     if o is None:
@@ -544,6 +560,61 @@ def _labelled_shells(F, n: int):
     return lab, np.unique(lab)
 
 
+def _caps(V, F):
+    """Caps over the holes of a skin: every open border that closes into a loop, capped by a fan
+    from its middle, when the cap is under CAP_SHARE of its shell's area (a larger one is an
+    open sheet's edge, left open). The caps only seal the distance grid (a hole wider than its
+    band would let the outside in); the bakes bring what was behind them back. Returns (middle
+    points, cap triangles indexing V then the middles, holes capped)."""
+    F = np.asarray(F, np.int64)
+    if not len(F):
+        return np.zeros((0, 3)), np.zeros((0, 3), np.int64), 0
+    d = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    n = len(V)
+    key = d[:, 0] * n + d[:, 1]
+    rev = d[:, 1] * n + d[:, 0]
+    open_ = d[~np.isin(key, rev)]
+    if not len(open_):
+        return np.zeros((0, 3)), np.zeros((0, 3), np.int64), 0
+    # the loops: from each point, its one open edge on (a point with two is left alone)
+    starts, cnt = np.unique(open_[:, 0], return_counts=True)
+    single = set(starts[cnt == 1].tolist())
+    nxt = {int(a): int(b) for a, b in open_.tolist() if a in single}
+    lab, _ids = _labelled_shells(F, n)
+    shell_of = np.full(n, -1, np.int64)
+    shell_of[F.ravel()] = np.repeat(lab, 3)
+    sarea = {}
+    _N, A = _cross_area(V, F)
+    for sl, a in zip(lab.tolist(), A.tolist()):
+        sarea[sl] = sarea.get(sl, 0.0) + a
+    seen = set()
+    mids, tris = [], []
+    for a0 in sorted(nxt):
+        if a0 in seen:
+            continue
+        loop = [a0]
+        seen.add(a0)
+        b = nxt.get(a0)
+        while b is not None and b != a0 and b not in seen:
+            loop.append(b)
+            seen.add(b)
+            b = nxt.get(b)
+        if b != a0 or len(loop) < 3:
+            continue                                   # (not a clean loop: left open)
+        c = V[loop].mean(0)
+        P = V[loop]
+        Q = np.roll(P, -1, 0)
+        cap = 0.5 * float(np.linalg.norm(np.cross(Q - c, P - c), axis=1).sum())
+        if cap >= CAP_SHARE * sarea.get(int(shell_of[a0]), 0.0):
+            continue
+        m = n + len(mids)
+        mids.append(c)
+        tris += [[q, p, m] for p, q in zip(loop, loop[1:] + loop[:1])]
+    if not mids:
+        return np.zeros((0, 3)), np.zeros((0, 3), np.int64), 0
+    return np.array(mids), np.array(tris, np.int64), len(mids)
+
+
 def _samples(V, F, step: float) -> np.ndarray:
     """Points over the triangles F no further than `step` apart: their corners and, on a
     triangle longer than `step`, a grid of points across it."""
@@ -570,7 +641,7 @@ def _clean_shells(V, F, h: float):
     for s in ids.tolist():
         m = lab == s
         P = V[np.unique(F[m])]
-        if float(np.linalg.norm(P.max(0) - P.min(0))) < CHIP_PX / PIXELS or _volume(V, F[m]) <= 0.0:
+        if float(np.linalg.norm(P.max(0) - P.min(0))) < CHIP_PX * h / VOXEL_PX or _volume(V, F[m]) <= 0.0:
             dropped += 1
             continue
         keep |= m
@@ -581,6 +652,20 @@ def _clean_shells(V, F, h: float):
 def _open_and_broken(V, F):
     T = Topo(F, len(V))
     return int((T.count == 1).sum()), int((T.count > 2).sum())
+
+
+def _curved(V, F) -> np.ndarray:
+    """Triangles on a curve: those with a neighbour turned from them by FLAT_DEG or more but
+    less than SHARP_DEG (across a hard edge the normals are split, on a flat they are one)."""
+    F = np.asarray(F, np.int64)
+    if not len(F):
+        return np.zeros(0, bool)
+    T = Topo(F, len(V))
+    N, _a = _cross_area(V, F)
+    f0, f1 = H._edge_faces(T, len(F))
+    d = np.degrees(np.arccos(np.clip((N[f0] * N[np.maximum(f1, 0)]).sum(1), -1.0, 1.0)))
+    bend = (f1 >= 0) & (d >= FLAT_DEG) & (d < SHARP_DEG)
+    return bend[T.fe].any(1)
 
 
 def _fit(text: str) -> str:
@@ -605,9 +690,10 @@ def _mask(P2, F, W: int, Hh: int) -> np.ndarray:
     return m
 
 
-def _views(V, F):
-    """The 8 views of the outline check fixed on the source: per view (u, w, origin, W, H, mask)."""
-    px = 1.0 / PIXELS
+def _views(V, F, pixels: int = PIXELS):
+    """The 8 views of the outline check fixed on the source, `pixels` across the model: per view
+    (u, w, origin, W, H, mask)."""
+    px = 1.0 / pixels
     out = []
     for d in H.VIEWS:
         _tick()
@@ -619,9 +705,9 @@ def _views(V, F):
     return out
 
 
-def _outline_vs(views, V, F) -> dict:
+def _outline_vs(views, V, F, pixels: int = PIXELS) -> dict:
     """p99 and largest pixel distance between the outline of V, F and the source's (views)."""
-    px = 1.0 / PIXELS
+    px = 1.0 / pixels
     dists = []
     for u, w, lo, W, Hh, ma in views:
         _tick()
@@ -630,7 +716,7 @@ def _outline_vs(views, V, F) -> dict:
         oa, ob = H._outline(ma), H._outline(mb)
         dists.append(np.concatenate([H._dist_to(ob)[oa], H._dist_to(oa)[ob]]))
     d = np.concatenate(dists) if dists else np.zeros(1)
-    return {"p99": float(np.percentile(d, 99)) if len(d) else 0.0, "max": int(d.max()) if len(d) else 0}
+    return {"p99": float(np.percentile(d, 99)) if len(d) else 0.0, "max": float(d.max()) if len(d) else 0.0}
 
 
 # ----------------------------------------------------------------------------- wheels
@@ -868,18 +954,19 @@ def _clock(C: Car, stage: str, t: float) -> None:
 
 # ----------------------------------------------------------------------------- the work
 
-def car_steps(sources, budget: int, *, gets_in: bool = False):
+def car_steps(sources, budget: int, *, gets_in: bool = False, pixels: int = PIXELS):
     """Generator: the vehicle Step 4 for a whole model. `sources` is a list of (world points,
     triangles, material per triangle or None), one per mesh; `budget` the triangles for all of
     them together; `gets_in` keeps the inside as its own piece. Yields progress text, often
     (the work runs on a thread of its own); returns a Car. Nothing is changed in Blender.
-    Closing it stops the work."""
-    return (yield from H._threaded(_car_work, sources, budget, gets_in=gets_in))
+    Closing it stops the work. `pixels`: the outline check's pixels across the model, which also
+    sets the clean skin's voxel (VOXEL_PX of them); fewer is coarser and faster (tests)."""
+    return (yield from H._threaded(_car_work, sources, budget, gets_in=gets_in, pixels=int(pixels)))
 
 
-def rebuild_car(sources, budget: int, *, gets_in: bool = False) -> Car:
+def rebuild_car(sources, budget: int, *, gets_in: bool = False, pixels: int = PIXELS) -> Car:
     """car_steps run to its end (tests, scripts)."""
-    gen = car_steps(sources, budget, gets_in=gets_in)
+    gen = car_steps(sources, budget, gets_in=gets_in, pixels=pixels)
     while True:
         try:
             next(gen)
@@ -887,7 +974,7 @@ def rebuild_car(sources, budget: int, *, gets_in: bool = False) -> Car:
             return stop.value
 
 
-def _car_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: None) -> Car:
+def _car_work(sources, budget: int, *, gets_in: bool = False, pixels: int = PIXELS, say=lambda _t: None) -> Car:
     C = Car()
     C.budget = int(budget)
     C.gets_in = bool(gets_in)
@@ -903,7 +990,7 @@ def _car_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: Non
     C.frame = fr
     U = fr.to(allco)
     del allco
-    h = VOXEL_PX / PIXELS
+    h = VOXEL_PX / pixels
 
     # ------------------------------------------------------------------------ 1. clean skin
     t = time.time()
@@ -917,19 +1004,19 @@ def _car_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: Non
         np.minimum.at(lo_s, lab, U[Fw[:, k]])
         np.maximum.at(hi_s, lab, U[Fw[:, k]])
     diag = np.linalg.norm(hi_s[ids] - lo_s[ids], axis=1)
-    chips = ids[diag < CHIP_PX / PIXELS]
+    chips = ids[diag < CHIP_PX / pixels]
     C.loose = int(len(chips))
     live = ~np.isin(lab, chips)
     Fs = Fw[live]
     del Fw, lab, lo_s, hi_s
-    T = Topo(Fs, len(U))
-    ov = T.E[T.count == 1]
-    C.holes = int(len(np.unique(H._components(len(U), ov[:, 0], ov[:, 1])[np.unique(ov)]))) if len(ov) else 0
-    del T, ov
+    mids, caps, C.holes = _caps(U, Fs)
+    Uc = np.concatenate([U, mids]) if len(mids) else U
+    Fc = np.concatenate([Fs, caps]) if len(caps) else Fs       # (what the grids are made of)
+    del mids, caps
     _tick()
     say("Vehicle: clean skin, first pass")
     tt = time.time()
-    Vk, Fk = _on_main(lambda: _sdf_main(U, Fs, h))
+    Vk, Fk = _on_main(lambda: _sdf_main(Uc, Fc, h))
     if not len(Fk):
         _clock(C, "skin", t)
         return C.refuse("Clean skin: no closed surface came out")
@@ -956,7 +1043,7 @@ def _car_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: Non
     if pts is not None:
         # the open sheets: balls SHEET_VOXELS round every point of them, joined to the skin
         say("Vehicle: clean skin, open sheets")
-        Vk, Fk = _on_main(lambda: _sdf_main(U, Fs, h, points=pts, radius=SHEET_VOXELS * h))
+        Vk, Fk = _on_main(lambda: _sdf_main(Uc, Fc, h, points=pts, radius=SHEET_VOXELS * h))
     if close >= 0.5 * h:
         # each shell grown by `close`, then shrunk back: grooves in it narrower than twice
         # that fill; two shells are never joined (a gap between parts shows in the outline)
@@ -983,13 +1070,13 @@ def _car_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: Non
         _clock(C, "skin", t)
         return C.refuse(f"Clean skin: not closed ({n_open} open, {n_bad} broken edges)")
     say("Vehicle: clean skin, checking the outline")
-    views = _views(U, Fs)
-    o = _outline_vs(views, Vk, Fk)
+    views = _views(U, Fs, pixels)
+    o = _outline_vs(views, Vk, Fk, pixels)
     C.gates["skin_outline_px"], C.gates["skin_outline_max_px"] = o["p99"], o["max"]
     C.times["skin_check"] = round(time.time() - tt, 2)
     if o["p99"] > OUTLINE_PX or o["max"] > OUTLINE_MAX:
         _clock(C, "skin", t)
-        return C.refuse(_fit(f"Clean skin: outline {o['p99']:.0f} px off (max {o['max']})"))
+        return C.refuse(_fit(f"Clean skin: outline {o['p99']:.0f} px off (max {o['max']:.0f})"))
     inside = None
     if C.gets_in and lost_in.any():
         say("Vehicle: the inside")
@@ -1074,16 +1161,18 @@ def _car_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: Non
         ang = corner_angles(r.V, r.tris)
         n_open, n_bad = _open_and_broken(r.V, r.tris)
         surf = H.surface_error(p.V, p.F, r.V, r.tris, p.L)
+        cur = _curved(r.V, r.tris)
         p.checks = {"tris": int(len(r.tris)), "under8": int((ang < SLIVER_DEG).sum()),
-                    "thin_share": float((ang.min(1) < GUARD_DEG).mean()) if len(ang) else 0.0,
+                    "curved": int(cur.sum()), "thin_curved": int(((ang.min(1) < GUARD_DEG) & cur).sum()),
                     "min_deg": float(ang.min()) if len(ang) else 180.0, "open": n_open, "broken": n_bad,
                     "surface": surf["p99"], "surface_max": surf["max"], "sharp": int(len(r.sharp))}
     C.tris = int(sum(p.checks["tris"] for p in pieces))
     whole = H._assemble([p.result for p in pieces])
-    o = _outline_vs(views, whole.V, whole.tris)
+    o = _outline_vs(views, whole.V, whole.tris, pixels)
     C.gates.update({"outline_px": o["p99"], "outline_max_px": o["max"],
                     "under8": int(sum(p.checks["under8"] for p in pieces)),
-                    "thin_share": float(sum(p.checks["thin_share"] * p.checks["tris"] for p in pieces) / max(C.tris, 1)),
+                    "thin_share": float(sum(p.checks["thin_curved"] for p in pieces)
+                                        / max(sum(p.checks["curved"] for p in pieces), 1)),
                     "surface": float(max(p.checks["surface"] for p in pieces)),
                     "open": int(sum(p.checks["open"] for p in pieces)),
                     "broken": int(sum(p.checks["broken"] for p in pieces))})
@@ -1096,19 +1185,22 @@ def _car_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: Non
             return C.refuse(_fit(f"Not closed: {k['open']} open, {k['broken']} broken edges"), p.name)
         if k["under8"]:
             return C.refuse(_fit(f"Slivers: {k['under8']} corners under 8 degrees"), p.name)
-        if k["thin_share"] > THIN_SHARE_MAX:
-            return C.refuse(_fit(f"Thin triangles: {100 * k['thin_share']:.1f}% under 15 degrees"), p.name)
+        if k["thin_curved"] > THIN_SHARE_MAX * k["curved"]:
+            share = 100.0 * k["thin_curved"] / max(k["curved"], 1)
+            return C.refuse(_fit(f"Thin on curves: {share:.1f}% under 15 degrees"), p.name)
         if k["surface"] > SURFACE:
             return C.refuse(_fit(f"Surface: {k['surface']:.2f} target edges off"), p.name)
-    if o["p99"] > OUTLINE_PX or o["max"] > OUTLINE_MAX:
-        return C.refuse(_fit(f"Outline: {o['p99']:.0f} px off from 8 views (max {o['max']})"))
+    omax = OUTLINE_MAX + SURFACE * min(p.L for p in pieces) * pixels
+    C.gates["outline_max_allowed_px"] = round(omax, 3)
+    if o["p99"] > OUTLINE_PX or o["max"] > omax:
+        return C.refuse(_fit(f"Outline: {o['p99']:.0f} px off from 8 views (max {o['max']:.0f})"))
     if abs(C.tris / C.budget - 1.0) > BUDGET_TOL:
         return C.refuse(_fit(f"Triangles: {C.tris:,} of {C.budget:,}"))
     _say_rows(C, ("", "Both sides kept (no mirror)"),
               ("ok", f"Triangles: {C.tris:,} of {C.budget:,}"),
               ("ok", "Outline: within 1 pixel from 8 views"),
               ("ok", "Slivers: none under 8 degrees"),
-              ("ok", f"Thin triangles: {100 * C.gates['thin_share']:.1f}% under 15 degrees"),
+              ("ok", f"Thin on curves: {100 * C.gates['thin_share']:.1f}% under 15 degrees"),
               ("ok", f"Surface: within {C.gates['surface']:.2f} of a target edge"),
               ("", "Hard edges (60 degrees+): sharp and seam"),
               ("", "Panel lines, lights: baked in Steps 6, 7"))
@@ -1271,7 +1363,8 @@ def split_long(V, F, longest: float, passes: int = 64):
 def _reduce(V, F, share: int):
     """A closed piece reduced to `share` triangles: Blender's collapse to SEED_X times it, thin
     triangles mended, Forge's guarded collapse to the share (no corner under SLIVER_DEG made),
-    mended again (under SLIVER_DEG, then down to THIN_SHARE_MAX under GUARD_DEG). When the mends
+    mended again (under SLIVER_DEG, then under GUARD_DEG moving the surface up to its gate, so the
+    few left lie where no change keeps the surface: along hard edges and narrow bends). When the mends
     took more than half the budget's tolerance, the guarded collapse runs once more aiming as
     much higher. Hard edges are found last. Returns (Result, target edge, mend counts)."""
     V, F = np.asarray(V, np.float64), np.asarray(F, np.int64)
@@ -1290,8 +1383,9 @@ def _reduce(V, F, share: int):
                                                 guard=SLIVER_DEG)
         V2, F2 = _compact(V1, Fc)
         V3, F3, m3 = mend(V2, F2, L)
-        V4, F4, m4 = mend(V3, F3, L, below=GUARD_DEG, share=THIN_SHARE_MAX)
-        return V4, F4, {"target": int(target), "guarded": int(len(Fc)), "rounds": int(rounds), "mend8": m3, "mend15": m4}
+        V4, F4, m4 = mend(V3, F3, L, below=GUARD_DEG, move=SURFACE * L)
+        return V4, F4, {"target": int(target), "guarded": int(len(Fc)), "rounds": int(rounds),
+                        "mend8": m3, "mend15": m4}
 
     V4, F4, mm = down(min(share, len(F1)))
     if len(F4) < share * (1.0 - 0.5 * BUDGET_TOL) and len(F1) > share:
