@@ -788,14 +788,15 @@ def test_the_plan_never_cuts_the_hand_with_the_sword(name, opts):
         bpy.ops.wm.read_homefile(use_empty=True)
 
 
-@pytest.mark.parametrize("name, mirrored", [("humanoid_raised_arm", True), ("tentacles", False)])
-def test_a_limb_in_another_pose_is_a_pair_a_fused_one_is_kept(name, mirrored):
+@pytest.mark.parametrize("name, words", [("humanoid_raised_arm", "a pose differs"),
+                                         ("tentacles", "a shape differs")])
+def test_a_limb_in_another_pose_or_shape_is_the_body_itself(name, words):
     """The cut and the mirror are two decisions. The raised arm's one-sided region holds its
-    shoulder: never cut ('it takes part of the body itself'), but joined in one place with a
-    twin, it is a pair in another pose and the chosen side wins (the body is mirrored). Two
-    tentacles fused into one on one side reach the ground and have twins too, but are joined
-    in two places: their shape differs, not only their pose, so they are kept and the body is
-    not mirrored - for that reason, whatever order the verdict reads its reasons in."""
+    shoulder: never cut ('it takes part of the body itself'). Two tentacles fused into one on
+    one side reach the ground: never cut either. Neither is a part the mirror can take off:
+    it is the body itself that is not symmetric (another pose, another shape), the one reason
+    the body is not mirrored - said for the body, from either side, and the twin rows no
+    longer say a side is used."""
     pytest.importorskip("bpy")
     import bpy
     import zoo_baseline as ZB
@@ -805,10 +806,10 @@ def test_a_limb_in_another_pose_is_a_pair_a_fused_one_is_kept(name, mirrored):
         for side in ("left", "right"):
             S.plan_parts(recompute=True, side=side)
             plan = dict(ob["forge_plan"])
-            blocked = ob.data.get("forge_mirror_blocked")
-            assert (not blocked) == mirrored, (side, plan)
-            if not mirrored:
-                assert any("joined to the body in 2 places" in str(w) for w in plan.values()), plan
+            blocked = str(ob.data.get("forge_mirror_blocked") or "")
+            assert blocked.startswith("not symmetric") and words in blocked, (side, blocked, plan)
+            assert plan["the body"].startswith(f"NOT mirrored, {words}"), plan
+            assert not any("chosen side is used" in str(w) for w in plan.values()), plan
     finally:
         bpy.ops.wm.read_homefile(use_empty=True)
 
@@ -874,8 +875,9 @@ def test_the_plan_never_cuts_a_sword_that_passes_through_the_fist():
     """The zoo's sword with its grip running on through the fist to a pommel, pointing
     forward: the finders grow the blade side alone, one ring at the fist. Its axis comes out
     again past the fist as the grip and pommel: 'it passes through the hand' - the blade is not
-    cut off with the grip left in the hand, and since mirroring would copy or delete the sword,
-    the body is not mirrored (the held-prop work takes it out whole, through the hand)."""
+    cut off with the grip left in the hand. The mirror still goes on: the sword is neither
+    copied nor lost, it is rebuilt from the original after the mirror (nearly all of it in the
+    rebuild map), from either side."""
     pytest.importorskip("bpy")
     import bpy
     import bodies_zoo as Z
@@ -891,7 +893,9 @@ def test_the_plan_never_cuts_a_sword_that_passes_through_the_fist():
             S.plan_parts(recompute=True, side=side)
             ids = density.read_split(me)
             assert ids is None or not (ids[sword] > 0).any(), (side, dict(ob["forge_plan"]))
-            assert me.get("forge_mirror_blocked"), (side, dict(ob["forge_plan"]))
+            assert not me.get("forge_mirror_blocked"), (side, dict(ob["forge_plan"]))
+            rb = density.read_rebuild(me)
+            assert rb is not None and (rb[sword] > 0).mean() >= 0.95, (side, dict(ob["forge_plan"]))
     finally:
         bpy.ops.wm.read_homefile(use_empty=True)
 

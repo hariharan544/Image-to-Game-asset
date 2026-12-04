@@ -96,7 +96,8 @@ def extract(src_me, region: np.ndarray, grow_rings: int = 2, name: str = "forge_
     sets the planned plug (see _plug; tried in turn by _hide_plugs). inward: the rescue's plugs
     (each open root extruded inward) also with no grown rings (a part with no clean cut, rebuilt
     after the mirror: the skin under it is whole, nothing to overlap), each along its ring's
-    axis to under the skin of `into` (a BVH tree of the body), when given."""
+    axis to under the skin of `into` (a BVH tree of the body), when given, and only as deep as
+    every point of it stays inside that body (a plug never shows)."""
     from mathutils import Vector
     grown = _dilate(region, src_me, grow_rings) if grow_rings else region
     bm = bmesh.new()
@@ -156,10 +157,33 @@ def extract(src_me, region: np.ndarray, grow_rings: int = 2, name: str = "forge_
                 # goes on along it as deep under the body's skin (`into`) as it would under a cut
                 out, radius, _w = _ring_axis(bm, edges, root)
                 if into is not None:
+                    # (only a root standing off the skin goes down to it: a ray that meets the
+                    # skin from inside - the face it hits looks the way the ray goes - started
+                    # under the skin already, and what it met is the body's far wall: measured,
+                    # a shoulder pad's plug ran down to the crotch, a tail's through the thigh)
                     hit = into.ray_cast(root, -out, 8.0 * radius)
-                    below = float(hit[3]) / radius if hit[0] is not None else 0.0
+                    below = float(hit[3]) / radius if hit[0] is not None and hit[1].dot(-out) < 0.0 else 0.0
             # plug: two rings going into the body, narrowing, then closed
-            for depth, shrink in ((below + 0.6, 0.85), (below + 1.2, 0.6)):
+            steps = ((0.6, 0.85), (1.2, 0.6))
+            keep = 1.0
+            if into is not None:
+                # only as deep as it stays hidden: every point of it inside the body, else half
+                # as deep, a quarter, else no plug (the root closed where it is). Measured: a
+                # root as wide as the limb under it (a shield on a forearm, a pad on a shoulder,
+                # a cape on the legs) put its plug out through the limb's far side
+                def _plug_at(f):
+                    pts = []
+                    for v in ring:
+                        rel = v.co - root
+                        rel -= out * rel.dot(out)
+                        s = 1.0
+                        for d, sh in steps:
+                            s *= sh
+                            pts.append(root - out * (radius * (below + d * f)) + rel * s)
+                    return pts
+                keep = next((f for f in (1.0, 0.5, 0.25)
+                             if all(_parity_inside(into, p, 1e-5 * radius) for p in _plug_at(f))), 0.0)
+            for depth, shrink in (((below + d * keep, s) for d, s in steps) if keep > 0.0 else ()):
                 res = _extrude_edges(bm, edges)
                 new_v = [g for g in res["geom"] if isinstance(g, bmesh.types.BMVert)]
                 for v in new_v:
@@ -637,15 +661,20 @@ def clean_seam(me, piece_obj) -> None:
     me.update()
 
 
-def same_spot_tolerance(me) -> float:
-    """Two points closer than this are the same point - for us and for UVgami, which puts its
-    UVs back by matching positions (its tolerance: 2e-6 of the largest coordinate, at least
-    1e-5); ours is a little wider so nothing it would find ambiguous survives."""
+UVGAMI_FLOOR = 1.5e-5        # UVgami's own same-spot tolerance is never under 1e-5 (absolute): ours a little wider
+
+
+def same_spot_tolerance(me, floor: float = 0.0) -> float:
+    """Two points closer than this are the same point: 1.5e-5 of the largest coordinate, so the
+    same points are welded at any scale (a model 100 times smaller, the same mesh). UVgami puts
+    its UVs back by matching positions (its tolerance: 2e-6 of the largest coordinate, at least
+    1e-5 absolute): Step 5 asks for its floor (UVGAMI_FLOOR) before UVgami runs, which only a
+    model under about 0.7 of a unit across ever needs."""
     if not len(me.vertices):
-        return 1e-5
+        return max(1e-5, floor)
     co = np.empty(len(me.vertices) * 3, np.float32)
     me.vertices.foreach_get("co", co)
-    return max(float(np.abs(co).max()) * 3e-6, 1.5e-5)
+    return max(float(np.abs(co).max()) * 1.5e-5, floor, 1e-30)
 
 
 def doubled_points(me, tol: float | None = None) -> np.ndarray:
@@ -795,7 +824,7 @@ def _rebuild_defects(bm, rings: int) -> None:
     _fill_openings(bm)
 
 
-def tidy(me, max_hole: int = 64) -> dict:
+def tidy(me, max_hole: int = 64, floor: float = 0.0) -> dict:
     """The clean-mesh gate. Small faults a remesh or a join can leave: points on the same spot
     (welded), faces lying on each other (the smaller dropped), zero-area faces, stray points
     and wire edges, small holes (filled). What is left is rebuilt locally, one ring wider
@@ -806,7 +835,7 @@ def tidy(me, max_hole: int = 64) -> dict:
     if not bm.verts:
         bm.free()
         return out
-    tol = same_spot_tolerance(me)
+    tol = same_spot_tolerance(me, floor)
     n0 = len(bm.verts)
     bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=tol)
     out["welded"] = n0 - len(bm.verts)
@@ -1282,6 +1311,7 @@ def attach(target, piece_obj) -> None:
 # ------------------------------------------------------------------ one skin at a cut root
 
 OPEN_LAYER = "forge_open"
+SIDE_LAYER = "forge_weld_side"  # which mesh a face came from in a weld: 2 the body, 1 the part
 JOINT_ROOM = 1                 # rings of faces each side gives up so the bridge has room
 JOINT_CUTS = 1                 # rings put back across the bridge (tried first; then none)
 # the joints tried in turn: (rings put back, the middle ring seated on the fold)
@@ -1693,7 +1723,7 @@ def _seat_on_fold(mids, rim_b, rim_p, t_full) -> int:
 def _joint_faults(bm, band: set, t_full, before: int, rad: float = 0.0):
     """Why the welded joint is not acceptable, or None: it added open or broken edges, a
     joint face has a needle corner, faces the other way than the original surface, crosses
-    another face, or stands off the original farther than the faces around it do."""
+    another face, or stands off the original farther than the body's faces round it do."""
     import math
     from mathutils.bvhtree import BVHTree
     bm.normal_update()
@@ -1730,10 +1760,15 @@ def _joint_faults(bm, band: set, t_full, before: int, rad: float = 0.0):
         # it follows the original as closely as the remeshed faces around the joint do (their
         # own chord error, half as much again; at least JOINT_FIT of the part's radius): nearly
         # every joint face (19 in 20) within that, and none farther than twice that
+        # (read on the body's side: the joint is body skin - the body gives up its rings for
+        # it - so it stands off no farther than the body's skin there does; a coarse part, a
+        # thin tail at a low count chording its own flare, never excuses a joint chording
+        # across the fold where it meets the body)
         def off(f) -> float:
             hit = t_full.find_nearest(f.calc_center_median())
             return hit[3] if hit[0] is not None else 0.0
-        around = [off(f) for f in ring]
+        sl = bm.faces.layers.int.get(SIDE_LAYER)
+        around = [off(f) for f in ring if sl is None or f[sl] == 2] or [off(f) for f in ring]
         joint = [off(f) for f in bfaces]
         typical = max(JOINT_FIT * rad, JOINT_FIT_SLACK * float(np.percentile(around, 95)))
         worst = max(2 * JOINT_FIT * rad, JOINT_FIT_SLACK * max(around))
@@ -1852,6 +1887,9 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None,
             lay = bm_.edges.layers.int.get(OPEN_LAYER) or bm_.edges.layers.int.new(OPEN_LAYER)
             for e in bm_.edges:
                 e[lay] = 0
+            fl = bm_.faces.layers.int.get(SIDE_LAYER) or bm_.faces.layers.int.new(SIDE_LAYER)
+            for f in bm_.faces:
+                f[fl] = 2 if bm_ is bb else 1
         before = _bad_edges(bb) + _bad_edges(bp)
         # the body opens where the part's solid covers it, the part where it is plug (inside
         # the body), each flood-filled from the joint
@@ -1896,6 +1934,7 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None,
                 why = _bridge(work, t_full, before, cuts, rad, seat, join)
                 if why is None:
                     work.edges.layers.int.remove(work.edges.layers.int.get(OPEN_LAYER))
+                    work.faces.layers.int.remove(work.faces.layers.int.get(SIDE_LAYER))
                     work.to_mesh(target.data)
                     target.data.update()
                     return None, loops
@@ -2001,3 +2040,277 @@ def sunk_root(target, piece_obj, plug) -> tuple:
     # own chord error, part of the skin to the eye; farther out it is a collar that shows)
     shows = float((plugged & (depth < -PLUG_OUT_EDGE * edge)).sum()) / max(int(plugged.sum()), 1)
     return float(max(depth.max(), 0.0)) / max(edge, 1e-12), shows
+
+
+# ------------------------------------------------------------------ the body without its parts
+
+PATCH_RINGS = 6           # at most this many rings of points are put inside a lid before it is shaped
+PATCH_RISE = 1.0          # a patch may stand off its flat lid by at most this many of its ring's radii
+PREV_RIM = "forge_rim_prev"
+
+
+def _read_int(me, name):
+    a = me.attributes.get(name)
+    if a is None or a.domain != "POINT" or a.data_type != "INT":
+        return None
+    out = np.zeros(len(me.vertices), np.int32)
+    a.data.foreach_get("value", out)
+    return out
+
+
+def _write_int(me, name, values) -> None:
+    a = me.attributes.get(name)
+    if a is not None:
+        me.attributes.remove(a)
+    a = me.attributes.new(name, "INT", "POINT")
+    a.data.foreach_set("value", np.asarray(values, np.int32))
+
+
+def cut_out(me, regions: dict, report: list | None = None) -> list:
+    """The body without these parts (before the mirror): each region's points taken out of `me`
+    and its openings closed with a fan, all in one pass (_rim_cut, as split_off cuts its parts),
+    each opening tagged in forge_rim with the region's key. Cut tags already on `me` (split_off's)
+    are kept. A region whose cut would leave the body open is moved one ring further into the
+    body (at most twice); one that still fails stays in the body, (key, why) to `report`.
+    `regions`: {key > 0: a bool per vertex of `me`}. Returns the keys taken out."""
+    regs = {int(k): np.asarray(m, bool).copy() for k, m in sorted(regions.items()) if np.asarray(m, bool).any()}
+    if not regs:
+        return []
+    prev = _read_int(me, "forge_rim")
+    _write_int(me, PREV_RIM, prev if prev is not None else np.zeros(len(me.vertices), np.int32))
+    tries = {k: 0 for k in regs}
+    done = False
+    while regs:
+        remove = np.zeros(len(me.vertices), bool)
+        owner = np.zeros(len(me.vertices), np.int32)
+        for k in sorted(regs):
+            remove |= regs[k]
+            owner[regs[k]] = k
+        bm, bad = _rim_cut(me, remove, owner)
+        failed = [k for k in sorted(regs) if bad.get(k)]
+        if not failed:
+            bm.to_mesh(me)
+            bm.free()
+            me.update()
+            done = True
+            break
+        bm.free()
+        for k in failed:
+            if tries[k] < 2:
+                tries[k] += 1
+                others = np.zeros(len(me.vertices), bool)
+                for j, r in regs.items():
+                    if j != k:
+                        others |= r
+                regs[k] = _dilate(regs[k], me, 1) & ~others
+            else:
+                o, b = _rim_cut.last_why.get(k, [0, 0])
+                regs.pop(k)
+                if report is not None:
+                    report.append((k, f"cutting it out would leave the body open ({o} open, {b} broken edges)"))
+    old = _read_int(me, PREV_RIM)
+    me.attributes.remove(me.attributes[PREV_RIM])
+    if done:
+        rim = _read_int(me, "forge_rim")
+        rim = old if rim is None else np.where(rim > 0, rim, old)
+        _write_int(me, "forge_rim", rim)
+    return sorted(regs) if done else []
+
+
+def _components_of(faces: list) -> list:
+    """Faces grouped into pieces joined along edges (each piece in mesh order, pieces by their
+    first face)."""
+    left = set(faces)
+    out = []
+    for f0 in faces:
+        if f0 not in left:
+            continue
+        comp, stack = [f0], [f0]
+        left.discard(f0)
+        while stack:
+            f = stack.pop()
+            for e in f.edges:
+                for g in e.link_faces:
+                    if g in left:
+                        left.discard(g)
+                        comp.append(g)
+                        stack.append(g)
+        out.append(comp)
+    return out
+
+
+PATCH_FREE = 1            # a lid the body's ring leaves too steeply is shaped again with this many rings of
+                          # the body round it free too (the flare of the part's root smoothed with it)
+
+
+def _rings_out(bm, first: list, seen: set) -> list:
+    """The points next to `first` not in `seen` (in mesh order)."""
+    return _in_order(bm, {w for v in first for e in v.link_edges for w in (e.other_vert(v),) if w not in seen})
+
+
+def _edge_dots(edges) -> dict:
+    """Each edge's two faces' normals' dot (edges with two faces)."""
+    return {e: e.link_faces[0].normal.dot(e.link_faces[1].normal) for e in edges if len(e.link_faces) == 2}
+
+
+def _shape_lid(bm, comp: list, rad: float, free: int) -> bool:
+    """One lid (its faces `comp`, refined) shaped as a thin plate (patch_lids): its inner points
+    - and `free` rings of the body's points round it - put where the surface bends least (the
+    uniform Laplacian over them and the next ring least, the two rings after held). Checked:
+    no point further than PATCH_RISE ring radii from where it was, no fold the shaping made (two
+    faces next to each other facing apart that did not before), no moved face crossing another
+    face. On refusal every point is back where it was. True when kept."""
+    from mathutils.bvhtree import BVHTree
+    cs = set(comp)
+    verts = _in_order(bm, {v for f in comp for v in f.verts})
+    rings = [[v for v in verts if all(g in cs for g in v.link_faces)]]
+    rings.append([v for v in verts if any(g not in cs for g in v.link_faces)])
+    if not rings[0] or len(rings[1]) < 3:
+        return False
+    seen = set(verts)
+    while len(rings) < free + 4:
+        nxt = _rings_out(bm, rings[-1], seen)
+        seen |= set(nxt)
+        rings.append(nxt)
+    U = [v for r in rings[:free + 1] for v in r]           # moved
+    rows = U + rings[free + 1]
+    cols = rows + rings[free + 2]
+    pos = {v: i for i, v in enumerate(cols)}
+    nU = len(U)
+    A = np.zeros((len(rows), len(cols)))
+    for r, v in enumerate(rows):
+        nb = [w for w in (e.other_vert(v) for e in v.link_edges) if w in pos]
+        if not nb:
+            continue
+        A[r, r] = -1.0
+        for w in nb:
+            A[r, pos[w]] += 1.0 / len(nb)
+    X = np.array([v.co[:] for v in cols], np.float64)
+    was = X[:nU].copy()
+    sol, *_ = np.linalg.lstsq(A[:, :nU], -A[:, nU:] @ X[nU:], rcond=None)
+    if not (np.isfinite(sol).all() and float(np.linalg.norm(sol - was, axis=1).max()) <= PATCH_RISE * rad):
+        return False
+    faces = list({g for v in U for g in v.link_faces})
+    edges = list({e for f in faces for e in f.edges})
+    before = _edge_dots(edges)
+    for v, q in zip(U, sol):
+        v.co = q
+    for f in faces:
+        f.normal_update()
+    ok = not any(d < 0.0 and before.get(e, 1.0) >= 0.0 for e, d in _edge_dots(edges).items())
+    if ok:
+        pts = [v.co.copy() for v in bm.verts]
+        ptree = BVHTree.FromPolygons(pts, [tuple(v.index for v in f.verts) for f in faces])
+        tree_all = BVHTree.FromBMesh(bm)
+        own = [set(v.index for v in f.verts) for f in faces]
+        ok = not any(not own[i] & set(v.index for v in bm.faces[j].verts) for i, j in ptree.overlap(tree_all))
+    if not ok:
+        for v, q in zip(U, was):
+            v.co = q
+        for f in faces:
+            f.normal_update()
+    return ok
+
+
+def patch_lids(me, keep_side: str | None = None) -> dict:
+    """Shape every lid that closes a cut (the faces with every corner tagged in forge_rim: a
+    cut's ring and its fan) into a smooth patch that continues the surface round it - the
+    surface the body would have without the part - so a mirror copies skin, never a flat lid
+    (a dent on the other side where no part covers it). keep_side 'left' / 'right': only the
+    lids reaching into that half (a mirror drops the others).
+
+    Each lid's fan is refined into concentric rings of quads (as many as its radius holds ring
+    spacings, at most PATCH_RINGS), then its inner points are put where the patch bends least together
+    with the body's first ring of faces round it (a thin plate, _shape_lid: the body's ring and
+    the points next to it held), so the patch leaves the ring along the body's own slope. A
+    ring the body leaves too steeply (the flare of the part's root: the patch would fold
+    against it) is shaped again with PATCH_FREE rings of the body free too. Sizes are the
+    ring's own: the same at any scale. Each try is checked before it is kept (_shape_lid);
+    a lid no try passes stays flat, exactly as it was, its rings of quads not kept either (an
+    inset of a long narrow lid crosses itself - measured: a cape's root threw points a hundred
+    body sizes away): the lids are done again from the mesh as it came, only those that
+    shaped. Returns {'patched': n, 'flat': n}."""
+    if _read_int(me, "forge_rim") is None or not len(me.polygons):
+        return {"patched": 0, "flat": 0}
+    only, tried = None, None
+    while True:                         # (each pass has fewer lids: it ends)
+        shaped, seen, bm = _patch_pass(me, keep_side, only)
+        tried = seen if tried is None else tried
+        try:
+            if shaped == seen or not shaped:
+                if shaped:
+                    bm.to_mesh(me)
+                    me.update()
+                return {"patched": len(shaped), "flat": len(tried) - len(shaped)}
+        finally:
+            bm.free()
+        only = shaped
+
+
+def _patch_pass(me, keep_side: str | None, only: set | None):
+    """One pass of patch_lids on a new bmesh of `me`, which stays untouched: the lids (by
+    their number among the mesh's lids) in `only`, or all -> (lids shaped, lids tried, the
+    bmesh, the caller's to free)."""
+    shaped, seen = set(), set()
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(me)
+        tag = bm.verts.layers.int.get("forge_rim")
+        lay = bm.faces.layers.int.new("forge_lid_tmp")
+        bm.faces.index_update()
+        lids = [f for f in bm.faces if all(v[tag] > 0 for v in f.verts)]
+        comps = _components_of(lids)
+        sign = {"left": 1.0, "right": -1.0}.get(keep_side or "", 0.0)
+        todo = []
+        for ci, comp in enumerate(comps, start=1):
+            if sign and max(sign * v.co.x for f in comp for v in f.verts) <= 0.0:
+                continue                                  # (wholly on the half the mirror drops)
+            if only is not None and ci not in only:
+                continue
+            cs = set(comp)
+            ring_e = _in_order(bm, {e for f in comp for e in f.edges
+                                    if len(e.link_faces) == 2 and (e.link_faces[0] in cs) != (e.link_faces[1] in cs)})
+            if len(ring_e) < 3:
+                continue
+            ring_v = _in_order(bm, {v for e in ring_e for v in e.verts})
+            rc = np.array([v.co[:] for v in ring_v])
+            c = rc.mean(axis=0)
+            rad = float(np.median(np.linalg.norm(rc - c, axis=1)))
+            spacing = float(np.median([e.calc_length() for e in ring_e]))
+            if rad <= 0 or spacing <= 0:
+                continue
+            cuts = int(min(PATCH_RINGS, max(0, round(rad / spacing) - 1)))
+            for f in comp:
+                f[lay] = ci
+            todo.append((ci, rad, cuts))
+            seen.add(ci)
+        for ci, rad, cuts in todo:
+            # concentric rings of quads (each an inset of the lid), a small fan left in the
+            # middle: points the shaping can spread evenly (it puts every inner point anew)
+            for _ in range(cuts):
+                comp = [f for f in bm.faces if f[lay] == ci]
+                res = bmesh.ops.inset_region(bm, faces=comp, thickness=rad / (cuts + 1), depth=0.0,
+                                             use_even_offset=True, use_boundary=False)
+                for f in res["faces"]:
+                    f[lay] = ci
+        bm.verts.index_update()
+        bm.faces.index_update()
+        bm.faces.ensure_lookup_table()
+        bm.normal_update()
+        for ci, rad, _cuts in todo:
+            comp = [f for f in bm.faces if f[lay] == ci]
+            if not any(_shape_lid(bm, comp, rad, free) for free in range(PATCH_FREE + 1)):
+                continue
+            B = [v for f in comp for v in f.verts if v[tag] > 0]
+            k = next((v[tag] for v in B), 1)
+            for f in comp:
+                for v in f.verts:
+                    if v[tag] <= 0:
+                        v[tag] = k
+            shaped.add(ci)
+        bm.faces.layers.int.remove(lay)
+        bm.normal_update()
+    except BaseException:
+        bm.free()
+        raise
+    return shaped, seen, bm

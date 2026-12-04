@@ -248,6 +248,15 @@ def _clean_view(context) -> None:
             area.spaces.active.shading.color_type = "MATERIAL"
 
 
+def _best_why(r, side_why: str) -> None:
+    """A side Best chose ('Best: left (12% less noise)') is mirrored from with Best's reason,
+    not 'as asked': the run's row says which half and why."""
+    ms = r.get("mirror_side") or {}
+    head = f"Best: {ms.get('used')} ("
+    if ms.get("why") == "as asked" and side_why.startswith(head) and side_why.endswith(")"):
+        ms["why"] = side_why[len(head):-1]
+
+
 def _show_side(st, side) -> None:
     """Preview the body built from one side (mirrored); '' shows the original."""
     for p in S.parts():
@@ -316,6 +325,7 @@ class FORGE_OT_step(bpy.types.Operator):
                 if r is not None:
                     r["symmetry"] = bool(o.get("forge_symmetry_x"))
                     r["asymmetry_pct"] = round(100 * float(o.get("forge_asymmetry", 1.0)), 1)
+                    _best_why(r, st.get("side_why") or "")
             S.clay_lows()
             _clean_view(bpy.context)
             _save_rep(st, "retopo_rep", rep)
@@ -348,6 +358,7 @@ class FORGE_OT_step(bpy.types.Operator):
                 if r is not None:
                     r["symmetry"] = bool(o.get("forge_symmetry_x"))
                     r["asymmetry_pct"] = round(100 * float(o.get("forge_asymmetry", 1.0)), 1)
+                    _best_why(r, st.get("side_why") or "")
             parts.update(rep.get("parts", {}))
             have = {o.get("forge_part") for o in S.lows()}
             merged["parts"] = {k: v for k, v in parts.items() if k in have}
@@ -396,9 +407,9 @@ class FORGE_OT_step(bpy.types.Operator):
         self._side(context, st, "")
 
     def do_retopo_side_auto(self, context, st):
-        """Best: the side whose mirror copies fewer one-sided bumps, then one that copies no
-        cut's lid, then the one with more detail (retopo.best_side; a job: it needs the parts
-        plan and a trial cut)."""
+        """Best: the cleaner half - every one-sided part is taken off before the mirror, so the
+        half with less surface noise is copied (retopo.best_side; a job: it needs the parts
+        plan)."""
         def done(st, res):
             side, why = res
             st["side_why"] = f"Best: {side} ({why})"[:44] if why else ""
@@ -813,14 +824,22 @@ def _hardsurf_rows(rep):
 
 
 def _rebuilt_rows(r) -> list:
-    """Parts with no clean cut rebuilt from the original after the mirror (or, Symmetry 'auto',
-    when the remesh lost them): kept only when every check passed."""
+    """One row per one-sided part taken off for the mirror and joined back after it: the rung
+    it reached (retopo.RUNG_WORDS) - or, Symmetry 'auto' left to the remesher, a part rebuilt
+    when the remesh lost it (kept only when every check passed)."""
+    words = S._mod("retopo").RUNG_WORDS
     out = []
     for j in r.get("rebuilt", []):
         name = _part_name(j, False).replace("cut-off part", "part")
-        if j.get("kept", True):
-            out += _row("BLANK1", f"{name}: rebuilt after the mirror" if "kept" not in j
-                        else f"{name}: lost in the remesh, rebuilt")
+        title = name[4:] if name.startswith("the ") else name
+        title = title[:1].upper() + title[1:]
+        if j.get("rung"):
+            out += _row(WARN if j["rung"] in ("W4", "original", "mirrored") else "BLANK1",
+                        f"{title}: {words.get(j['rung'], j['rung'])}")
+            if j.get("unchecked"):
+                out += _row("BLANK1", "(kept all the same: check its join)")
+        elif j.get("kept", True):
+            out += _row("BLANK1", f"{name}: lost in the remesh, rebuilt")
         else:
             out += _row(WARN, f"{name}: lost in the remesh, not rebuilt ({j.get('why', '')})")
     return out
@@ -854,18 +873,9 @@ def _retopo_rows(rep):
                                       "for smaller quads, run again")
         ms = r.get("mirror_side") or {}
         if ms.get("used"):
-            # (the asked side held a cut's lid, or a part to rebuild after the mirror: mirrored
-            # from the other one, said in one row)
-            names = [S.part_words(n) for n in ms.get("why", []) if n and not str(n).startswith("part_")]
-            rb = [S.part_words(n) for n in ms.get("parts", []) if n and not str(n).startswith("part_")]
-            if ms.get("why") or not ms.get("parts"):
-                what = ", ".join(names) or "a part's"
-                out += _row("BLANK1", f"Mirrored from {ms['used']}: {what} cut{'s are' if len(names) > 1 else ' is'} "
-                                      f"on {ms.get('asked', '')}")
-            if ms.get("parts"):
-                what = ", ".join(rb) or "a one-sided part"
-                out += _row("BLANK1", f"Mirrored from {ms['used']}: {what} {'are' if len(rb) > 1 else 'is'} "
-                                      f"on {ms.get('asked', '')}")
+            # the side mirrored from and why: asked, the cleaner half (Best, 'auto'), or the other
+            # half when a part could not be cut out of the asked one
+            out += _row("BLANK1", f"Mirrored from {ms['used']}: {ms.get('why') or 'as asked'}")
         if "symmetry" in r:
             if r["symmetry"] and r.get("asymmetry_pct", 0) >= 1:
                 out += _row("BLANK1", f"mirrored, then fitted ({r['asymmetry_pct']}% one-sided)")
@@ -877,8 +887,9 @@ def _retopo_rows(rep):
             out += _joint_rows(r)
         out += _rebuilt_rows(r)
         if r.get("over_budget"):
+            what = "undo the mirror" if r.get("over_keeps") == "mirror" else "crumple the joint"
             out += _row(WARN, f"{r['over_budget']:,} tris over the budget, left as is: reducing would "
-                              "crumple the joint. To fit, lower Triangles a little and run again")
+                              f"{what}. To fit, lower Triangles a little and run again")
         for how in r.get("piece_fallbacks", []):
             out += _row(WARN, f"a part got no Quad Remesher result: {how} used")
         for why in r.get("split_kept", []):

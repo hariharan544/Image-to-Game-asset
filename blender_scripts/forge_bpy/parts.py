@@ -461,7 +461,7 @@ def twin_root(rmesh, ring) -> bool:
 
 def one_sided_parts(me, taken=None, high: float = 0.05, low: float = 0.012, min_extent: float = 0.08,
                     max_share: float = 0.15, arr: MeshArrays | None = None, report: list | None = None,
-                    refused=None, terminals=None) -> np.ndarray:
+                    refused=None, terminals=None, kept: list | None = None) -> np.ndarray:
     """Parts that mirroring would copy or delete because they have no twin: a tail curling to
     one side, a single horn, a pouch on one hip. Seeds: regions whose mirror image is far off
     (hysteresis like an edge detector). Pairs (an arm raised higher than the other) are
@@ -480,7 +480,9 @@ def one_sided_parts(me, taken=None, high: float = 0.05, low: float = 0.012, min_
       (twin_root: a whole arm bent at the elbow or holding a sword, its twin straight) is one
       of a pair whose twin differs: kept as it is, never cut.
     - terminals: the limb ends (rings.limb_ends), worked out once for every seed when not
-      given."""
+      given.
+    - kept: a list that gets (mask, why) for every region reported 'kept' (the region as grown
+      at its neck, else its seed): the plan rebuilds such a part after the mirror."""
     from . import rings
     arr = arr or MeshArrays(me)
     n = arr.n
@@ -539,6 +541,8 @@ def one_sided_parts(me, taken=None, high: float = 0.05, low: float = 0.012, min_
                 why = rings.WHY_PLACES.format(joined)  # (why it is not a pair: its shape differs)
             if report is not None:
                 report.append(("kept", c, why))
+            if kept is not None:
+                kept.append(((nk["mask"] if nk is not None else sel) & (ids == 0), why))
             continue
         if has_twin(arr, nk["mask"], nk["thickness"]):
             if report is not None:
@@ -549,6 +553,8 @@ def one_sided_parts(me, taken=None, high: float = 0.05, low: float = 0.012, min_
             # it holds): a limb, not a one-sided part - kept as it is, never cut at its root
             if report is not None:
                 report.append(("kept", c, TWIN_DIFFERS))
+            if kept is not None:
+                kept.append((nk["mask"] & (ids == 0), TWIN_DIFFERS))
             continue
         m = nk["mask"] & (ids == 0)
         if taken is not None:

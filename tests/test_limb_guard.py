@@ -568,7 +568,9 @@ def _plan(name, side, **kw):
 def test_the_plan_does_not_cut_both_legs_off_a_one_winged_body(side):
     """one_wing: the finder's 'extra' holds both legs and a third of the body. The plan used to
     cut it; now it is ignored with its reason, nothing on the legs is cut, and it does not stop
-    the mirror (mirrored, the legs stay legs): only the wing still does, from either side."""
+    the mirror (mirrored, the legs stay legs). Nor does the wing, from either side: with no
+    clean cut, it is rebuilt from the original after the mirror (nearly all of it in the
+    rebuild map, none of it cut)."""
     from forge_bpy import density
     ob, info, S = _plan("one_wing", side)
     try:
@@ -576,7 +578,11 @@ def test_the_plan_does_not_cut_both_legs_off_a_one_winged_body(side):
         assert plan["extra"] == S.IGNORED + "it reaches the ground: a leg or what the body stands on", plan
         ids = density.read_split(ob.data)
         assert ids is None or not ids[_truth(info, "leg_l", "leg_r")].any()
-        assert ob.data.get("forge_mirror_blocked") == "back_extra_l"
+        assert not ob.data.get("forge_mirror_blocked"), ob.data.get("forge_mirror_blocked")
+        wing = _truth(info, "wing_l")
+        rb = density.read_rebuild(ob.data)
+        assert rb is not None and (rb[wing] > 0).mean() >= 0.95 and (ids is None or not ids[wing].any()), plan
+        assert plan["back_extra_l"] == "with the body (no clean cut): rebuilt after the mirror", plan
         rows = S.plan_rows()
         assert rows[-2:] == [S.IGNORED_HEAD, "extra part: it reaches the ground: a leg or what the body stands on"], rows
     finally:
@@ -695,8 +701,10 @@ def test_a_refused_region_still_loses_the_faces_strict_tolerance():
 
 def test_the_runs_own_one_sided_cut_asks_the_guard(monkeypatch):
     """A body that never had a plan, mirrored from the left: the run looks for one-sided parts
-    itself (retopo._qr_one). One that reaches the ground is not cut, the body is not mirrored,
-    and the one 'not mirrored' row gives the guard's reason; nothing is left on the mesh."""
+    itself (retopo._qr_one). One that reaches the ground is not cut: it stays with the body,
+    one row gives the guard's reason, and it never stops the mirror (mirrored from the left as
+    asked; the one-sided tail is rebuilt from the original, not copied); nothing is left on
+    the mesh."""
     import numpy as np
 
     from forge_bpy import common, density, limb_guard as LG, retopo
@@ -723,9 +731,11 @@ def test_the_runs_own_one_sided_cut_asks_the_guard(monkeypatch):
     except StopIteration as stop:
         rep = stop.value
     r = rep["parts"]["Body"]
-    rows = [w for w in r.get("split_kept", []) if "not mirrored" in w]
-    assert rows == [f"not mirrored: a one-sided part was not cut ({LG.WHY_GROUND})"], r.get("split_kept")
-    assert not o.get("forge_symmetry_x")
+    rows = [w for w in r.get("split_kept", []) if "stays with the body" in w]
+    assert rows == [f"a found part stays with the body ({LG.WHY_GROUND})"], r.get("split_kept")
+    assert not any("not mirrored" in w for w in r.get("split_kept", [])), r.get("split_kept")
+    assert o.get("forge_symmetry_x") and r["mirror_side"]["used"] == "left"
     assert "forge_mirror_blocked" not in o.data
     v = np.array([x.co[:] for x in o.data.vertices])
     assert v[:, 0].max() > 1.8                                # the one-sided tail is still there
+    assert v[:, 0].min() > -1.5                               # (and not copied to the other side)

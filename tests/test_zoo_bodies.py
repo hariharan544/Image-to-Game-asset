@@ -566,30 +566,40 @@ def test_a_cut_piece_kept_in_the_body_mesh_is_planned_change():
     assert np.isinf(zb.on_pieces(co, [], [], 0.0)).all()
 
 
-def test_fast_plan_drift_follows_the_runs_own_mirror_decision(monkeypatch):
-    """Fast mode's plan drift compares the plan's executor with a second run that decides the
-    mirror again as retopo._qr_one does, with the product's own helpers: when the run keeps the
-    body unmirrored over a cut's lid (retopo._lids_mirror_onto_skin), the two make different
-    meshes and the drift names the run's reason; when the helpers agree, the same plan makes the
-    same mesh twice and nothing drifts. The record says which executor ran."""
+def test_fast_plan_drift_shows_an_executor_that_does_not_repeat_itself(monkeypatch):
+    """Fast mode's plan drift compares the plan's executor with a second run deciding as
+    retopo._qr_one does. Every one-sided part comes off before the mirror now and the run
+    decides nothing the plan did not, so the same plan makes the same mesh twice and nothing
+    drifts; an executor that does not repeat itself (its second lid patch a hair off) drifts,
+    and the drift says so. The record says which executor ran."""
     import numpy as np
 
     import bodies_zoo as Z
     import zoo_baseline as zb
     zb._setup(REPO)
-    from forge_bpy import rescue, retopo
+    from forge_bpy import rescue
     ob, info = Z.horns_asym(voxel=VOXEL)                 # (not its own mirror image: a mirror shows)
     me, lab, labels = ob.data, info["truth"], info["labels"]
     ids = np.zeros(len(me.vertices), np.int32)
     ids[lab == labels.index("horn_l")] = 1
     monkeypatch.setattr(rescue, "split_off", lambda m, i, rep=None: [(1, m.copy(), None)])
     O = zb.Original(me, lab, labels, info["face_truth"], info["appendages"])
-    for uneven, drift in (([], False), ([1], True)):
-        monkeypatch.setattr(retopo, "_lids_mirror_onto_skin", lambda m, side, u=uneven: list(u))
+    real = rescue.patch_lids
+    for jitter in (False, True):
+        calls = []
+
+        def patch(m, *a, j=jitter, c=calls, **k):
+            out = real(m, *a, **k)
+            c.append(1)
+            if j and len(c) == 2 and len(m.vertices):
+                v = max(m.vertices, key=lambda v: v.co.x)  # (on the half the mirror keeps)
+                v.co.z += 1e-3                             # (the second run's patch a hair off)
+            return out
+        monkeypatch.setattr(rescue, "patch_lids", patch)
         d = zb.dry_run(me, ids, "left", lab, labels, info["voxel"], None, O)
         assert d["executor"] == "shim" and d["mirrored"] and "new_errors" not in d, d.get("new_errors")
-        assert d["plan_drift"]["drift"] is drift, d["plan_drift"]
-        assert ("does not mirror" in d["plan_drift"].get("why", "")) is drift
+        assert d["plan_drift"]["drift"] is jitter, d["plan_drift"]
+        assert ("another mesh" in d["plan_drift"].get("why", "")) is jitter, d["plan_drift"]
 
 
 def test_totals_report_the_ain_acceptance_both_ways(tmp_path):
