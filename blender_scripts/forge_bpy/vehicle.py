@@ -70,6 +70,8 @@ WHEEL_MIN = 0.02       # a wheel's radius is at least this share of the model si
 WHEEL_MAX = 0.25       # ... and at most this share
 WHEEL_GAP = 1.5        # the cut round a wheel lies this many voxels outside its tread
 WHEEL_SIDES = 64       # the cut is a round of this many sides
+TREAD = 0.8            # a wheel's tyre lies beyond this share of its radius from its axis (its rim
+                       # and spokes within: a 35-series tyre's rim is three quarters of its radius)
 SEED_X = 4.0           # a piece is first collapsed by Blender to this many times its share
 MEND = 0.5 * SURFACE   # a mend moves the surface at most this many target edges (half the gate)
 FOLD_DEG = 60.0        # a mend turning a face more than this folds the surface
@@ -629,29 +631,88 @@ def _distance_main(P, Vs, Fs, h: float) -> np.ndarray:
     return val.astype(np.float64)
 
 
-def _cut_main(V, F, cuts):
-    """(Main thread.) Manifold booleans of the closed mesh V, F with the closed cut meshes
-    `cuts`: (the mesh less all of them, [the mesh within each])."""
-    skin = _temp_object("forge_vh_skin", V, F)
-    cobs = [_temp_object("forge_vh_cut", cv, cf) for cv, cf in cuts]
+def _tidy_main(V, F, h: float):
+    """(Main thread.) A boolean's result without its degenerate triangles: where the cut grazed
+    the surface it can leave triangles of no area, and an edge of four faces where they meet.
+    Edges shorter than a thousandth of the voxel h collapse and faces of no area dissolve
+    (Blender's own: the volume does not change); the rest is as it was. Only when there are any."""
+    import bmesh
+    import bpy
+    V, F = np.asarray(V, np.float64), np.asarray(F, np.int64)
+    if not len(F):
+        return V, F
+    eps = 1e-3 * h
+    P = V[F]
+    area = 0.5 * np.linalg.norm(np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]), axis=1)
+    if area.min() >= eps * eps:
+        return V, F
+    me = bpy.data.meshes.new("forge_vh_tidy")
     try:
+        me.vertices.add(len(V))
+        me.vertices.foreach_set("co", V.astype(np.float32).ravel())
+        me.loops.add(F.size)
+        me.loops.foreach_set("vertex_index", F.astype(np.int32).ravel())
+        me.polygons.add(len(F))
+        me.polygons.foreach_set("loop_start", np.arange(0, F.size, 3, dtype=np.int32))
+        me.update()
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(me)
+            bmesh.ops.dissolve_degenerate(bm, dist=eps, edges=bm.edges[:])
+            bmesh.ops.triangulate(bm, faces=bm.faces[:])
+            bm.to_mesh(me)
+        finally:
+            bm.free()
+        return H.read_arrays(me)
+    finally:
+        bpy.data.meshes.remove(me)
+
+
+def _cut_main(V, F, cuts, shapes=None, h: float = 0.0):
+    """(Main thread.) Manifold booleans of the closed mesh V, F with the closed meshes `cuts` and
+    `shapes` (per cut, a list of closed solids, joined; the cuts when None): (the mesh less all
+    the cuts, [the mesh within each joined shape]), each tidied (_tidy_main) when the voxel h is
+    given."""
+    skin = _temp_object("forge_vh_skin", V, F)
+    cobs, parts = [], []
+    try:
+        for cv, cf in cuts:
+            cobs.append(_temp_object("forge_vh_cut", cv, cf))
+        sobs = cobs
+        if shapes is not None:
+            sobs = []
+            for solids in shapes:
+                obs = []
+                for sv, sf in solids:
+                    obs.append(_temp_object("forge_vh_shape", sv, sf))
+                    parts.append(obs[-1])
+                for o in obs[1:]:
+                    m = obs[0].modifiers.new("forge_vh_join", "BOOLEAN")
+                    m.operation = "UNION"
+                    m.solver = "MANIFOLD"
+                    m.object = o
+                sobs.append(obs[0])
         for c in cobs:
             m = skin.modifiers.new("forge_vh_cut", "BOOLEAN")
             m.operation = "DIFFERENCE"
             m.solver = "MANIFOLD"
             m.object = c
         body = _evaluated(skin)[:2]
+        if h > 0.0:
+            body = _tidy_main(*body, h)
         skin.modifiers.clear()
         inner = []
-        for c in cobs:
+        for c in sobs:
             m = skin.modifiers.new("forge_vh_cut", "BOOLEAN")
             m.operation = "INTERSECT"
             m.solver = "MANIFOLD"
             m.object = c
             inner.append(_evaluated(skin)[:2])
+            if h > 0.0:
+                inner[-1] = _tidy_main(*inner[-1], h)
             skin.modifiers.remove(m)
     finally:
-        _drop(skin, *cobs)
+        _drop(skin, *cobs, *parts)
     return body, inner
 
 
@@ -730,7 +791,9 @@ def _caps(V, F, lab=None):
     sarea = np.bincount(lab, weights=A)
     seen = set()
     mids, tris = [], []
-    for a0 in sorted(nxt):
+    for i, a0 in enumerate(sorted(nxt)):
+        if i % 4096 == 0:
+            _tick()
         if a0 in seen:
             continue
         loop = [a0]
@@ -771,6 +834,42 @@ def _samples(V, F, step: float) -> np.ndarray:
     return np.concatenate(out)
 
 
+def _face_samples(V, F, step: float):
+    """Points over each triangle of F no further than `step` apart (its corners and, on a
+    triangle longer than `step`, a grid across it), with the triangle each lies on."""
+    if not len(F):
+        return np.zeros((0, 3)), np.zeros(0, np.int64)
+    P = V[F]
+    e = np.max([np.linalg.norm(P[:, k] - P[:, (k + 1) % 3], axis=1) for k in range(3)], axis=0)
+    n = np.maximum(1, np.ceil(e / step)).astype(np.int64)
+    pts, fid = [], []
+    for k in np.unique(n).tolist():
+        m = np.flatnonzero(n == k)
+        B = np.array([(i / k, j / k, 1.0 - (i + j) / k) for i in range(k + 1) for j in range(k + 1 - i)])
+        pts.append(np.einsum("bk,fkd->fbd", B, P[m]).reshape(-1, 3))
+        fid.append(np.repeat(m, len(B)))
+    return np.concatenate(pts), np.concatenate(fid)
+
+
+def _lost_outside(U, Fs, used, longest, Vk, Fk, h: float):
+    """What the skin Vk, Fk lost outside it: every point of the source U, Fs more than LOST voxels
+    outside it (a part thinner than the voxel, an open sheet). A point inside a triangle lies at
+    most its distance to the nearest corner further out than that corner, under half the
+    triangle's longest edge (`longest`): so only the triangles longer than twice the room their
+    corners leave can hide one (a thin rod's long sides, its ends on the body), and only they are
+    sampled across, at half a voxel. Returns (each point's signed distance, 0 where unused; the
+    points lost; the triangles holding one)."""
+    dv = np.zeros(len(U))
+    dv[used] = _on_main(lambda: _distance_main(U[used], Vk, Fk, h))
+    cand = np.flatnonzero(longest > 2.0 * (LOST * h - dv[Fs].max(1)))
+    if not len(cand):
+        return dv, np.zeros((0, 3)), cand
+    S, sf = _face_samples(U, Fs[cand], 0.5 * h)
+    ds = _on_main(lambda: _distance_main(S, Vk, Fk, h))
+    lost = ds > LOST * h
+    return dv, S[lost], cand[np.unique(sf[lost])]
+
+
 def _clean_shells(V, F, h: float):
     """A grid's mesh without its tiny shells (under CHIP_PX outline pixels across) and its cavity
     walls (closed shells facing inward: never seen). Returns (points, triangles, shells dropped)."""
@@ -809,8 +908,32 @@ def _curved(V, F) -> np.ndarray:
     return bend[T.fe].any(1)
 
 
-def _fit(text: str) -> str:
-    return H._fit(text)
+ROW = 44               # a panel row's characters
+
+
+def _wrap(level: str, text: str) -> list:
+    """A sentence as panel rows of at most ROW characters, wrapped between words (never cut):
+    the level on the first row only, the rest indented two more."""
+    import textwrap
+    lead = text[:len(text) - len(text.lstrip(" "))]
+    lines = textwrap.wrap(text.strip(), ROW, initial_indent=lead, subsequent_indent=lead + "  ",
+                          break_long_words=True) or [lead]
+    return [(level if i == 0 else "", t) for i, t in enumerate(lines)]
+
+
+def _place_words(P, lo, hi) -> str:
+    """Where a point of the car is, in plain words: front, middle or back; left, right or the
+    centre; the top or the bottom (thirds of the car's box; its front is the negative end of
+    its length, as the wheels are named)."""
+    ext = np.maximum(hi - lo, 1e-30)
+    a = 1 if ext[1] >= ext[0] else 0
+    s = 1 - a
+    t = (np.asarray(P, np.float64) - lo) / ext
+    along = "front" if t[a] < 1 / 3 else ("back" if t[a] > 2 / 3 else "middle")
+    left = t[s] > 0.5 if a == 1 else t[s] < 0.5
+    side = "centre" if abs(t[s] - 0.5) < 1 / 6 else ("left" if left else "right")
+    height = "top " if t[2] > 2 / 3 else ("bottom " if t[2] < 1 / 3 else "")
+    return f"{height}{along} {side}"
 
 
 # ----------------------------------------------------------------------------- outline check
@@ -844,12 +967,23 @@ def _put(m: np.ndarray, P: np.ndarray) -> None:
     m[Q[ok, 1], Q[ok, 0]] = True
 
 
+class _Views(list):
+    """The outline check's views (a list of (u, w, origin, W, H, mask)), with the source (src:
+    points and triangles, to say where a difference lies), its box and the pixels across it."""
+    src = None
+    box = None
+    pixels = PIXELS
+
+
 def _views(V, F, pixels: int = PIXELS):
     """The 8 views of the outline check fixed on the source, `pixels` across the model: per view
     (u, w, origin, W, H, mask)."""
     px = 1.0 / pixels
     E = Topo(F, len(V)).E
-    out = []
+    out = _Views()
+    out.src = (V, F)
+    out.box = (V.min(0), V.max(0)) if len(V) else (np.zeros(3), np.zeros(3))
+    out.pixels = pixels
     for d in H.VIEWS:
         _tick()
         u, w = H._basis(d)
@@ -864,29 +998,136 @@ def _outline_vs(views, V, F, pixels: int = PIXELS) -> dict:
     """How far the outline of V, F is from the source's (views), in pixels. p99: of the distance
     from each outline pixel of one to the other's outline. max: how far a pixel of one silhouette
     lies from the other silhouette, the most it moved anywhere (a pinhole or a speck counts by its
-    own size, not by how far it lies from the edge)."""
+    own size, not by how far it lies from the edge). p99_at, max_at: (view, pixel) of the worst
+    difference of each (the view whose own p99 is the largest, for p99)."""
     px = 1.0 / pixels
     E = Topo(F, len(V)).E
-    dists, far = [], 0.0
-    for u, w, lo, W, Hh, ma in views:
+    dists, far, far_at, worst, worst_at = [], 0.0, None, -1.0, None
+    for k, (u, w, lo, W, Hh, ma) in enumerate(views):
         _tick()
         B2 = np.stack([V @ u, V @ w], 1) / px - lo
         mb = _mask(B2, F, W, Hh, E)
         oa, ob = H._outline(ma), H._outline(mb)
-        dists.append(np.concatenate([H._dist_to(ob)[oa], H._dist_to(oa)[ob]]))
-        far = max(far, _moved(ma, mb))
+        da, db = H._dist_to(ob), H._dist_to(oa)
+        dk = np.concatenate([da[oa], db[ob]])
+        dists.append(dk)
+        if len(dk):
+            pk = float(np.percentile(dk, 99))
+            if pk > worst:
+                both = np.where(oa, da, 0) + np.where(ob, db, 0)
+                worst, worst_at = pk, (k, np.unravel_index(int(np.argmax(both)), both.shape))
+        mv, at = _moved_at(ma, mb)
+        if mv > far or far_at is None:
+            far, far_at = mv, (k, at)
     d = np.concatenate(dists) if dists else np.zeros(1)
-    return {"p99": float(np.percentile(d, 99)) if len(d) else 0.0, "max": far}
+    return {"p99": float(np.percentile(d, 99)) if len(d) else 0.0, "max": far,
+            "p99_at": worst_at, "max_at": far_at, "mesh": (V, F)}
+
+
+def _moved_at(ma: np.ndarray, mb: np.ndarray):
+    """How far (pixels, chessboard; 9 is 9 or more) a pixel of one silhouette lies from the
+    other silhouette, the most the outline moved anywhere, and that pixel (row, column)."""
+    if not ma.any() and not mb.any():
+        return 0.0, (0, 0)
+    if not ma.any() or not mb.any():
+        m = ma if ma.any() else mb
+        return float(max(ma.shape)), tuple(int(x) for x in np.argwhere(m)[0])
+    da = np.where(ma, H._dist_to(mb), 0)
+    db = np.where(mb, H._dist_to(ma), 0)
+    both = np.maximum(da, db)
+    at = np.unravel_index(int(np.argmax(both)), both.shape)
+    return float(both[at]), (int(at[0]), int(at[1]))
 
 
 def _moved(ma: np.ndarray, mb: np.ndarray) -> float:
     """How far (pixels, chessboard; 9 is 9 or more) a pixel of one silhouette lies from the
     other silhouette: the most the outline moved anywhere."""
-    if not ma.any() and not mb.any():
-        return 0.0
-    if not ma.any() or not mb.any():
-        return float(max(ma.shape))
-    return float(max(H._dist_to(mb)[ma].max(), H._dist_to(ma)[mb].max()))
+    return _moved_at(ma, mb)[0]
+
+
+def _behind(P, F, u, w, lo, px: float, x: float, y: float):
+    """The middle of the surface points of P, F seen behind the 2D pixel point (x, y) of a view
+    (u, w, origin lo, pixel px), or None: on each triangle that covers it or passes within half
+    a pixel's diagonal of it (a thin part is drawn a pixel wide), its point nearest there."""
+    P, F = np.asarray(P, np.float64), np.asarray(F, np.int64)
+    if not len(F):
+        return None
+    A = np.stack([P @ u, P @ w], 1) / px - lo
+    X, Y = A[:, 0][F], A[:, 1][F]
+    r = 0.75
+    m = np.flatnonzero((X.min(1) <= x + r) & (X.max(1) >= x - r) & (Y.min(1) <= y + r) & (Y.max(1) >= y - r))
+    del X, Y
+    if not len(m):
+        return None
+    T = A[F[m]]                                     # (k, 3, 2)
+    Q = P[F[m]]                                     # (k, 3, 3)
+    q = np.array([x, y])
+    best = np.full(len(m), np.inf)
+    pt = np.zeros((len(m), 3))
+    # inside the triangle: the point itself
+    d1, d2 = T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]
+    det = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+    ok = np.abs(det) > 1e-12
+    dd = np.where(ok, det, 1.0)
+    e = q - T[:, 0]
+    b1 = (e[:, 0] * d2[:, 1] - e[:, 1] * d2[:, 0]) / dd
+    b2 = (d1[:, 0] * e[:, 1] - d1[:, 1] * e[:, 0]) / dd
+    ins = ok & (b1 >= 0) & (b2 >= 0) & (b1 + b2 <= 1)
+    best[ins] = 0.0
+    pt[ins] = Q[ins, 0] + b1[ins, None] * (Q[ins, 1] - Q[ins, 0]) + b2[ins, None] * (Q[ins, 2] - Q[ins, 0])
+    # near an edge: the nearest point of the edge
+    for i in range(3):
+        a2, b2_ = T[:, i], T[:, (i + 1) % 3]
+        ab = b2_ - a2
+        t = np.clip(((q - a2) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-24), 0.0, 1.0)
+        dist = np.linalg.norm(a2 + t[:, None] * ab - q, axis=1)
+        better = dist < best
+        best[better] = dist[better]
+        pt[better] = Q[better, i] + t[better, None] * (Q[better, (i + 1) % 3] - Q[better, i])
+    near = best <= r
+    return pt[near].mean(0) if near.any() else None
+
+
+def _where(views, at, pieces=None, mesh=None) -> str:
+    """Where an outline difference lies, in plain words: the piece there when it is a wheel,
+    else the part of the car (front, middle, back; left, right; top, bottom), and the view. at:
+    (view, pixel); the surface behind the pixel is the source's, or else mesh's (the result)."""
+    if at is None or views.src is None:
+        return ""
+    k, (r, c) = at
+    u, w, lo, _W, _H, _m = views[k]
+    px = 1.0 / views.pixels                       # (the unit frame: the model is 1 across)
+    found = None
+    for VF in (views.src, mesh):
+        if VF is not None:
+            found = _behind(VF[0], VF[1], u, w, lo, px, c + 0.5, r + 0.5)
+        if found is not None:
+            break
+    if found is None:
+        return f"view {k + 1} of {len(views)}"
+    if pieces:
+        best, bd = None, math.inf
+        for p in pieces:
+            if p.result is None or not len(p.result.V):
+                continue
+            d = float(np.linalg.norm(p.result.V - found, axis=1).min())
+            if d < bd:
+                best, bd = p, d
+        if best is not None and best.kind == "wheel":
+            return f"{best.name.replace('the ', '')}, view {k + 1} of {len(views)}"
+    return f"{_place_words(found, *views.box)}, view {k + 1} of {len(views)}"
+
+
+def _outline_fail(what: str, o: dict, most: float, views, pieces=None):
+    """The outline refusal: the measure that failed with its limit, in plain words, and where."""
+    allowed = f"{most:.1f}".rstrip("0").rstrip(".")
+    if o["p99"] > OUTLINE_PX:
+        why = f"{what} {o['p99']:.0f} px off, {OUTLINE_PX:.0f} allowed"
+        at = o["p99_at"]
+    else:
+        why = f"{what} moved {o['max']:.0f} px, {allowed} allowed"
+        at = o["max_at"]
+    return why, _where(views, at, pieces, o.get("mesh"))
 
 
 # ----------------------------------------------------------------------------- wheels
@@ -1024,10 +1265,74 @@ def _name_wheels(wheels: list, lo, hi) -> None:
 def _cylinder(w: Wheel, lo, hi, h: float):
     """The closed cut round wheel w: a round of WHEEL_SIDES sides, WHEEL_GAP voxels outside its
     tread, from as far inside its inner face to beyond the car's side."""
-    n = WHEEL_SIDES
-    r = w.R + WHEEL_GAP * h
+    x0, x1 = _cut_span(w, lo, hi, h)
+    return _rod(w, x0, x1, w.R + WHEEL_GAP * h)
+
+
+def _cut_span(w: Wheel, lo, hi, h: float):
+    """Where the cut round wheel w runs across the car: from as far inside its inner face as the
+    cut lies outside its tread, to beyond the car's side."""
     x0 = w.xi - w.side * WHEEL_GAP * h
     x1 = (hi[w.s] if w.side > 0 else lo[w.s]) + w.side * 0.05
+    return x0, x1
+
+
+def _band_points(w: Wheel, lo, hi, h: float):
+    """Where wheel w's tyre is measured: on its lower arc (ROUND_ARC degrees about straight down,
+    the arc find_wheels found round, where nothing of the body touches it), in sectors four
+    voxels long at the tread, at every voxel of radius from two voxels inside TREAD of its radius
+    to two beyond the cut round its tread, in slices one voxel thick across the cut's span.
+    Returns (points (slices x radii x sectors, 3), slice middles, radii)."""
+    x0, x1 = _cut_span(w, lo, hi, h)
+    xa, xb = min(x0, x1), max(x0, x1)
+    xs = xa + (np.arange(max(int(math.ceil((xb - xa) / h)), 1)) + 0.5) * h
+    ra = TREAD * w.R - 2.0 * h
+    rs = ra + np.arange(int(math.ceil((w.R + (WHEEL_GAP + 2.0) * h - ra) / h)) + 1) * h
+    half = math.radians(0.5 * ROUND_ARC)
+    k = max(8, int(math.ceil(2.0 * half * w.R / (4.0 * h))))
+    th = -half + (np.arange(k) + 0.5) * (2.0 * half / k)
+    X, Rr, T = np.meshgrid(xs, rs, th, indexing="ij")
+    P = np.zeros((X.size, 3))
+    P[:, w.s] = X.ravel()
+    P[:, w.a] = w.centre[w.a] + (Rr * np.sin(T)).ravel()
+    P[:, 2] = w.centre[2] - (Rr * np.cos(T)).ravel()
+    return P, xs, rs
+
+
+def tyre_band(sd, xs, rs, h: float):
+    """The tyre's cross-section as its lower arc shows it: `sd` the skin's signed distance at
+    _band_points (slices x radii x sectors). A point of a slice is in the tyre where the skin
+    holds it in most sectors (the median: a stray bit in a few sectors does not count); per
+    slice, the innermost and outermost radius where that holds, read where the distance crosses
+    nothing between two voxels (the innermost None when it reaches the lowest radius measured:
+    the tyre runs on into its rim). Returns ([slice index], [inner radius or None], [outer])."""
+    med = np.median(sd, axis=2)
+    idx, rin, rout = [], [], []
+    for i in range(len(xs)):
+        js = np.flatnonzero(med[i] < 0.0)
+        if not len(js):
+            continue
+        jo, ji = int(js[-1]), int(js[0])
+        if jo + 1 < len(rs):
+            m0, m1 = med[i, jo], med[i, jo + 1]
+            ro = float(rs[jo] + h * m0 / (m0 - m1))
+        else:
+            ro = float(rs[-1])
+        if ji > 0:
+            m0, m1 = med[i, ji - 1], med[i, ji]
+            ri = float(rs[ji - 1] + h * m0 / (m0 - m1))
+        else:
+            ri = None
+        idx.append(i)
+        rin.append(ri)
+        rout.append(ro)
+    return idx, rin, rout
+
+
+def _rod(w: Wheel, x0: float, x1: float, r: float):
+    """The closed round of radius r about wheel w's axis (WHEEL_SIDES sides) from x0 to x1
+    across the car."""
+    n = WHEEL_SIDES
     t = 2.0 * math.pi * np.arange(n) / n
     ring = np.zeros((n, 3))
     ring[:, w.a] = w.centre[w.a] + r * np.cos(t)
@@ -1045,6 +1350,120 @@ def _cylinder(w: Wheel, lo, hi, h: float):
     if _volume(Vc, Fc) < 0.0:
         Fc = Fc[:, ::-1].copy()
     return Vc, Fc
+
+
+def _lathe(w: Wheel, X, rin, rout):
+    """The closed solid between the radii rin < rout at the places X across the car, turned about
+    wheel w's axis (WHEEL_SIDES sides): two tubes joined by a flat ring at each end."""
+    n, m = WHEEL_SIDES, len(X)
+    t = 2.0 * math.pi * np.arange(n) / n
+    rings = []
+    for rr in (rout, rin):
+        for x, r in zip(X, rr):
+            ring = np.zeros((n, 3))
+            ring[:, w.a] = w.centre[w.a] + r * np.cos(t)
+            ring[:, 2] = w.centre[2] + r * np.sin(t)
+            ring[:, w.s] = x
+            rings.append(ring)
+    V = np.concatenate(rings)
+    i = np.arange(n)
+    j = (i + 1) % n
+    F = []
+    for k in range(m - 1):
+        o0, o1, i0, i1 = k * n, (k + 1) * n, (m + k) * n, (m + k + 1) * n
+        F += [np.stack([o0 + i, o0 + j, o1 + j], 1), np.stack([o0 + i, o1 + j, o1 + i], 1),
+              np.stack([i0 + i, i1 + j, i0 + j], 1), np.stack([i0 + i, i1 + i, i1 + j], 1)]
+    o, ii = 0, m * n
+    F += [np.stack([o + j, o + i, ii + i], 1), np.stack([o + j, ii + i, ii + j], 1)]
+    o, ii = (m - 1) * n, (2 * m - 1) * n
+    F += [np.stack([o + i, o + j, ii + j], 1), np.stack([o + i, ii + j, ii + i], 1)]
+    F = np.concatenate(F).astype(np.int64)
+    if _volume(V, F) < 0.0:
+        F = F[:, ::-1].copy()
+    return V, F
+
+
+def _hub_span(V, F, w: Wheel, lo_x: float, hi_x: float, h: float):
+    """Across the car, where wheel w's lower arc has any surface within TREAD of its radius from
+    its axis (its rim, spokes, hub), within lo_x..hi_x: (from, to), or None."""
+    T = TREAD * w.R
+    near = (V[:, w.s] >= lo_x - h) & (V[:, w.s] <= hi_x + h) & (V[:, 2] <= w.centre[2] + h) \
+        & (np.abs(V[:, w.a] - w.centre[w.a]) <= T + h)
+    faces = np.flatnonzero(near[F].any(1))
+    if not len(faces):
+        return None
+    S, _f = _face_samples(V, F[faces], 0.5 * h)
+    ya, za = S[:, w.a] - w.centre[w.a], S[:, 2] - w.centre[2]
+    m = (np.hypot(ya, za) < T) & (np.abs(np.arctan2(ya, -za)) <= math.radians(0.5 * ROUND_ARC)) \
+        & (S[:, w.s] >= lo_x) & (S[:, w.s] <= hi_x)
+    if not m.any():
+        return None
+    return float(S[m, w.s].min()), float(S[m, w.s].max())
+
+
+def _wheel_shapes(V, F, w: Wheel, sd, xs, rs, h: float):
+    """What of the skin is wheel w, as closed solids to be joined: within TREAD of its radius,
+    everything over the slices where its lower arc has anything that near its axis (its rim,
+    spokes and hub, whatever is fused to them); beyond, its tyre as tyre_band measured it,
+    turned about its axis, half a voxel (the skin's own rounding) further out and in, never
+    beyond the cut round its tread. Where the closing or the generator fused the tyre to its
+    arch or to the body inside it, the wheel there is the turned shape of its free lower arc.
+    Returns the solids, or None (no tyre measured)."""
+    idx, rin, rout = tyre_band(sd, xs, rs, h)
+    if not idx:
+        return None
+    m = 0.5 * h
+    T = TREAD * w.R
+    top = w.R + WHEEL_GAP * h
+    lo_x, hi_x = float(xs[0] - 0.5 * h), float(xs[-1] + 0.5 * h)
+    shapes = []
+    hub = _hub_span(V, F, w, lo_x, hi_x, h)
+    if hub is not None:
+        xa, xb = max(hub[0] - m, lo_x), min(hub[1] + m, hi_x)
+        if xb - xa > h:
+            shapes.append(_rod(w, xa, xb, T))
+    # beyond: each run of slices with tyre, turned
+    runs, cur = [], [0]
+    for q in range(1, len(idx)):
+        if idx[q] == idx[q - 1] + 1:
+            cur.append(q)
+        else:
+            runs.append(cur)
+            cur = [q]
+    runs.append(cur)
+    for run in runs:
+        ro = np.minimum(np.array([rout[q] for q in run]) + m, top)
+        ri = np.array([T - h if rin[q] is None or rin[q] - m <= T + h else rin[q] - m for q in run])
+        ok = ro > ri + 0.5 * h
+        if not ok.any():
+            continue
+        x = xs[[idx[q] for q in run]]
+        X = np.concatenate([[max(x[0] - 0.5 * h - m, lo_x)], x, [min(x[-1] + 0.5 * h + m, hi_x)]])
+        ro = np.maximum(ro, ri + 0.5 * h)
+        shapes.append(_lathe(w, X, np.concatenate([[ri[0]], ri, [ri[-1]]]),
+                             np.concatenate([[ro[0]], ro, [ro[-1]]])))
+    return shapes or None
+
+
+def _round_off(Vw, Fw, w: Wheel, h: float) -> float:
+    """How far the wheel's tyre (beyond TREAD of its radius from its axis) lies from the wheel
+    itself once turned a quarter and half a turn about its axis (p99 of the distance, model
+    units, over points a voxel apart): 0 for a wheel that is round."""
+    P, _f = _face_samples(Vw, Fw, h)
+    ya, za = P[:, w.a] - w.centre[w.a], P[:, 2] - w.centre[2]
+    out = np.hypot(ya, za) > TREAD * w.R
+    if not out.any():
+        return 0.0
+    turned = []
+    for deg in (90.0, 180.0):
+        c, sn = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+        Q = P[out].copy()
+        Q[:, w.a] = w.centre[w.a] + ya[out] * c - za[out] * sn
+        Q[:, 2] = w.centre[2] + ya[out] * sn + za[out] * c
+        turned.append(Q)
+    Q = np.concatenate(turned)
+    d = np.abs(_on_main(lambda: _distance_main(Q, Vw, Fw, h)))
+    return float(np.percentile(d, 99))
 
 
 # ----------------------------------------------------------------------------- the car
@@ -1067,6 +1486,7 @@ class CarPiece:
         self.axis = None
         self.checks: dict = {}
         self.mends: dict = {}
+        self.round = 0.0           # (a wheel: how far its tyre lies from itself turned, p99, unit frame)
 
 
 class Car:
@@ -1096,6 +1516,7 @@ class Car:
         self.rung = None             # how the budget was spread in the result kept (RUNGS)
         self.tried: list = []        # (rung, what failed or None), in the order tried
         self.rung_checks: dict = {}  # each rung's checks per piece (for a harness to compare)
+        self.rung_gates: dict = {}   # ... and its gates (the report gives those of the rung named)
 
     @property
     def results(self) -> list:
@@ -1115,15 +1536,16 @@ class Car:
         if self.refused is not None:
             what, where = self.refused
             out.append(("bad", "Vehicle: not rebuilt, mesh kept as it was"))
-            out.append(("bad", _fit(f"  {what}")))
+            out += _wrap("bad", f"  {what}")
             if where:
-                out.append(("", _fit(f"  ({where})")))
+                out += _wrap("", f"  ({where})")
         out += self.done
         return out
 
 
 def _say_rows(C: Car, *rows) -> None:
-    C.done += [(lv, _fit(t)) for lv, t in rows]
+    for lv, t in rows:
+        C.done += _wrap(lv, t)
 
 
 def _clock(C: Car, stage: str, t: float, add: bool = False) -> None:
@@ -1162,10 +1584,10 @@ def _car_work(sources, budget: int, *, gets_in: bool = False, pixels: int = PIXE
     except Stopped:
         raise
     except MemoryError:
-        return C.refuse(_fit(f"{C.stage}: ran out of memory"), C.where)
+        return C.refuse(f"{C.stage}: ran out of memory", C.where)
     except Exception as exc:                          # noqa: BLE001  (said, not raised)
         print(f"[forge] vehicle: {C.stage} failed: {exc!r}")
-        return C.refuse(_fit(f"{C.stage}: stopped on an error"), C.where)
+        return C.refuse(f"{C.stage}: stopped on an error", C.where)
 
 
 def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -> Car:
@@ -1190,8 +1612,10 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
     t = time.time()
     say("Vehicle: cleaning the skin")
     rep, keep, _merged = H.weld_seams(U, allF)
+    _tick()
     Fw = rep[allF][keep]
     lab, ids = _labelled_shells(Fw, len(U))
+    _tick()
     lo_s = np.full((len(U), 3), np.inf)
     hi_s = np.full((len(U), 3), -np.inf)
     for k in range(3):
@@ -1216,20 +1640,16 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
         return C.refuse("Clean skin: no closed surface came out")
     used = np.unique(Fs)
     say("Vehicle: clean skin, what it lost")
-    dv = np.zeros(len(U))
-    dv[used] = _on_main(lambda: _distance_main(U[used], Vk, Fk, h))
-    df = dv[Fs]
-    lost_out = df.min(1) > LOST * h
-    lost_in = df.max(1) < -LOST * h
-    del dv, df
+    longest = np.zeros(len(Fs))
+    for k in range(3):
+        longest = np.maximum(longest, np.linalg.norm(U[Fs[:, (k + 1) % 3]] - U[Fs[:, k]], axis=1))
+    dv, pts, thin = _lost_outside(U, Fs, used, longest, Vk, Fk, h)
+    lost_in = dv[Fs].max(1) < -LOST * h
+    del dv
     C.inside_faces = int(lost_in.sum())
+    pts = pts if len(pts) else None
     C.times["skin_first"] = round(time.time() - tt, 2)
     tt = time.time()
-    pts = None
-    if lost_out.any():
-        _sl, sid = _labelled_shells(Fs[lost_out], len(U))
-        C.sheets = int(len(sid))
-        pts = _samples(U, Fs[lost_out], 0.5 * h)
     # the closing: never wider than the outline may move (OUTLINE_MAX pixels)
     L0 = math.sqrt(max(_area(Vk, Fk), 1e-30) / (EQ_TRI * C.budget))
     close = min(CLOSE * L0, OUTLINE_MAX * h)
@@ -1259,10 +1679,24 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
     C.times["skin_close"] = round(time.time() - tt, 2)
     tt = time.time()
     Vk, Fk, C.cavities = _clean_shells(Vk, Fk, h)
+    # what a grid pass after the first one lost (the closing, a rod about a voxel thick the
+    # first pass caught narrower than it is): made a thin solid the same way, then checked
+    say("Vehicle: clean skin, what the closing lost")
+    _dv, pts, thin2 = _lost_outside(U, Fs, used, longest, Vk, Fk, h)
+    del _dv
+    if len(pts):
+        Vk, Fk = _on_main(lambda: _sdf_main(Vk, Fk, h, points=pts, radius=SHEET_VOXELS * h))
+        Vk, Fk, _c = _clean_shells(Vk, Fk, h)
+        thin = np.union1d(thin, thin2)
+    del pts, longest
+    if len(thin):
+        _sl, sid = _labelled_shells(Fs[thin], len(U))
+        C.sheets = int(len(sid))
+    C.times["skin_lost"] = round(time.time() - tt, 2)
     n_open, n_bad = _open_and_broken(Vk, Fk)
     if not len(Fk) or n_open or n_bad:
         _clock(C, "skin", t)
-        return C.refuse(f"Clean skin: not closed ({n_open} open, {n_bad} broken edges)")
+        return C.refuse(f"Clean skin: {n_open} open, {n_bad} broken edges")
     say("Vehicle: clean skin, checking the outline")
     views = _views(U, Fs, pixels)
     o = _outline_vs(views, Vk, Fk, pixels)
@@ -1270,7 +1704,7 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
     C.times["skin_check"] = round(time.time() - tt, 2)
     if o["p99"] > OUTLINE_PX or o["max"] > OUTLINE_MAX:
         _clock(C, "skin", t)
-        return C.refuse(_fit(f"Clean skin: outline {o['p99']:.0f} px off (max {o['max']:.0f})"))
+        return C.refuse(*_outline_fail("Clean skin: outline", o, OUTLINE_MAX, views))
     inside = None
     if C.gets_in and lost_in.any():
         say("Vehicle: the inside")
@@ -1282,14 +1716,14 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
             n_open, n_bad = _open_and_broken(Vi, Fi)
             if n_open or n_bad:
                 _clock(C, "skin", t)
-                return C.refuse(f"Inside: not closed ({n_open} open, {n_bad} broken edges)", "the inside")
+                return C.refuse(f"Inside: {n_open} open, {n_bad} broken edges", "the inside")
             inside = (Vi, Fi)
     holes = f"Clean skin: {C.holes:,} holes closed" if C.holes else "Clean skin: closed, no holes"
     _say_rows(C, ("ok", holes))
     if C.loose:
         _say_rows(C, ("", f"Loose bits: {C.loose:,} dropped"))
     if C.sheets:
-        _say_rows(C, ("", f"Open sheets: {C.sheets:,} made thin solids"))
+        _say_rows(C, ("", f"Thin parts: {C.sheets:,} made thin solids"))
     if C.gets_in:
         _say_rows(C, ("", "Inside: kept as its own piece" if inside is not None else "Inside: none found"))
     elif C.inside_faces:
@@ -1306,17 +1740,34 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
     pieces = []
     if wheels:
         say(f"Vehicle: cutting {len(wheels)} wheels")
+        # the body loses a round a little larger than each tread, across its whole span; the
+        # wheel is what of the skin lies within its own shape turned about its axis (a band the
+        # closing fused over the tread, above the axle, belongs to neither)
         cuts = [_cylinder(w, lo, hi, h) for w in wheels]
-        try:
-            (Vb, Fb), inner = _on_main(lambda: _cut_main(Vk, Fk, cuts))
-            pieces = _wheel_pieces(Vb, Fb, inner, wheels, h)
-        except Stopped:
-            raise
-        except Exception as exc:                         # noqa: BLE001  (said, not raised)
-            pieces, C.wheel_why = [], "the cut failed"
-        if not C.wheel_why and isinstance(pieces, str):
-            pieces, C.wheel_why = [], pieces
+        bands = [_band_points(w, lo, hi, h) for w in wheels]
+        sd = _on_main(lambda: _distance_main(np.concatenate([b[0] for b in bands]), Vk, Fk, h))
+        shapes, at = [], 0
+        for w, (P, xs, rs) in zip(wheels, bands):
+            _tick()
+            d = sd[at:at + len(P)].reshape(len(xs), len(rs), -1)
+            at += len(P)
+            shapes.append(_wheel_shapes(Vk, Fk, w, d, xs, rs, h))
+        if any(sh is None for sh in shapes):
+            w = wheels[[sh is None for sh in shapes].index(True)]
+            C.wheel_why = f"the {w.name} could not be measured"
+        else:
+            try:
+                (Vb, Fb), inner = _on_main(lambda: _cut_main(Vk, Fk, cuts, shapes, h))
+                pieces = _wheel_pieces(Vb, Fb, inner, wheels, h, SURFACE * L0)
+            except Stopped:
+                raise
+            except Exception as exc:                     # noqa: BLE001  (said, not raised)
+                print(f"[forge] vehicle: the wheel cut failed: {exc!r}")
+                pieces, C.wheel_why = [], "the cut failed"
+            if not C.wheel_why and isinstance(pieces, str):
+                pieces, C.wheel_why = [], pieces
     if pieces:
+        C.gates["wheel_round"] = round(max(p.round for p in pieces[1:]) / L0, 3)     # (target edges)
         _say_rows(C, ("ok", f"Wheels: {len(wheels)} found, each its own piece"))
     else:
         pieces = [CarPiece("the body", "body", Vk, Fk)]
@@ -1358,7 +1809,7 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
             p.result, p.L, p.mends = _reduce(p.V, p.F, p.share)
     _clock(C, "reduce", t)
     names = "the body" if len(shown) == 1 else f"the body and {len(shown) - 1} wheels"
-    first = None
+    first = first_rung = None
     for rung in RUNGS if len(shown) > 1 else RUNGS[-1:]:
         t = time.time()
         C.stage = "Reducing"
@@ -1384,13 +1835,16 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
         _clock(C, "checks", t, add=True)
         C.tried.append((rung, list(fail) if fail else None))
         C.rung_checks[rung] = {p.name: dict(p.checks) for p in pieces}
+        C.rung_gates[rung] = dict(C.gates)
         if fail is None:
             C.rung = rung
             break
-        first = first or fail
+        if first is None:
+            first, first_rung = fail, rung
     C.times["total"] = round(time.time() - t_all, 2)
     C.peak["total"] = round(_peak_mb(), 1)
     if C.rung is None:
+        C.gates = dict(C.rung_gates.get(first_rung, C.gates))     # (the numbers of the rung said)
         return C.refuse(*first)
     if len(shown) > 1:
         _say_rows(C, ("", "Budget: body and wheels reduced together" if C.rung == "together"
@@ -1448,32 +1902,35 @@ def _checks(C: Car, pieces: list, views, pixels: int):
     for p in pieces:
         k = p.checks
         if k["open"] or k["broken"]:
-            return _fit(f"Not closed: {k['open']} open, {k['broken']} broken edges"), p.name
+            return f"Not closed: {k['open']} open, {k['broken']} broken edges", p.name
         if k["under8"]:
-            return _fit(f"Slivers: {k['under8']} corners under 8 degrees"), p.name
+            return f"Slivers: {k['under8']} corners under 8 degrees", p.name
         if k["surface"] > SURFACE:
-            return _fit(f"Surface: {k['surface']:.2f} target edges off"), p.name
+            return f"Surface: {k['surface']:.2f} target edges off, {SURFACE:.2f} allowed", p.name
     if C.gates["thin_share"] > THIN_SHARE_MAX:
         worst = max(pieces, key=lambda p: (p.checks["thin_curved"] / max(p.checks["curved"], 1), -pieces.index(p)))
-        return _fit(f"Thin on curves: {100 * C.gates['thin_share']:.1f}% under 15 degrees"), worst.name
+        return (f"Thin on curves: {100 * C.gates['thin_share']:.1f}% under 15 degrees, "
+                f"{100 * THIN_SHARE_MAX:.0f}% allowed"), worst.name
     if o["p99"] > OUTLINE_PX or o["max"] > omax:
-        return _fit(f"Outline: {o['p99']:.0f} px off from 8 views (max {o['max']:.0f})"), ""
+        return _outline_fail("Outline:", o, omax, views, pieces)
     if abs(C.tris / C.budget - 1.0) > BUDGET_TOL:
-        return _fit(f"Triangles: {C.tris:,} of {C.budget:,}"), ""
+        return f"Triangles: {C.tris:,} of {C.budget:,}, {100 * BUDGET_TOL:.0f}% off allowed", ""
     return None
 
 
-def _wheel_pieces(Vb, Fb, inner, wheels: list, h: float):
+def _wheel_pieces(Vb, Fb, inner, wheels: list, h: float, round_max: float = math.inf):
     """The body and wheel pieces after the cut, each checked: closed, no edge of three faces, a
-    wheel holding its centre. A bit of a wheel the cut left on the body (outside the cut round
-    its tread) goes with that wheel. Returns the pieces, or the reason (text) they are not used."""
+    wheel holding its centre and round (its tyre turned a quarter and half a turn about its axis
+    lies within `round_max` of itself, p99: the surface gate). A bit the cut left on the body
+    round a wheel (outside the cut round its tread) is part of neither: it would not turn with
+    the wheel, and the wheel would not be round with it; it goes (the outline check sees it if it
+    showed). Returns the pieces, or the reason (text) they are not used."""
     Vb, Fb = np.asarray(Vb, np.float64), np.asarray(Fb, np.int64)
     if not len(Fb):
         return "nothing of the body was left"
     lab, ids = _labelled_shells(Fb, len(Vb))
     areas = np.array([_area(Vb, Fb[lab == s]) for s in ids])
     main = ids[int(np.argmax(areas))]
-    extra = [[] for _ in wheels]
     body_keep = lab == main
     for s in ids.tolist():
         if s == main:
@@ -1486,22 +1943,16 @@ def _wheel_pieces(Vb, Fb, inner, wheels: list, h: float):
             if (r <= w.R + 3.0 * WHEEL_GAP * h).all() and (x >= -2.0 * WHEEL_GAP * h).all():
                 home = j
                 break
-        if home >= 0:
-            extra[home].append(Fb[lab == s])
-        else:
+        if home < 0:
             body_keep |= lab == s
     Vbody, Fbody = _compact(Vb, Fb[body_keep])
     n_open, n_bad = _open_and_broken(Vbody, Fbody)
     if n_open or n_bad:
         return f"the body is not closed after the cut ({n_open + n_bad} edges)"
     out = [CarPiece("the body", "body", Vbody, Fbody)]
-    for j, (w, (Vw, Fw)) in enumerate(zip(wheels, inner)):
+    for w, (Vw, Fw) in zip(wheels, inner):
+        _tick()
         Vw, Fw = np.asarray(Vw, np.float64), np.asarray(Fw, np.int64)
-        if extra[j]:
-            Fx = np.concatenate(extra[j])
-            Vx, Fx = _compact(Vb, Fx)
-            Fw = np.concatenate([Fw, Fx + len(Vw)])
-            Vw = np.concatenate([Vw, Vx])
         if not len(Fw):
             return f"nothing came out for the {w.name}"
         n_open, n_bad = _open_and_broken(Vw, Fw)
@@ -1510,7 +1961,11 @@ def _wheel_pieces(Vb, Fb, inner, wheels: list, h: float):
         lo, hi = Vw.min(0), Vw.max(0)
         if ((w.centre < lo - h) | (w.centre > hi + h)).any():
             return f"the {w.name} does not hold its centre"
-        out.append(CarPiece(w.name, "wheel", Vw, Fw, w))
+        p = CarPiece(w.name, "wheel", Vw, Fw, w)
+        p.round = _round_off(Vw, Fw, w, h)
+        if p.round > round_max:
+            return f"the {w.name} is not round"
+        out.append(p)
     return out
 
 

@@ -3,7 +3,9 @@
 V1: the clean skin is closed (no open edge, no edge of three faces); the box inside the body is
 gone with 'Player gets in' off and kept as its own closed piece with it on; the four wheels (one
 melted into the body) are pieces of their own, named plainly, each pivot within 5% of the
-wheel's radius of its middle and its spin axis across the car; the triangles within 10% of the
+wheel's radius of its middle and its spin axis across the car, and round (its tyre turned a
+quarter and half a turn about its pivot lies within the surface gate of itself, the melted wheel
+too, whose tread the body held); the triangles within 10% of the
 budget; no corner under 8 degrees and at most 1% thin triangles on curves; the outline within
 1 pixel (p99); every edge of 60 degrees or more is sharp; the rows at most 44 characters.
 
@@ -102,6 +104,48 @@ def test_v1_wheels_are_pieces_with_their_pivots(car):
         assert np.linalg.norm(V[:, 1:] - np.asarray(centre)[1:], axis=1).max() < 1.1 * RADIUS
 
 
+def _turned_off(V, F, centre, a: int, R: float, step: float) -> float:
+    """How far the tyre of the closed wheel V, F (its surface beyond 0.8 R from its axis, across
+    the car, through `centre`) lies from the wheel once turned a quarter and half a turn about
+    that axis: p99 of the distance over points `step` apart."""
+    from mathutils.bvhtree import BVHTree
+    V, F = np.asarray(V, np.float64), np.asarray(F, np.int64)
+    A, B, C = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    n = np.ceil(np.maximum(np.linalg.norm(B - A, axis=1), np.linalg.norm(C - A, axis=1)) / step).astype(int)
+    rng = np.random.default_rng(0)
+    pick = np.repeat(np.arange(len(F)), np.maximum(n, 1) ** 2)
+    u, v = rng.random(len(pick)), rng.random(len(pick))
+    flip = u + v > 1.0
+    u[flip], v[flip] = 1.0 - u[flip], 1.0 - v[flip]
+    P = np.concatenate([V, A[pick] + u[:, None] * (B - A)[pick] + v[:, None] * (C - A)[pick]])
+    y, z = P[:, a] - centre[a], P[:, 2] - centre[2]
+    out = np.hypot(y, z) > 0.8 * R
+    bvh = BVHTree.FromPolygons(V.tolist(), F.tolist())
+    d = []
+    for deg in (90.0, 180.0):
+        c, s = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+        Q = P[out].copy()
+        Q[:, a] = centre[a] + y[out] * c - z[out] * s
+        Q[:, 2] = centre[2] + y[out] * s + z[out] * c
+        d += [bvh.find_nearest(q)[3] for q in Q.tolist()]
+    return float(np.percentile(d, 99))
+
+
+def test_v1_wheels_are_round(car):
+    """The front right wheel was melted into the body: the clean skin's closing fused its tread to
+    the body above its axle. Each wheel, as cut, turned a quarter and half a turn about its pivot,
+    lies within the surface gate of itself (the gate the reduction then keeps it within)."""
+    h = 1.0 / PX                                                                 # (unit frame)
+    assert car.gates["wheel_round"] <= H.SURFACE, car.gates
+    for p in car.pieces:
+        if p.kind != "wheel":
+            continue
+        w = p.wheel
+        L = p.L / car.frame.s
+        off = _turned_off(p.V, p.F, w.centre, w.a, w.R, 0.5 * h)
+        assert off <= H.SURFACE * L, (p.name, round(off / h, 2), round(H.SURFACE * L / h, 2))
+
+
 def test_v1_hard_edges_are_sharp(car):
     for p in car.pieces:
         r = p.result
@@ -196,6 +240,70 @@ def test_v1_outline_moves_by_a_pinhole_size():
     assert VH._moved(a, c) == 3.0
 
 
+def _box(lo, hi):
+    """A closed box (8 points, 12 triangles, outward)."""
+    x0, y0, z0 = lo
+    x1, y1, z1 = hi
+    V = np.array([(x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)], np.float64)
+    F = np.array([(0, 1, 3), (0, 3, 2), (4, 6, 7), (4, 7, 5), (0, 4, 5), (0, 5, 1),
+                  (2, 3, 7), (2, 7, 6), (0, 2, 6), (0, 6, 4), (1, 5, 7), (1, 7, 3)], np.int64)
+    return V, F
+
+
+def test_v1_rows_wrap_between_words():
+    """A row longer than the panel is wrapped between words, never cut: every row at most 44
+    characters, every word kept, the level on the first row only."""
+    C = VH.Car()
+    long = "Wheels: the front right wheel could not be measured on its lower arc"
+    VH._say_rows(C, ("warn", long), ("", "  (" + long + ")"))
+    rows = C.rows()
+    assert all(len(t) <= 44 for _lv, t in rows), rows
+    assert " ".join(t.strip() for _lv, t in rows) == long + " (" + long + ")", rows
+    assert [lv for lv, _t in rows][:2] == ["warn", ""], rows
+
+
+def test_v1_outline_refusal_says_the_limit_and_where():
+    """An outline refusal says the number that failed with its limit, and where: the part of the
+    car (front, back; left, right; top) and the view."""
+    V, F = _box((-0.225, -0.5, -0.125), (0.225, 0.5, 0.125))
+    views = VH._views(V, F, 128)
+    W = V.copy()
+    W[np.argmax(W @ (1.0, -1.0, 1.0))] += (0.06, -0.06, 0.06)        # the top front left corner out
+    o = VH._outline_vs(views, W, F, 128)
+    why, where = VH._outline_fail("Outline:", o, 2.0, views)
+    if o["p99"] > H.OUTLINE_PX:
+        assert why == f"Outline: {o['p99']:.0f} px off, {H.OUTLINE_PX:.0f} allowed", why
+    else:
+        assert why == f"Outline: moved {o['max']:.0f} px, 2 allowed", why
+    assert where.startswith("top front left, view ") and where.endswith(" of 8"), where
+    C = VH.Car()
+    C.refuse(why, where)
+    rows = [t for _lv, t in C.rows()]
+    assert rows[1:] == ["  " + why, f"  ({where})"] and all(len(t) <= 44 for t in rows), rows
+
+
+def test_v1_a_thin_antenna_is_kept():
+    """A rod thinner than the skin's voxel (an antenna, 0.77 voxels across at PX) has faces whose
+    corners all lie on the closed skin (at its foot and its tip) while their middles are lost:
+    the clean skin keeps it as a thin solid, the run passes, and the antenna is still there."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    co, tris = _source()
+    t = 0.77 / PX
+    Va, Fa = _box((0.15 - t / 2, 0.1 - t / 2, 0.37), (0.15 + t / 2, 0.1 + t / 2, 0.48))
+    C = VH.rebuild_car([(np.concatenate([co, Va]), np.concatenate([tris, Fa + len(co)]), None)], BUDGET,
+                       pixels=PX)
+    assert C.refused is None, C.rows()
+    rows = [t for _lv, t in C.rows()]
+    assert "Thin parts: 2 made thin solids" in rows or "Thin parts: 1 made thin solids" in rows, rows
+    whole = H._assemble([p.result for p in C.pieces])
+    tree = BVHTree.FromPolygons(whole.V.tolist(), whole.tris.tolist())
+    h = C.frame.s / PX
+    P = VH._samples(Va, Fa, 0.25 * h)
+    near = np.array([tree.find_nearest(Vector(q))[3] < 2.0 * h for q in P.tolist()])
+    assert near.mean() >= 0.95, near.mean()
+
+
 # ------------------------------------------------------------------------------------- V2
 
 def _refused(C, what: str, where: str = ""):
@@ -227,6 +335,25 @@ def test_v2_reduction_failure(monkeypatch):
     _refused(_run(), "Reducing: stopped on an error", "the body and 4 wheels")
 
 
+def test_v2_a_wheel_not_round_stays_in_the_body(monkeypatch):
+    """A wheel whose tyre, turned, does not lie on itself within the surface gate is not cut
+    off: the wheels stay in the body and the row says which wheel failed."""
+    real = VH._round_off
+
+    def off(Vw, Fw, w, h):
+        return float("inf") if w.name == "front right wheel" else real(Vw, Fw, w, h)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("forced")
+    monkeypatch.setattr(VH, "_round_off", off)
+    monkeypatch.setattr(VH, "_reduce", boom)            # (the run ends after the wheels)
+    C = _run()
+    rows = [t for _lv, t in C.rows()]
+    assert "Wheels: 4 found, left in the body" in rows, rows
+    assert "  (the front right wheel is not round)" in rows, rows
+    assert [p.kind for p in C.pieces] == ["body"], [p.name for p in C.pieces]
+
+
 def test_v2_checks_failure(monkeypatch):
     """A reduction that leaves slivers (Blender's collapse alone) is refused by the checks."""
     def crude(V, F, share):
@@ -238,6 +365,8 @@ def test_v2_checks_failure(monkeypatch):
     C = _run()
     assert C.refused is not None and C.refused[0].startswith(("Slivers: ", "Thin on curves: ")), C.rows()
     _refused(C, C.refused[0], C.refused[1])
+    rung, fail = next((r, f) for r, f in C.tried if f)                  # the first rung that failed
+    assert tuple(fail) == tuple(C.refused) and C.gates == C.rung_gates[rung], (C.tried, C.gates)
 
 
 def test_v2_step4_keeps_the_mesh_as_it_was(monkeypatch):
