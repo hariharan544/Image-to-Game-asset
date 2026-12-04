@@ -147,9 +147,9 @@ def _part_points(src) -> np.ndarray:
     return np.array([v.co[:] for v in src.vertices])[m]
 
 
-def mirror_shares(me, x0: float, src, face=None) -> dict:
+def mirror_shares(me, x0: float, src, face=None, tol: float = 1e-3) -> dict:
     """How mirrored the result is: on the body's own shell (the largest), the share of points
-    whose mirror image across x = x0 is a point of the mesh within 1e-3 of the local edge -
+    whose mirror image across x = x0 is a point of the mesh within `tol` of the local edge -
     outside every part's join band (BAND local edges round the original part, or round its
     mirror image), and on the face (`face`: a mask on the result)."""
     import bmesh
@@ -164,7 +164,7 @@ def mirror_shares(me, x0: float, src, face=None) -> dict:
     loc /= np.maximum(cnt, 1)
     kd = _kd(co)
     d = np.array([kd.find((-p[0], p[1], p[2]))[2] for p in co])
-    ok = d <= 1e-3 * loc
+    ok = d <= tol * loc
     bm = bmesh.new()
     bm.from_mesh(me)
     shell = np.zeros(len(co), int) - 1
@@ -264,9 +264,10 @@ def test_several_one_sided_parts_on_both_halves(monkeypatch):
         got = r["rebuilt"]
         names = [j["name"] for j in got]
         assert "extra_l" in names and "horn_l" in names and any("right" in n for n in names), names
+        said = " ".join(t.strip() for t in rows)                 # (a long row wraps)
         for j in got:
             assert j["rung"] in retopo.RUNG_WORDS, j
-            assert any(t.strip().endswith(retopo.RUNG_WORDS[j["rung"]]) for t in rows), (j, rows)
+            assert f": {retopo.RUNG_WORDS[j['rung']]}" in said, (j, rows)
         assert rescue.mesh_defects(ob.data) == (0, 0, 0) and not r["stacked"], r
         off = _off(src, ob.data, _part_points(src))
         assert np.percentile(off, 95) <= 0.5 * TAIL_R and off.max() <= 2 * TAIL_R, \
@@ -283,9 +284,11 @@ def _fp(me) -> tuple:
 @pytest.mark.parametrize("fail", ["remesh", "checks"])
 def test_a_failed_part_never_unmirrors_and_is_never_lost(monkeypatch, fail):
     """S3: the tail's remesh made to fail, or every check of its rungs (one skin W1/W2, then its
-    own piece): the body stays mirrored, the tail falls down the ladder to the original part
-    reduced (never lost), and each refused rung leaves the mesh exactly as it was before that
-    rung (fingerprints at the start of each rung are the same)."""
+    own piece, then the original part reduced): the body stays mirrored, the tail falls down the
+    ladder to the original part reduced (never lost), and each refused rung leaves the mesh
+    exactly as it was before that rung (fingerprints at the start of each rung are the same).
+    The floor refused too, its whole place is cleared and it is tried once more; refused again,
+    it is kept all the same and its row says to check its join."""
     from forge_bpy import rescue, retopo
     seen: list = []
     if fail == "checks":
@@ -309,14 +312,17 @@ def test_a_failed_part_never_unmirrors_and_is_never_lost(monkeypatch, fail):
         assert ob.get("forge_symmetry_x") and r["fit_target"]["mirror"] == "right", rows
         (j,) = r["rebuilt"]
         assert j["rung"] == "original" and "    Tail: original kept, reduced" in rows, (j, rows)
+        tried = [t for t in j["tried"] if not t.startswith("laid on the original")]   # (a raised tail)
         if fail == "remesh":
-            assert j["tried"] == ["its remesh failed"], j
+            assert tried == ["its remesh failed"] and not j.get("unchecked"), j
             assert [w for w, _f in seen] == ["attach"], seen
         else:
-            assert any(t.startswith("welded W") and t.endswith("off the original") for t in j["tried"]), j
-            assert "own piece: its rebuilt shape is off the original" in j["tried"], j
-            assert [w for w, _f in seen] == ["weld", "attach", "attach"], seen
-            assert len({f for _w, f in seen}) == 1, seen
+            assert any(t.startswith("welded W") and t.endswith("off the original") for t in tried), j
+            assert "own piece: its rebuilt shape is off the original" in tried, j
+            assert "original kept: its rebuilt shape is off the original" in tried, j
+            assert j.get("unchecked") and "    (kept all the same: check its join)" in rows, (j, rows)
+            assert [w for w, _f in seen] == ["weld", "attach", "attach", "attach"], seen
+            assert len({f for _w, f in seen[:3]}) == 1, seen
         off = _off(src, ob.data, _part_points(src))
         assert np.percentile(off, 95) <= 0.5 * TAIL_R and off.max() <= 2 * TAIL_R, \
             (np.percentile(off, 95) / TAIL_R, off.max() / TAIL_R)
@@ -655,3 +661,245 @@ def test_a_part_that_holds_skin_comes_back_once_and_the_other_side_keeps_its_own
     finally:
         _free(src)
         bpy.ops.wm.read_homefile(use_empty=True)
+
+
+@pytest.mark.parametrize("where", ["both", "kept"])
+def test_a_part_that_cannot_be_cut_out_never_unmirrors_or_changes_the_side(monkeypatch, where):
+    """S3: the cut before the mirror refused (rescue.cut_out made to refuse) for every part on
+    both halves, or only for those reaching the half asked (right): the body is still mirrored,
+    from the right; a part left in the body is taken off after the mirror (it and the mirror's
+    copy cleared on the remeshed body) and joined back like every other, said in one row;
+    every part is there and the mesh is clean."""
+    from forge_bpy import rescue, retopo
+    real = rescue.cut_out
+
+    def cut_out(me, regions, report=None):
+        if "forge_src_index" not in me.attributes:          # (after the mirror: the real cut)
+            return real(me, regions, report)
+        co = retopo._co(me)
+        keep, refuse = {}, []
+        for k, m in regions.items():
+            m = np.asarray(m, bool)
+            if where == "both" or (m.any() and bool((co[m, 0] < 0).any())):
+                refuse.append(k)
+            else:
+                keep[k] = m
+        got = real(me, keep, report) if keep else []
+        for k in refuse:
+            if report is not None:
+                report.append((int(k), "cutting it out would leave the body open (forced)"))
+        return got
+    monkeypatch.setattr(rescue, "cut_out", cut_out)
+    ob, _plan, _prows, used, src, r = _go("right", S2, monkeypatch)
+    try:
+        rows = _rows_of(r)
+        assert ob.get("forge_symmetry_x") and r["fit_target"]["mirror"] == "right", rows
+        assert r["mirror_side"]["used"] == "right" and r["mirror_side"]["why"] == "as asked", r["mirror_side"]
+        assert "taken off after the mirror" in " ".join(t.strip() for t in rows), rows   # (wrapped)
+        assert max(len(t) for t in rows) <= 44, rows
+        names = [j["name"] for j in r["rebuilt"]]
+        assert "extra_l" in names and "horn_l" in names and any("right" in n for n in names), names
+        assert all(j["rung"] in retopo.RUNG_WORDS and j["rung"] != "mirrored" for j in r["rebuilt"]), r["rebuilt"]
+        assert rescue.mesh_defects(ob.data) == (0, 0, 0) and not r["stacked"], r
+        off = _off(src, ob.data, _part_points(src))
+        assert np.percentile(off, 95) <= 0.5 * TAIL_R and off.max() <= 2 * TAIL_R, \
+            (np.percentile(off, 95) / TAIL_R, off.max() / TAIL_R)
+    finally:
+        _free(src)
+
+
+def _zoo_run(body: str, side: str, monkeypatch):
+    """A test-zoo body planned for `side` and run with the remesher stand-in, the fit on (as the
+    add-on runs). (the run's record, the result mesh, the original kept, its labels per point,
+    the label names)."""
+    import zoo_baseline as ZB
+
+    from forge_bpy import retopo
+    monkeypatch.setattr(retopo, "_qr_part", _sym_qr())
+    ob, info = ZB.generator(body)()
+    S = ZB.as_forge_body(ob)
+    plan = dict(S.plan_parts(recompute=True, side=side))
+    ob.name = "Body_low"
+    ob["forge_role"], ob["forge_part"] = "low", "Body"
+    src = ob.data.copy()
+    src.use_fake_user = True
+    r = _run(dict(ARGS, symmetry=side))["parts"]["Body"]
+    return plan, r, ob, src, np.asarray(info["truth"]), list(info["labels"])
+
+
+def _labelled(me, src, truth):
+    """Each result point's label: its nearest original point's."""
+    kd = _kd([v.co[:] for v in src.vertices])
+    return truth[[kd.find(v.co)[1] for v in me.vertices]]
+
+
+@pytest.mark.parametrize("side", ["auto", "left", "right"])
+def test_a_pair_of_another_shape_keeps_each_twin_s_own_shape(monkeypatch, side):
+    """A full horn on the left and a stub on the right (a pair of another shape, each far below
+    a share of the body's surface): mirrored, one twin was copied over the other (the stub's
+    side stood 12.8 quad edges off its original, or the full horn was lost). Now each twin is a
+    one-sided part of its own, taken off and rebuilt from the original: under Auto, Left and
+    Right the body is mirrored and each horn's result matches its own original (the original's
+    points on the result within half a quad edge at p95; the result's points there within two
+    of the original at p95 - a reduced original part's plug runs under the skin)."""
+    from mathutils import Vector
+
+    from forge_bpy import rescue, retopo
+    import importlib
+    S = importlib.import_module("forge_send.steps")
+    plan, r, ob, src, truth, labels = _zoo_run("horns_asym", side, monkeypatch)
+    try:
+        rows = _rows_of(r)
+        assert ob.get("forge_symmetry_x") and max(len(t) for t in rows) <= 44, rows
+        me = ob.data
+        edge = retopo._median_edge(me)
+        lab = _labelled(me, src, truth)
+        t_o = retopo._faces_tree(src, np.ones(len(src.polygons), bool))
+        t_n = retopo._faces_tree(me, np.ones(len(me.polygons), bool))
+        co_o, co_n = retopo._co(src), retopo._co(me)
+        for name in ("horn_l", "horn_r"):
+            k = labels.index(name)
+            there = retopo._dist(t_n, co_o[truth == k]) / edge
+            back = np.array([t_o.find_nearest(Vector(p))[3] for p in co_n[lab == k]]) / edge
+            assert np.percentile(there, 95) <= 0.5, (name, np.percentile(there, 95), r.get("rebuilt"))
+            assert np.percentile(back, 95) <= 2.0, (name, np.percentile(back, 95), r.get("rebuilt"))
+        assert rescue.mesh_defects(ob.data) == (0, 0, 0) and not r["stacked"], r
+        twin = getattr(S, "TWIN_REBUILT_ROW", "")
+        assert plan.get("horn_l") == twin and sum(1 for w in plan.values() if w == twin) == 2, plan
+    finally:
+        _free(src)
+        bpy.ops.wm.read_homefile(use_empty=True)
+
+
+def _doubled_share(me, src, truth, k, edge) -> tuple:
+    """On the result's faces labelled k: (their area over the original's there, the share of it
+    with another sheet of the result within half an edge along the face's normal, sharing no
+    corner)."""
+    from mathutils.bvhtree import BVHTree
+    kd = _kd([v.co[:] for v in src.vertices])
+    co = [v.co[:] for v in me.vertices]
+    polys = [tuple(p.vertices) for p in me.polygons]
+    tree = BVHTree.FromPolygons(co, polys)
+    a_o = sum(f.area for f in src.polygons if truth[kd.find(f.center)[1]] == k)
+    a_n = dbl = 0.0
+    for f in me.polygons:
+        if truth[kd.find(f.center)[1]] != k:
+            continue
+        a_n += f.area
+        for sgn in (1.0, -1.0):
+            hit = tree.ray_cast(f.center + f.normal * (sgn * 1e-4 * edge), f.normal * sgn, 0.5 * edge)
+            if hit[0] is not None and hit[2] != f.index and not (set(polys[hit[2]]) & set(polys[f.index])):
+                dbl += f.area
+                break
+    return a_n / max(a_o, 1e-300), dbl / max(a_n, 1e-300)
+
+
+@pytest.mark.parametrize("side", ["left", "auto"])
+def test_the_other_side_s_own_skin_is_never_laid_over_the_body(monkeypatch, side):
+    """A shield on the left forearm (no clean cut), mirrored from the left: the mirror copies the
+    cut's patched root over the bare right forearm, so that skin comes back from the original.
+    It is skin, not a part: it never comes back as its own piece over the body's copy (it did,
+    as loose patches of original skin: the bare forearm had 1.33 times its area, 11% of it a
+    second sheet within half an edge, and every check called it clean). The bare forearm keeps
+    about its own area (within 20%) and no second sheet (2% at most), the mesh is clean."""
+    from forge_bpy import rescue, retopo
+    _plan, r, ob, src, truth, labels = _zoo_run("forearm_shield", side, monkeypatch)
+    try:
+        assert ob.get("forge_symmetry_x"), _rows_of(r)
+        twins = [j for j in r.get("rebuilt", []) if int(j["part"]) >= retopo.RB_TWIN]
+        ratio, dbl = _doubled_share(ob.data, src, truth, labels.index("arm_r"), retopo._median_edge(ob.data))
+        assert ratio <= 1.2 and dbl <= 0.02, (round(ratio, 3), round(dbl, 3), twins)
+        assert rescue.mesh_defects(ob.data) == (0, 0, 0) and not r["stacked"], r
+        assert twins and all(j["rung"] in ("laid", "W1", "W2", "W3", "W4", "mirrored") for j in twins), twins
+    finally:
+        _free(src)
+        bpy.ops.wm.read_homefile(use_empty=True)
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_the_floor_is_checked_before_it_is_kept(monkeypatch, refuse):
+    """The last rung, the original part reduced, is checked like every rung: the tail's remesh made
+    to fail, it is reached; right after it is joined - before the final gate's tidy - the mesh
+    has no opening, broken edge, loose point or face on faces. Its checks made to refuse too, its
+    whole place is cleared and it is tried again; refused again it is kept all the same (a part
+    is never lost), and its row says to check it."""
+    from forge_bpy import retopo
+    after: list = []
+    real = retopo._join_part
+
+    def join(obj, *a, **k):
+        rec = yield from real(obj, *a, **k)
+        after.append(retopo._defects(obj.data))
+        return rec
+    monkeypatch.setattr(retopo, "_join_part", join)
+    if refuse:
+        real_checks = retopo._part_checks
+
+        def checks(*a, **k):
+            why = real_checks(*a, **k)
+            return why or "it would go over the triangle budget"
+        monkeypatch.setattr(retopo, "_part_checks", checks)
+    ob, _plan, _prows, used, src, r = _go("right", S1, monkeypatch, _sym_qr(fail="_rebuild"))
+    try:
+        rows = _rows_of(r)
+        (j,) = r["rebuilt"]
+        assert j["rung"] == "original" and "    Tail: original kept, reduced" in rows, (j, rows)
+        assert ob.get("forge_symmetry_x"), rows
+        if refuse:
+            assert j.get("unchecked") and "    (kept all the same: check its join)" in rows, (j, rows)
+            assert sum(1 for t in j["tried"] if t.startswith("original kept:")) == 1, j
+        else:
+            assert not j.get("unchecked"), j
+            (d,) = after
+            assert tuple(d) == (0, 0, 0, 0), (d, j)
+        off = _off(src, ob.data, _part_points(src))
+        assert np.percentile(off, 95) <= 0.5 * TAIL_R and off.max() <= 2 * TAIL_R, \
+            (np.percentile(off, 95) / TAIL_R, off.max() / TAIL_R)
+    finally:
+        _free(src)
+
+
+@pytest.mark.parametrize("side", ["right", "auto"])
+def test_a_mirrored_body_over_its_budget_is_reduced_while_still_mirrored(monkeypatch, side):
+    """A body with no part taken off, the remesher giving it three times the triangles first
+    asked, whatever its re-run asks (a count is a target, not a cap): mirrored from the right
+    with its own middle off x = 0 (by 1% of its size), or left to the remesher's own symmetry
+    (Auto). It is reduced while still the remesher's mirrored result, in the frame where its
+    middle is x = 0, before its fit - it was reduced after it was moved back or fitted, and 5%
+    of its points kept their mirror image. Every point still has its mirror image across the
+    body's middle, the mesh is clean and within its budget."""
+    import bodies
+    import zoo_baseline as ZB
+    from mathutils import Matrix
+
+    from forge_bpy import retopo
+    real = _sym_qr()
+    first: dict = {}
+
+    def qr(obj, quads, args, timeout):
+        return (yield from real(obj, 3 * first.setdefault("quads", quads), args, timeout))
+    monkeypatch.setattr(retopo, "_qr_part", qr)
+    ob = bodies.biped()
+    size = float(max(ob.dimensions))
+    if side == "right":
+        ob.data.transform(Matrix.Translation((0.01 * size, 0.0, 0.0)))
+        ob.data.update()
+    ZB.as_forge_body(ob).plan_parts(recompute=True, side=side)
+    src = ob.data.copy()
+    src.use_fake_user = True
+    try:
+        r = _run(dict(ARGS, symmetry=side))["parts"]["Body"]
+        rows = _rows_of(r)
+        assert "+decimate" in r["method"] and ob.get("forge_symmetry_x"), (r["method"], rows)
+        x0 = r["fit_target"]["x0"]
+        assert abs(x0 - (0.01 * size if side == "right" else 0.0)) <= 0.002 * size, r["fit_target"]
+        assert r["tris_after"] <= ARGS["target_tris"] * retopo.REBUILD_OVER, (r["tris_after"], rows)
+        from forge_bpy import rescue
+        assert rescue.mesh_defects(ob.data) == (0, 0, 0), r
+        # (Auto: the fit then moves each side onto its own original, symmetric only to a few
+        # hundredths of an edge - a point's mirror image within 5% of its edge; reduced after the
+        # fit, 9% of the points had none)
+        sh = mirror_shares(ob.data, x0, src, tol=1e-3 if side == "right" else 0.05)
+        assert sh["outside"] >= (0.95 if side == "right" else 0.98), sh
+    finally:
+        _free(src)
