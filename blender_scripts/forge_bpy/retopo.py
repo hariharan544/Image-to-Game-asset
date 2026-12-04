@@ -1025,6 +1025,69 @@ def _dist(tree, pts):
     return out
 
 
+def _taken_place(me, full_me, region, edge):
+    """The points of the mirrored body standing where a rebuilt part takes over (a bool per
+    vertex of `me`): those whose nearest point of the original belongs to the part (`region`) and
+    lies more than REBUILD_NEAR of the part's quad edges from its root (where the part meets the
+    rest of the original). There the original holds the part and nothing else, so the mirror's
+    copy of the other side (a bare hand where the original grips a sword) would lie under or
+    through the part: it is cut away and the part joined in its place. A part standing off the
+    skin (a tail) owns no point of the body beyond its root: nothing is cut."""
+    import numpy as np
+    from mathutils.kdtree import KDTree
+    region = np.asarray(region, bool)
+    out = np.zeros(len(me.vertices), bool)
+    if not region.any() or not len(me.vertices) or edge <= 0:
+        return out
+    co_o = _co(full_me)
+    ev = np.empty(len(full_me.edges) * 2, np.int64)
+    full_me.edges.foreach_get("vertices", ev)
+    ev = ev.reshape(-1, 2)
+    cross = region[ev[:, 0]] != region[ev[:, 1]]
+    root = np.unique(np.where(region[ev[cross, 0]], ev[cross, 0], ev[cross, 1]))
+    if not len(root):
+        return out
+    kr = KDTree(len(root))
+    for i, j in enumerate(root.tolist()):
+        kr.insert(co_o[j], i)
+    kr.balance()
+    ko = KDTree(len(co_o))
+    for i, p in enumerate(co_o.tolist()):
+        ko.insert(p, i)
+    ko.balance()
+    band = REBUILD_NEAR * edge
+    for i, p in enumerate(_co(me).tolist()):
+        j = ko.find(p)[1]
+        if region[j] and kr.find(co_o[j])[2] > band:
+            out[i] = True
+    return out
+
+
+def _clear_place(obj, full_me, region, edge, rec) -> None:
+    """Cut the body's own copy out where a rebuilt part takes over (_taken_place), its opening
+    closed with a lid (rescue.cut_out), before the part is joined. Kept only when the cut leaves
+    no more openings or faces on faces than before; else the body stays exactly as it was."""
+    from . import rescue as R
+    m = _taken_place(obj.data, full_me, region, edge)
+    if not m.any():
+        return
+    keep = obj.data.copy()
+    had_rim = "forge_rim" in obj.data.attributes
+    try:
+        d0 = _defects(obj.data)
+        rep: list = []
+        got = R.cut_out(obj.data, {1: m}, rep)
+        if not had_rim and "forge_rim" in obj.data.attributes:
+            obj.data.attributes.remove(obj.data.attributes["forge_rim"])
+        if not got or any(x > y for x, y in zip(_defects(obj.data), d0)):
+            _replace_mesh(obj, keep.copy())
+            rec["tried"].append("its place on the body could not be cleared")
+            return
+        rec["cleared"] = int(m.sum())
+    finally:
+        bpy.data.meshes.remove(keep)
+
+
 def _part_fit(me, full_me, region, body_me, edge) -> dict:
     """How far a rebuilt part stands off the original, in its quad edges: the part's own points
     (the original's, inside `region`) to the new mesh, and the new mesh's points near the part
@@ -1377,6 +1440,8 @@ def _join_part(obj, k, pme, plugs, region, quads, args, timeout, body_me, full_m
     for col in obj.users_collection:
         col.objects.link(piece)
     piece["forge_symmetry_x"] = False
+    # where the original holds the part and nothing else, the body's own copy goes first
+    _clear_place(obj, full_me, region, e_p, rec)
     d0 = _defects(obj.data)
     if D.read_fit_src(obj.data) is None:
         D.write_fit_src(obj.data, D.FIT_MIRRORED)
@@ -1516,6 +1581,41 @@ def _qr_one(obj, budget: int, args: dict, timeout: float, report: dict):
 
 
 RB_CUT = 1000             # a part whose planned cut was refused is rebuilt as part RB_CUT + k
+RB_TWIN = 2000            # the other side's own skin under part k, rebuilt as part RB_TWIN + k
+
+
+def _twin_places(full_me, mirrored_me, rebuild, taken, kept: str, cell: float, tol: float) -> list:
+    """The other side's own skin where the mirror copies a part's cut: for each part to rebuild
+    that reaches into the kept half, the points of the original on the dropped half whose mirror
+    image falls on that part (their nearest original point belongs to it). The mirror puts a copy
+    of the part's patched root there; where that copy stands off the original by more than `tol`
+    somewhere (a lid across the wrist where the other hand was), that side's own skin is rebuilt
+    from the original as a part of its own, else the copy is kept. `taken`: a bool per original
+    point already cut or rebuilt. [(k, region, name)]."""
+    import numpy as np
+    from mathutils.kdtree import KDTree
+    co = _co(full_me)
+    sign = 1.0 if kept == "left" else -1.0
+    drop = (-sign * co[:, 0] > cell) & ~np.asarray(taken, bool)
+    if not drop.any():
+        return []
+    kd = KDTree(len(co))
+    for i, p in enumerate(co.tolist()):
+        kd.insert(p, i)
+    kd.balance()
+    idx = np.flatnonzero(drop)
+    near = np.array([kd.find((-co[i, 0], co[i, 1], co[i, 2]))[1] for i in idx.tolist()], np.int64)
+    t_m = _faces_tree(mirrored_me, np.ones(len(mirrored_me.polygons), bool))
+    out = []
+    for k, region, _n in rebuild:
+        if not _reaches(co, region, sign, cell):
+            continue
+        t = np.zeros(len(co), bool)
+        t[idx[np.asarray(region, bool)[near]]] = True
+        if t.sum() < 8 or float(_dist(t_m, co[t]).max()) <= tol:
+            continue
+        out.append((RB_TWIN + int(k), t, f"{OTHER[kept]} side as it was"))
+    return out
 
 
 def _reaches(co, region, sign: float, cell: float) -> bool:
@@ -1708,6 +1808,19 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict):
                 yield 0.05
                 _dens.symmetrize(backup, kept)
                 obj["forge_symmetry_x"] = True
+                if rebuild:
+                    # where the mirror copies a part's patched root over the other side's own
+                    # skin and that copy is off it (a hand gripping a sword, mirrored from its
+                    # side: a lid where the other hand was), that skin is rebuilt from the
+                    # original too
+                    import math
+                    taken = np.zeros(len(full_backup.vertices), bool)
+                    for _k, region, _n in rebuild:
+                        taken |= np.asarray(region, bool)
+                    if ids is not None:
+                        taken |= np.asarray(ids) > 0
+                    e_q = math.sqrt(max(_rescue.area(full_backup), 1e-12) / max(target, 1.0))
+                    rebuild += _twin_places(full_backup, backup, rebuild, taken, kept, cell, REBUILD_FIT[1] * e_q)
             elif "forge_src_index" in backup.attributes:
                 backup.attributes.remove(backup.attributes["forge_src_index"])
             _replace_mesh(obj, backup.copy())

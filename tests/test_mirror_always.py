@@ -575,3 +575,83 @@ def test_a_rebuilt_part_s_plug_stops_under_the_skin_not_at_the_far_wall(scale):
     finally:
         for m in pieces + [body, shell]:
             bpy.data.meshes.remove(m)
+
+
+def _held(side: str, monkeypatch):
+    """The test zoo's weapon_in_hand (a sword gripped in the right hand: the plan rebuilds the hand
+    with the sword, it has no clean cut), planned for `side` and run with the remesher stand-in.
+    (the run's record, the result mesh, the original kept, the rebuilt region on it)."""
+    import zoo_baseline as ZB
+
+    from forge_bpy import density, retopo
+    monkeypatch.setattr(retopo, "_qr_part", _sym_qr())
+    ob, _info = ZB.generator("weapon_in_hand")()
+    S = ZB.as_forge_body(ob)
+    S.plan_parts(recompute=True, side=side)
+    rb = density.read_rebuild(ob.data)
+    ob.name = "Body_low"
+    ob["forge_role"], ob["forge_part"] = "low", "Body"
+    src = ob.data.copy()
+    src.use_fake_user = True
+    r = _run(dict(ARGS, symmetry=side))["parts"]["Body"]
+    return r, ob.data, src, (rb > 0) if rb is not None else np.zeros(len(src.vertices), bool)
+
+
+def _place_area(me, src, region, band) -> float:
+    """The area of `me` standing where the original holds only the part (`region`): faces whose
+    centre's nearest original point belongs to the part, farther than `band` from its root."""
+    from forge_bpy import retopo
+    co = retopo._co(src)
+    kd = _kd(co)
+    ev = np.array([e.vertices[:] for e in src.edges], np.int64)
+    root = np.unique(ev[region[ev[:, 0]] != region[ev[:, 1]]].ravel())
+    root = root[region[root]]
+    kr = _kd(co[root])
+    total = 0.0
+    for f in me.polygons:
+        j = kd.find(f.center)[1]
+        if region[j] and kr.find(co[j])[2] > band:
+            total += f.area
+    return total
+
+
+@pytest.mark.parametrize("side", ["left", "right", "auto"])
+def test_a_part_that_holds_skin_comes_back_once_and_the_other_side_keeps_its_own(monkeypatch, side):
+    """A sword gripped in one hand: the plan rebuilds the hand with the sword (no clean cut), so
+    the part holds skin the mirror also makes. Mirrored from the free hand's side (left, or
+    Best), the mirror's bare hand where the gripping hand is would double it: that copy is cut
+    away and the part joined in its place - the result there is one skin (its area as the
+    original's, within 8%; with the copy left it was 16% more), never two, and no opening is
+    left. Mirrored from the gripping side (right), the mirror would copy the cut's
+    patched root over the other hand: that hand is rebuilt from the original, so no limb loses
+    its end."""
+    from forge_bpy import rescue, retopo
+    r, me, src, region = _held(side, monkeypatch)
+    try:
+        assert region.any()
+        assert r.get("open_edges", 0) == 0 and r.get("bad_edges", 0) == 0, r
+        assert rescue.mesh_defects(me)[:2] == (0, 0)
+        recs = {j["name"]: j for j in r.get("rebuilt", [])}
+        assert all(j.get("rung") for j in recs.values()), recs
+        edge = retopo._median_edge(me)
+        a0 = _place_area(src, src, region, retopo.REBUILD_NEAR * edge)
+        a1 = _place_area(me, src, region, retopo.REBUILD_NEAR * edge)
+        assert a1 <= 1.08 * a0, (round(a1 / a0, 3), recs)
+        co_o = retopo._co(src)
+        # the free hand's place, mirrored from the gripping hand's: the original's points there
+        # all lie on the result (within a quad edge)
+        tree = retopo._faces_tree(me, np.ones(len(me.polygons), bool))
+        kd = _kd(co_o)
+        mirror_of_part = np.zeros(len(co_o), bool)
+        for i in np.flatnonzero(region):
+            mirror_of_part[kd.find((-co_o[i, 0], co_o[i, 1], co_o[i, 2]))[1]] = True
+        other = mirror_of_part & ~region
+        assert other.sum() > 50
+        off = retopo._dist(tree, co_o[other])
+        assert float(np.percentile(off, 95)) < edge and float(off.max()) < 3 * edge, \
+            (round(float(np.percentile(off, 95)) / edge, 3), round(float(off.max()) / edge, 3), recs)
+        if side == "right":
+            assert any(n.endswith("side as it was") for n in recs), recs
+    finally:
+        _free(src)
+        bpy.ops.wm.read_homefile(use_empty=True)
