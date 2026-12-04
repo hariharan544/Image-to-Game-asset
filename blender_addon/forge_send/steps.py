@@ -367,6 +367,7 @@ def _mirror_frame(p, me, arr, mirror: bool):
 REBUILT_ROW = "with the body (no clean cut): rebuilt after the mirror"
 KEPT_ROW = "with the body (no clean cut): the mirror keeps it"
 TWIN_ROW = "with the body (one of a pair, its twin differs)"
+BUMP_ROW = "one-sided, rebuilt after the mirror"
 BODY_ROW = "the body"                  # the plan's row for the body itself, when not mirrored
 
 
@@ -470,10 +471,24 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
             if not rm:                          # (the ring mesh: once, when first needed)
                 rm.append(_mod("rings").Mesh.of(arr))
             return parts_mod.twin_root(rm[0], ring)
+
+        def to_rebuild(m) -> tuple:
+            """(the region a rebuild may take, '') or (None, why): the guard's word on it as a
+            part; one that only reaches into a limb end's zone is taken without that zone (the
+            rest stays with the limb)."""
+            ok, why = guard.check(m, "part")
+            if ok:
+                return m, ""
+            t = guard.off_ends(m)
+            if t.any() and not np.array_equal(t, m) and guard.check(t, "part")[0]:
+                return t, ""
+            return None, why
+        every: list = []                         # (name, mask) of every region found, refused or not
         for a in apps:
             m = np.zeros(len(me.vertices), bool)
             m[a["vert_idx"]] = True
             found |= m
+            every.append((a["name"], m))
             thick = a.get("thickness", a["width"])
             twin = parts_mod.has_twin(arr, m, thick)
             one_sided = bool(a.get("thin") and not twin and a["kind"] not in ("ear", "horn"))
@@ -483,6 +498,11 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
             what = "cut" if one_sided and a.get("cut_ok", True) else \
                 "paint" if a["kind"] == "horn" else "part"
             ok, why = guard.check(m, what)
+            if not ok and one_sided and what == "part" and mirrored:
+                # one-sided with no clean cut, for a mirror: rebuilt without a limb end's zone
+                t, _w = to_rebuild(m)
+                if t is not None:
+                    m, ok = t, True
             if not ok:
                 # not a part: nothing is done to it, it stays with the body (the body's own
                 # measure decides the mirror over it, and a raised one-sided piece of it is
@@ -540,9 +560,9 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                     mirror_only |= ids == kk
                     names[str(kk)] = name
                     continue
-                ok, why = guard.check(m, "part")
-                if ok:
-                    rebuilds.append((label, m))
+                t, why = to_rebuild(m)
+                if t is not None:
+                    rebuilds.append((label, t))
                     out[label] = REBUILT_ROW
                 else:
                     out[label] = IGNORED + why
@@ -555,9 +575,9 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                     out[f"{where} side differs"] = TWIN_ROW[len("with the body ("):-1]
                     continue
                 label = f"part on the {where}"
-                ok, gwhy = guard.check(m, "part")
-                if ok:
-                    rebuilds.append((label, m))
+                t, gwhy = to_rebuild(m)
+                if t is not None:
+                    rebuilds.append((label, t))
                     out[label] = REBUILT_ROW
                 else:
                     out[label] = IGNORED + gwhy
@@ -585,10 +605,15 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
         for name, m in rebuilds:
             add_rebuild(name, m)
         if mirrored:
-            bumps, asym = retopo.mirror_plan(me, (ids > 0) | (rb_ids > 0), int(budget) or None)
+            bumps, asym = retopo.mirror_plan(me, (ids > 0) | (rb_ids > 0), int(budget) or None,
+                                             take=lambda m: to_rebuild(m)[0])
             for m, name in bumps:
+                # a bump that is mostly a region the finder named (a tail resting on a leg, its
+                # twin test fooled by the body under it) takes that name and row
+                name = next((n for n, am in every if (am & m).sum() > 0.3 * m.sum() and n not in rb_names.values()
+                             and n not in names.values()), name)
                 add_rebuild(name, m)
-                out[name] = "raised, rebuilt after the mirror"
+                out[name] = BUMP_ROW
             if not asym["symmetric"]:
                 blocked = retopo.not_symmetric_words(asym)
                 out[BODY_ROW] = f"NOT mirrored, {retopo.asym_reason(asym)}"
@@ -599,7 +624,7 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                     rb_ids[:] = 0
                     rb_names, rb_cells = {}, {}
                     for n_ in list(out):
-                        if out[n_] in (REBUILT_ROW, "raised, rebuilt after the mirror",
+                        if out[n_] in (REBUILT_ROW, BUMP_ROW,
                                        "separate: one-sided, cut off for the mirror"):
                             out[n_] = "with the body (not mirrored)"
         dens.write_rebuild(me, rb_ids, rb_names, rb_cells)

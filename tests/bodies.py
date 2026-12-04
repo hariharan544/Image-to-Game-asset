@@ -123,7 +123,8 @@ BULL_RUMP = 0.27                             # bull()'s rump (belly ball): its h
 
 def bull(voxel: float = 0.008, tail_side: float = 0.30, leg_x: float = 0.15, leg_r: float = 0.075,
          ear_z: float = 0.76, tail_r: float = 0.022, tail_root_dx: float = 0.0, strap: int = 0,
-         strap_r: float = 0.014, strap_scale: float = 1.0):
+         strap_r: float = 0.014, strap_scale: float = 1.0, face: bool = False, tail_leg: int = 0,
+         horns: tuple = (1, -1), pouch: int = 0, fin: bool = False):
     """A round cartoon bull (fat belly, big neckless head with a muzzle, short legs, T-pose arms
     with hand balls, horns going sideways then up, flat ears under them, thin tail with a tuft
     curling to +X by tail_side; tail_r: the tail's radius at its root; tail_root_dx: the whole
@@ -131,7 +132,12 @@ def bull(voxel: float = 0.008, tail_side: float = 0.30, leg_x: float = 0.15, leg
     sits on one side; a quarter of BULL_RUMP puts its cut wholly on that side); strap: a thin
     strap leaving the flank and looping back onto it (joined to the body at both ends: no clean
     cut) on +X (1), on -X (-1), or none (0) - a small one-sided part, strap_r thick, its path
-    scaled by strap_scale about its first point."""
+    scaled by strap_scale about its first point. face: two nostril holes in the muzzle's front
+    and a mouth crease under them (pits and a groove pressed into the surface, symmetric).
+    tail_leg: the tail instead lies against the back of the leg on +X (1) or -X (-1), its tuft
+    fused to the thigh (joined at both ends: no clean cut). horns: the sides that have a horn
+    (+X 1, -X -1). pouch: a flat pouch on the hip on +X (1) or -X (-1). fin: a thin crest on the
+    back's middle line (its own mirror image)."""
     import bmesh
     from mathutils import Matrix, Vector
     bpy.ops.wm.read_homefile(use_empty=True)
@@ -160,16 +166,27 @@ def bull(voxel: float = 0.008, tail_side: float = 0.30, leg_x: float = 0.15, leg
         ball((0.55 * x, 0, 0.56), 0.07, (1.2, 0.9, 0.7))
         tube((leg_x * x, 0, 0.22), (leg_x * x, 0, 0.03), leg_r, leg_r)
         ball((leg_x * x, -0.03, 0.035), leg_r, (1.0, 1.4, 0.46))
-        path([(0.11 * x, -0.02, 0.84), (0.22 * x, -0.02, 0.87), (0.27 * x, -0.02, 0.93), (0.26 * x, -0.02, 1.0)],
-             [0.04, 0.035, 0.025, 0.006])
+        if x in horns:
+            path([(0.11 * x, -0.02, 0.84), (0.22 * x, -0.02, 0.87), (0.27 * x, -0.02, 0.93), (0.26 * x, -0.02, 1.0)],
+                 [0.04, 0.035, 0.025, 0.006])
         m = Matrix.Translation((0.24 * x, 0.0, ear_z)) @ Matrix.Rotation(-0.25 * x, 4, "Y") @ \
             Matrix.Diagonal((0.09, 0.012, 0.04, 1))
         bmesh.ops.create_uvsphere(bm, u_segments=16, v_segments=12, radius=1.0, matrix=m)
     s, dx = tail_side, tail_root_dx
     k = tail_r / 0.022
-    path([(dx, 0.24, 0.30), (0.02 + dx, 0.33, 0.20), (s * 0.4 + dx, 0.37, 0.11), (s + dx, 0.36, 0.09)],
-         [0.022 * k, 0.018 * k, 0.016 * k, 0.016 * k])
-    ball((s + 0.05 + dx, 0.36, 0.11), 0.05, (1.3, 0.8, 0.9))
+    if tail_leg:
+        t = tail_leg
+        path([(0.0, 0.24, 0.30), (0.05 * t, 0.29, 0.22), (0.12 * t, 0.17, 0.17), (leg_x * t, 0.10, 0.15)],
+             [0.022 * k, 0.018 * k, 0.016 * k, 0.016 * k])
+        ball((leg_x * t, 0.085, 0.14), 0.03, (1.2, 0.8, 1.0))
+    else:
+        path([(dx, 0.24, 0.30), (0.02 + dx, 0.33, 0.20), (s * 0.4 + dx, 0.37, 0.11), (s + dx, 0.36, 0.09)],
+             [0.022 * k, 0.018 * k, 0.016 * k, 0.016 * k])
+        ball((s + 0.05 + dx, 0.36, 0.11), 0.05, (1.3, 0.8, 0.9))
+    if pouch:
+        ball((0.25 * pouch, 0.06, 0.36), 0.065, (0.55, 1.0, 1.1))
+    if fin:
+        ball((0.0, 0.08, 0.68), 0.16, (0.06, 1.0, 0.35))
     if strap:
         pts = [(0.24 * strap, -0.02, 0.50), (0.33 * strap, -0.05, 0.44), (0.34 * strap, -0.06, 0.34),
                (0.25 * strap, -0.05, 0.28)]
@@ -187,10 +204,53 @@ def bull(voxel: float = 0.008, tail_side: float = 0.30, leg_x: float = 0.15, leg
     dg.update()
     ob.data = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
     ob.modifiers.remove(mod)
+    if face:
+        _press_face(ob.data)
     zmin = min(v.co.z for v in ob.data.vertices)
     for v in ob.data.vertices:
         v.co.z -= zmin
     return ob
+
+
+MUZZLE = (0.0, -0.17, 0.70)                  # bull()'s muzzle ball: its centre and radii
+MUZZLE_R = (0.099, 0.072, 0.063)
+NOSTRIL = (0.035, 0.715, 0.018, 0.016)       # x (either side), z, radius, depth of each nostril
+MOUTH = (0.665, 0.07, 0.009, 0.008)          # the crease's middle z, half width, half breadth, depth
+
+
+def _press_face(me) -> None:
+    """Two nostril pits and a smiling mouth groove pressed into the muzzle's front (along each
+    point's normal), both symmetric across X = 0."""
+    co = np.array([v.co[:] for v in me.vertices])
+    nrm = np.array([v.normal[:] for v in me.vertices])
+    front = co[:, 1] < MUZZLE[1] - 0.6 * MUZZLE_R[1]
+    push = np.zeros(len(co))
+    nx, nz, nr, nd = NOSTRIL
+    for sx in (1.0, -1.0):
+        d2 = ((co[:, 0] - sx * nx) ** 2 + (co[:, 2] - nz) ** 2) / nr ** 2
+        push = np.maximum(push, np.where(front & (d2 < 1.0), nd * (1.0 - d2) ** 2, 0.0))
+    mz, mw, mb, md = MOUTH
+    curve = mz + 2.0 * co[:, 0] ** 2
+    t2 = ((co[:, 2] - curve) / mb) ** 2
+    end = np.clip((np.abs(co[:, 0]) - mw) / mb, 0.0, None) ** 2
+    push = np.maximum(push, np.where(front & (t2 + end < 1.0), md * (1.0 - t2 - end) ** 2, 0.0))
+    co -= nrm * push[:, None]
+    me.vertices.foreach_set("co", co.ravel())
+    me.update()
+
+
+def face_mask(me, margin: float = 1.5) -> np.ndarray:
+    """The points of bull(face=True)'s nose and mouth: within `margin` of a nostril's or the
+    crease's own size of either, on the muzzle's front."""
+    co = coords(me)
+    front = co[:, 1] < MUZZLE[1] - 0.6 * MUZZLE_R[1]
+    nx, nz, nr, _nd = NOSTRIL
+    near = np.zeros(len(co), bool)
+    for sx in (1.0, -1.0):
+        near |= np.hypot(co[:, 0] - sx * nx, co[:, 2] - nz) < margin * nr
+    mz, mw, mb, _md = MOUTH
+    near |= (np.abs(co[:, 2] - (mz + 2.0 * co[:, 0] ** 2)) < margin * mb) & (np.abs(co[:, 0]) < mw + margin * mb)
+    return near & front
 
 
 def narrow_rump(tail_r: float = 0.06, body_r: float = 0.075, voxel: float = 0.006):

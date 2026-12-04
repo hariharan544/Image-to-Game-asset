@@ -669,6 +669,15 @@ class Guard:
         return False
 
     # ---- the verdict --------------------------------------------------------------------
+    def off_ends(self, region):
+        """The region without the limb ends' zones (each terminal grown as check grows it): what
+        Forge may take of a region that only reaches into one (a tail whose tuft rests on a
+        leg near its hoof); the rest belongs to that limb and stays with the body."""
+        R = _mask(region, self.n).copy()
+        for _tk, _core, grown in self.terms:
+            R &= ~grown
+        return R
+
     def check(self, region, kind: str) -> tuple:
         """(ok, reason): may Forge act on this region as `kind` ('cut', 'paint', 'rigid',
         'part', 'chain' or 'row'; see the module's table)? reason is '' when it may, else the

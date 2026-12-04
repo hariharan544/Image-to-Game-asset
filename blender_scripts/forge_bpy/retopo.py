@@ -324,14 +324,17 @@ def cut_lids(me, ids=None) -> dict:
         bpy.data.meshes.remove(cap)
 
 
-BUMP_CLASSES = ("add-on", "loose")    # one side only: a pad, a pouch, a loose piece beside the body
+# one side only: a pad, a pouch, a loose piece beside the body, or a piece grown out of the middle
+# lying on one half (a ponytail, a tail resting against a leg; one across the middle is not a bump)
+BUMP_CLASSES = ("add-on", "loose", "off-centre")
 IN_PART = 0.5                        # an island mostly on a planned part is that part (cut, joined back)
 
 
 def one_sided_bumps(me, budget: int | None = None, ids=None, isl=None) -> dict:
     """The uncut one-sided bumps that mirroring from each side would copy onto the other:
     {'left': [island...], 'right': [island...]}. symmetry.islands that matter at this budget
-    (significant), of one side only (BUMP_CLASSES) and sticking out past the other side - the
+    (significant), of one side only (BUMP_CLASSES, lying on one half) and sticking out past the
+    other side - the
     bare place facing a bump sinks in and is never one. An island lying mostly on a planned
     part (ids > 0) is that part: it is cut off and joined back, never copied. Mirroring from a
     side copies its bumps (the fit to the original does not take a copy back off); a bump on
@@ -412,14 +415,15 @@ def not_symmetric_words(a: dict) -> str:
     return f"not symmetric: {asym_reason(a)}"
 
 
-def mirror_plan(me, parts, budget: int | None = None) -> tuple:
+def mirror_plan(me, parts, budget: int | None = None, take=None) -> tuple:
     """What a mirror needs beyond the parts found (`parts`: a bool per vertex), from one read
     of the body's symmetry: ([(mask, name)]: each raised one-sided bump not on a part
     (one_sided_bumps, either half), grown one ring so its cut lies on the skin round it - cut
     out before the mirror and rebuilt from the original after it, as a part with no clean cut;
     the body's own asymmetry (body_asymmetry), every part and bump off). A flat one-sided
     detail (a scar, a painted mark) is no bump: the fit and the bake from the unmirrored
-    original keep it."""
+    original keep it. take(mask): the region a rebuild may take of a bump, or None (the limb
+    guard's word, in the plan); a bump not taken stays with the body and is measured with it."""
     import numpy as np
     from . import symmetry
     from . import density as _dens
@@ -437,7 +441,9 @@ def mirror_plan(me, parts, budget: int | None = None) -> tuple:
             m = np.zeros(n, bool)
             m[np.asarray(b["verts"], np.int64)] = True
             m = _dens._dilate(m, me, 1) & ~on
-            if m.any():
+            if m.any() and take is not None:
+                m = take(m)
+            if m is not None and m.any():
                 bumps.append((m, f"bump on the {s}"))
                 on |= m
     return bumps, body_asymmetry(me, on, budget, isl=isl)
@@ -1156,7 +1162,8 @@ def _dist(tree, pts):
 def _part_fit(me, full_me, region, body_me, edge) -> dict:
     """How far a rebuilt part stands off the original, in its quad edges: the part's own points
     (the original's, inside `region`) to the new mesh, and the new mesh's points near the part
-    to what they should lie on (the original part, or the body as the remesher got it)."""
+    to what they should lie on (the original part, or the body as the remesher got it). Points
+    hidden inside the body (an own piece's plug under the skin) do not show: not judged."""
     import numpy as np
     from mathutils.kdtree import KDTree
     pts = _co(full_me)[region]
@@ -1174,7 +1181,11 @@ def _part_fit(me, full_me, region, body_me, edge) -> dict:
                    + 2 * REBUILD_NEAR * edge)
     b = _dist(ref, new[near]) / edge
     if body_me is not None and len(b):
-        b = np.minimum(b, _dist(_faces_tree(body_me, np.ones(len(body_me.polygons), bool)), new[near]) / edge)
+        from .rescue import _parity_inside
+        t_body = _faces_tree(body_me, np.ones(len(body_me.polygons), bool))
+        b = np.minimum(b, _dist(t_body, new[near]) / edge)
+        shows = np.array([not (d > 1.0 and _parity_inside(t_body, q)) for d, q in zip(b, new[near].tolist())], bool)
+        b = b[shows]
     both = np.concatenate([a, b])
     return {"p95": float(np.percentile(both, 95)) if len(both) else 0.0,
             "max": float(both.max()) if len(both) else 0.0, "near": int(near.sum())}
@@ -1916,7 +1927,9 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict):
             step = _retopo_part(obj, int(2 * target), "quadremesher", _opts(args))
             ok = step != "failed" and len(obj.data.polygons) > 0
             used = f"quadremesher-failed>{step}"
-            if not ok:
+            if ok:
+                _dens.symmetrize(obj.data, kept)            # (the fallback's result made mirrored too)
+            else:
                 _replace_mesh(obj, qr_in.copy())
         got = C.tri_count(obj) if ok else 0
         # what counts: the body's triangles alone, or - with cut-off parts - the body and its
