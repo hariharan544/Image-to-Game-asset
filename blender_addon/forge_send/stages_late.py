@@ -299,7 +299,7 @@ class FORGE_OT_step(bpy.types.Operator):
             _save_rep(st, "retopo_rep", rep)
             _fix_bases()
             st.retopo = "review"
-        run(st, "retopology (hard surface)" if hard else "retopology (Quad Remesher)" if qr else "retopology",
+        run(st, "retopology (vehicle)" if hard else "retopology (Quad Remesher)" if qr else "retopology",
             lambda: S.run_retopo(st.budget, qr, st.detail, st.symmetry, kind=st.asset_kind,
                                  gets_in=st.gets_in), done)
 
@@ -1464,8 +1464,8 @@ def _draw_retopo(col, st):
     if st.asset_kind == "vehicle":                # hard surface: no detail map, no mirror
         c = col.column(align=True)
         if not (st.retopo == "review" and json.loads(st.retopo_rep or "{}").get("hardsurface")):
-            c.label(text="Hard surface: rebuilds along panel lines")      # (the plan: after a run
-            c.label(text="Both sides kept (no mirror)")                   # its own rows say it)
+            c.label(text="Clean skin, each wheel its own piece")       # (the plan: after a run
+            c.label(text="Both sides kept (no mirror)")                # its own rows say it)
         c.label(text="Player gets in: " + ("yes" if st.gets_in else "no"))
         _draw_retopo_run(col, st)
         return

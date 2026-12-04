@@ -920,6 +920,8 @@ class Car:
         self.times: dict = {}
         self.peak: dict = {}
         self.refused = None          # (what failed, where) when nothing of the run may be kept
+        self.stage = ""              # the stage running (what a failure on an error names)
+        self.where = ""              # ... and the piece
         self.done: list = []         # rows of the stages that passed
 
     @property
@@ -927,7 +929,11 @@ class Car:
         return [p.result for p in self.pieces]
 
     def refuse(self, what: str, where: str = "") -> "Car":
+        """Nothing of the run is kept: the results are dropped, the rows say why."""
         self.refused = (what, where)
+        self.refused_results = [p.result for p in self.pieces]     # (for a harness to look at)
+        for p in self.pieces:
+            p.result = None
         return self
 
     def rows(self) -> list:
@@ -975,7 +981,22 @@ def rebuild_car(sources, budget: int, *, gets_in: bool = False, pixels: int = PI
 
 
 def _car_work(sources, budget: int, *, gets_in: bool = False, pixels: int = PIXELS, say=lambda _t: None) -> Car:
+    """car_steps' work. A stage that fails on an error is refused like one whose checks failed:
+    its row names the stage (and the piece), and nothing of the run is kept."""
     C = Car()
+    try:
+        return _car_stages(C, sources, budget, gets_in, pixels, say)
+    except Stopped:
+        raise
+    except MemoryError:
+        return C.refuse(_fit(f"{C.stage}: ran out of memory"), C.where)
+    except Exception as exc:                          # noqa: BLE001  (said, not raised)
+        print(f"[forge] vehicle: {C.stage} failed: {exc!r}")
+        return C.refuse(_fit(f"{C.stage}: stopped on an error"), C.where)
+
+
+def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -> Car:
+    C.stage = "Clean skin"
     C.budget = int(budget)
     C.gets_in = bool(gets_in)
     t_all = time.time()
@@ -1103,6 +1124,7 @@ def _car_work(sources, budget: int, *, gets_in: bool = False, pixels: int = PIXE
     _clock(C, "skin", t)
 
     # ------------------------------------------------------------------------ 2. wheels
+    C.stage = "Wheels"
     t = time.time()
     say("Vehicle: finding the wheels")
     lo, hi = Vk.min(0), Vk.max(0)
@@ -1118,7 +1140,7 @@ def _car_work(sources, budget: int, *, gets_in: bool = False, pixels: int = PIXE
         except Stopped:
             raise
         except Exception as exc:                         # noqa: BLE001  (said, not raised)
-            pieces, C.wheel_why = [], f"the cut failed ({H._plain(exc)})"
+            pieces, C.wheel_why = [], "the cut failed"
         if not C.wheel_why and isinstance(pieces, str):
             pieces, C.wheel_why = [], pieces
     if pieces:
@@ -1135,6 +1157,7 @@ def _car_work(sources, budget: int, *, gets_in: bool = False, pixels: int = PIXE
     _clock(C, "wheels", t)
 
     # ------------------------------------------------------------------------ 3. shares, reduction
+    C.stage = "Reducing"
     t = time.time()
     say("Vehicle: sharing the budget")
     seen = _seen_areas([p for p in pieces if p.kind != "inside"], L0)
@@ -1149,10 +1172,12 @@ def _car_work(sources, budget: int, *, gets_in: bool = False, pixels: int = PIXE
     t = time.time()
     for i, p in enumerate(pieces):
         say(f"Vehicle: reducing {p.name} ({i + 1} of {len(pieces)})")
+        C.where = p.name
         p.result, p.L, p.mends = _reduce(p.V, p.F, p.share)
     _clock(C, "reduce", t)
 
     # ------------------------------------------------------------------------ 4. checks
+    C.stage, C.where = "Checks", ""
     t = time.time()
     say("Vehicle: checking the result")
     for p in pieces:

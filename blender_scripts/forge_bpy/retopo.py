@@ -754,7 +754,7 @@ def _sources(lows) -> list:
     return srcs
 
 
-def _wheel_object(body, piece, part: str):
+def _wheel_object(body, piece):
     """A wheel's own object next to the body's new mesh: named plainly ('front left wheel'), its
     origin at the wheel's middle, its X axis the spin axis (across the car), Z up; the body's
     materials; baked (Steps 6, 7) from the body's original (forge_high_part)."""
@@ -831,7 +831,7 @@ def _run_vehicle(args: dict):
         for p in car.pieces:
             if p.wheel is not None:
                 p.scale = car.frame.s
-                wrote.append(_wheel_object(body, p, ""))
+                wrote.append(_wheel_object(body, p))
     for obj in lows + wrote:
         _keep_low_data(obj)
         _dens.write_fit_src(obj.data, _dens.FIT_WHOLE)

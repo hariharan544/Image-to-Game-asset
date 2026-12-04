@@ -809,13 +809,14 @@ def missing_lows() -> list:
 def run_retopo(budget: int, use_qr: bool = True, detail: float = 0.8, symmetry: str = "auto", only=None,
                kind: str = "", gets_in: bool = False):
     if kind == "vehicle":
-        # hard surface (design 6.1): the pieces are rebuilt along their panel lines, both sides
-        # kept; no remesher, no detail map, no mirror
+        # a vehicle (design 6.1, HS2): the whole car made again from its skin, each wheel its own
+        # piece, both sides kept; no remesher, no detail map, no mirror. Always the whole car:
+        # its parts become one body, so one part cannot be redone alone
         for p in parts():
             show_side(p, "")
-        prepare_retopo(only, mirror=False)
-        return _mod("retopo").run({"method": "hardsurface", "target_tris": int(budget), "gets_in": bool(gets_in),
-                                   "only": list(only or []), "min_tris_per_part": MIN_TRIS_PER_PART})
+        prepare_retopo(None, mirror=False)
+        return _mod("retopo").run({"method": "vehicle", "target_tris": int(budget), "gets_in": bool(gets_in),
+                                   "min_tris_per_part": MIN_TRIS_PER_PART})
     if use_qr:
         prepare_maps(detail, side=symmetry, budget=budget)
     for p in parts():                                  # a side preview must not reach the remesher

@@ -100,7 +100,7 @@ def the_low(context):
 
 
 def high_of(low):
-    part = low.get(S.C().PART_PROP)
+    part = low.get("forge_high_part") or low.get(S.C().PART_PROP)
     return next((o for o in S.C().objects_with_role("high") if o.get(S.C().PART_PROP) == part), None)
 
 

@@ -12,8 +12,8 @@ rim shell; two thin flat glass shells; a box fully inside the body; a spoiler th
 sheet, made of two halves whose points are doubled along the seam between them; and tiny chips.
 
 crumpled_car: the toy car as a generated car really arrives (HS2): the same shells, but the front
-left wheel melted into the body (tyre, rim and body voxel-remeshed as one shell) and round holes
-cut through the body's skin.
+right wheel (Forge's front is -Y, so its right is -X) melted into the body (tyre, rim and body
+voxel-remeshed as one shell) and round holes cut through the body's skin.
 
 cabin_car: a closed car body in one shell whose cabin is part of its skin: a tub sunk through the
 roof, its rim and floor rounded so that the cabin joins the outer skin with no edge turning 30
@@ -274,9 +274,9 @@ HOLES = ((0.225, 0.0, 0.25), (-0.225, 0.1, 0.25), (0.1, 0.5, 0.25), (-0.1, -0.5,
 
 def crumpled_car(voxel: float = 0.02, chips: int = 3, hole: float = 0.025):
     """The crumpled car as one mesh object 'CrumpledCar' (see the module text). Its shells, in
-    order: the body with the front left wheel (centre (-0.235, -0.32, 0.125), radius 0.125)
+    order: the body with the front right wheel (centre (-0.235, -0.32, 0.125), radius 0.125)
     melted into its side and a hole of radius `hole` round each point of HOLES; the bonnet; three
-    tyres and three rims (front right, back left, back right); two glass; the inside box; the
+    tyres and three rims (front left, back right, back left); two glass; the inside box; the
     spoiler's two halves; the chips."""
     bm = bmesh.new()
     bmesh.ops.create_cube(bm, size=1.0)
@@ -284,7 +284,7 @@ def crumpled_car(voxel: float = 0.02, chips: int = 3, hole: float = 0.025):
     bmesh.ops.bevel(bm, geom=bm.edges[:], offset=0.03, segments=3, affect="EDGES", profile=0.5)
     co, faces = _arrays(bm)
     co += (0.0, 0.0, 0.25)
-    # the front left wheel pushed 0.035 into the body's side: one surface with it once remeshed
+    # the front right wheel pushed 0.035 into the body's side: one surface with it once remeshed
     tc, tf = _torus(0.09, 0.035, (-0.235, -0.32, 0.125))
     rc, rf = _disc(0.055, 0.04, (-0.235, -0.32, 0.125))
     co = np.concatenate([co, tc, rc])

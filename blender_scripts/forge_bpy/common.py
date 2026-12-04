@@ -67,7 +67,9 @@ def find_armature() -> bpy.types.Object | None:
 
 
 def high_for(low: bpy.types.Object) -> bpy.types.Object | None:
-    part = low.get(PART_PROP)
+    """The original a new mesh is baked from: its own part's, or the part it was made from (a
+    vehicle's wheel: forge_high_part)."""
+    part = low.get("forge_high_part") or low.get(PART_PROP)
     for o in meshes_with_role("high"):
         if o.get(PART_PROP) == part:
             return o
