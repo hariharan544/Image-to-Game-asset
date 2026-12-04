@@ -156,8 +156,12 @@ def extract(src_me, region: np.ndarray, grow_rings: int = 2, name: str = "forge_
                 # goes on along it as deep under the body's skin (`into`) as it would under a cut
                 out, radius, _w = _ring_axis(bm, edges, root)
                 if into is not None:
+                    # (only a root standing off the skin goes down to it: a ray that meets the
+                    # skin from inside - the face it hits looks the way the ray goes - started
+                    # under the skin already, and what it met is the body's far wall: measured,
+                    # a shoulder pad's plug ran down to the crotch, a tail's through the thigh)
                     hit = into.ray_cast(root, -out, 8.0 * radius)
-                    below = float(hit[3]) / radius if hit[0] is not None else 0.0
+                    below = float(hit[3]) / radius if hit[0] is not None and hit[1].dot(-out) < 0.0 else 0.0
             # plug: two rings going into the body, narrowing, then closed
             for depth, shrink in ((below + 0.6, 0.85), (below + 1.2, 0.6)):
                 res = _extrude_edges(bm, edges)

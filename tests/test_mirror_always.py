@@ -520,3 +520,45 @@ def test_a_lid_that_cannot_be_shaped_leaves_the_mesh_as_it_was(monkeypatch, scal
                 assert len(after) > len(before) and rescue.mesh_defects(me) == (0, 0, 0)
         finally:
             bpy.data.meshes.remove(me)
+
+
+def _ball(radius: float, name: str):
+    import bmesh
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=48, v_segments=24, radius=radius)
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    return me
+
+
+@pytest.mark.parametrize("scale", [0.01, 1.0, 100.0])
+def test_a_rebuilt_part_s_plug_stops_under_the_skin_not_at_the_far_wall(scale):
+    """A part rebuilt after the mirror is plugged under the body's skin along its root's axis.
+    A wide root whose middle is already under the skin (a shoulder pad, a pouch, a tail lying
+    on a thigh) plugs in only its own depth: it never runs on to the body's far wall (measured:
+    a shoulder pad's plug reached the crotch, a tail's went through the thigh - inside the
+    body, it shows when the body moves). A root standing off the skin still goes down under
+    it. At any size."""
+    from forge_bpy import rescue
+    body = _ball(scale, "plug_body")
+    shell = _ball(1.3 * scale, "plug_shell")
+    pieces = []
+    try:
+        tree = rescue._tree_of(body)
+        co = np.array([v.co[:] for v in body.vertices]) / scale
+        pm = rescue.extract(body, co[:, 2] > 0.75, grow_rings=0, name="plug_wide", inward=True, into=tree)
+        pieces.append(pm)
+        pz = np.array([v.co[2] for v in pm.vertices]) / scale
+        root_z, r = pm["forge_plug"][2] / scale, pm["forge_plug"][6] / scale
+        assert pm["forge_plug"][5] > 0.99, list(pm["forge_plug"])            # (its axis: up, into the part)
+        assert pz.min() >= root_z - 1.3 * r and pz.min() > -0.2, (pz.min(), root_z, r)
+        cs = np.array([v.co[:] for v in shell.vertices]) / (1.3 * scale)
+        pm = rescue.extract(shell, cs[:, 2] > 0.95, grow_rings=0, name="plug_off", inward=True, into=tree)
+        pieces.append(pm)
+        pz = np.array([v.co[2] for v in pm.vertices]) / scale
+        root_z = pm["forge_plug"][2] / scale
+        assert root_z > 1.0 and pz.min() < 1.0 and pz.min() > 0.0, (root_z, pz.min())
+    finally:
+        for m in pieces + [body, shell]:
+            bpy.data.meshes.remove(m)
