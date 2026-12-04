@@ -2202,10 +2202,32 @@ def patch_lids(me, keep_side: str | None = None) -> dict:
     ring the body leaves too steeply (the flare of the part's root: the patch would fold
     against it) is shaped again with PATCH_FREE rings of the body free too. Sizes are the
     ring's own: the same at any scale. Each try is checked before it is kept (_shape_lid);
-    a lid no try passes stays flat, exactly as it was. Returns {'patched': n, 'flat': n}."""
-    out = {"patched": 0, "flat": 0}
+    a lid no try passes stays flat, exactly as it was, its rings of quads not kept either (an
+    inset of a long narrow lid crosses itself - measured: a cape's root threw points a hundred
+    body sizes away): the lids are done again from the mesh as it came, only those that
+    shaped. Returns {'patched': n, 'flat': n}."""
     if _read_int(me, "forge_rim") is None or not len(me.polygons):
-        return out
+        return {"patched": 0, "flat": 0}
+    only, tried = None, None
+    while True:                         # (each pass has fewer lids: it ends)
+        shaped, seen, bm = _patch_pass(me, keep_side, only)
+        tried = seen if tried is None else tried
+        try:
+            if shaped == seen or not shaped:
+                if shaped:
+                    bm.to_mesh(me)
+                    me.update()
+                return {"patched": len(shaped), "flat": len(tried) - len(shaped)}
+        finally:
+            bm.free()
+        only = shaped
+
+
+def _patch_pass(me, keep_side: str | None, only: set | None):
+    """One pass of patch_lids on a new bmesh of `me`, which stays untouched: the lids (by
+    their number among the mesh's lids) in `only`, or all -> (lids shaped, lids tried, the
+    bmesh, the caller's to free)."""
+    shaped, seen = set(), set()
     bm = bmesh.new()
     try:
         bm.from_mesh(me)
@@ -2219,6 +2241,8 @@ def patch_lids(me, keep_side: str | None = None) -> dict:
         for ci, comp in enumerate(comps, start=1):
             if sign and max(sign * v.co.x for f in comp for v in f.verts) <= 0.0:
                 continue                                  # (wholly on the half the mirror drops)
+            if only is not None and ci not in only:
+                continue
             cs = set(comp)
             ring_e = _in_order(bm, {e for f in comp for e in f.edges
                                     if len(e.link_faces) == 2 and (e.link_faces[0] in cs) != (e.link_faces[1] in cs)})
@@ -2235,6 +2259,7 @@ def patch_lids(me, keep_side: str | None = None) -> dict:
             for f in comp:
                 f[lay] = ci
             todo.append((ci, rad, cuts))
+            seen.add(ci)
         for ci, rad, cuts in todo:
             # concentric rings of quads (each an inset of the lid), a small fan left in the
             # middle: points the shaping can spread evenly (it puts every inner point anew)
@@ -2251,7 +2276,6 @@ def patch_lids(me, keep_side: str | None = None) -> dict:
         for ci, rad, _cuts in todo:
             comp = [f for f in bm.faces if f[lay] == ci]
             if not any(_shape_lid(bm, comp, rad, free) for free in range(PATCH_FREE + 1)):
-                out["flat"] += 1
                 continue
             B = [v for f in comp for v in f.verts if v[tag] > 0]
             k = next((v[tag] for v in B), 1)
@@ -2259,11 +2283,10 @@ def patch_lids(me, keep_side: str | None = None) -> dict:
                 for v in f.verts:
                     if v[tag] <= 0:
                         v[tag] = k
-            out["patched"] += 1
+            shaped.add(ci)
         bm.faces.layers.int.remove(lay)
         bm.normal_update()
-        bm.to_mesh(me)
-        me.update()
-    finally:
+    except BaseException:
         bm.free()
-    return out
+        raise
+    return shaped, seen, bm
