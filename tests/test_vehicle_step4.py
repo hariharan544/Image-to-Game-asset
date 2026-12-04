@@ -120,8 +120,9 @@ def test_v3_vehicle_step4_goes_through_the_vehicle_path(addon):
 
 
 def test_v3_stop_ends_a_long_stage(monkeypatch):
-    """The panel's Stop (closing the generator) during the reduction, the longest stage: the work
-    ends within seconds, its thread is gone, and the generator came back often until then."""
+    """The panel's Stop (closing the generator) during the reduction, the longest stage: the
+    panel is handed back within STOP_WAIT, the work ends soon after (its thread gone), and the
+    generator came back often until then."""
     import bodies_hs
     bpy.ops.wm.read_homefile(use_empty=True)
     co, tris = H.read_arrays(bodies_hs.crumpled_car().data)
@@ -134,6 +135,35 @@ def test_v3_stop_ends_a_long_stage(monkeypatch):
         last = now
     t = time.time()
     gen.close()
-    assert time.time() - t < 10.0
+    took = time.time() - t
+    assert took < H.STOP_WAIT + 0.5, took
+    while H.ending() and time.time() - t < 30.0:
+        time.sleep(0.05)
     assert not any(th.name == "forge-hardsurf" and th.is_alive() for th in threading.enumerate())
-    print(f"longest wait between yields {max(gaps):.2f} s")
+    print(f"longest wait between yields {max(gaps):.2f} s; Stop handed back in {took:.2f} s")
+
+
+def test_v3_stop_hands_back_while_a_step_has_no_look(addon):
+    """Stop while the work is in a long step that never looks at the flag (an array step on a big
+    model): the panel is handed back within STOP_WAIT, and the job stays busy (no new step can
+    start next to the work) until the work has ended; then it is free."""
+    L = importlib.import_module("forge_send.stages_late")
+    release = threading.Event()
+
+    def work(say):
+        say("a long step")
+        release.wait(30.0)                             # (no look at the flag)
+        return 1
+    gen = H._threaded(work)
+    assert next(gen) == "a long step"
+    t = time.time()
+    gen.close()
+    took = time.time() - t
+    try:
+        assert took < H.STOP_WAIT + 0.5, took
+        assert H.ending() and L.job_running() and L.job_label() == L.ENDING_JOB
+    finally:
+        release.set()
+    while H.ending() and time.time() - t < 10.0:
+        time.sleep(0.02)
+    assert not H.ending() and not L.job_running() and L.job_label() == ""

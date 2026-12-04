@@ -82,6 +82,14 @@ class Stopped(Exception):
 
 
 _CTX = threading.local()
+STOP_WAIT = 1.0        # Stop waits this many seconds for the work to end, then hands the panel back
+_ENDING: list = []     # worker threads stopped but still ending (a long array step has no look)
+
+
+def ending() -> bool:
+    """Whether a stopped run's worker is still ending: no new run may start next to it."""
+    _ENDING[:] = [th for th in _ENDING if th.is_alive()]
+    return bool(_ENDING)
 
 
 def _tick() -> None:
@@ -177,11 +185,18 @@ def _threaded(work, *args, **kw):
             if not said:
                 yield last
     except GeneratorExit:
+        # Stop: the work ends at its next look at the flag; a call it handed here is refused
+        # (and no new one is taken: _on_main looks at the flag first). The panel is handed back
+        # after STOP_WAIT at most; a worker still in a long array step is kept in _ENDING, and
+        # ending() says so until it has ended
         run.stop = True
-        end = time.monotonic() + 10.0
+        end = time.monotonic() + STOP_WAIT
         while th.is_alive() and time.monotonic() < end:
             run.serve(fail=True)
             th.join(0.05)
+        run.serve(fail=True)
+        if th.is_alive():
+            _ENDING.append(th)
         raise
 
 
@@ -267,6 +282,7 @@ def _components(n: int, a: np.ndarray, b: np.ndarray) -> np.ndarray:
             par[x] = q
             x = q
     while True:
+        _tick()
         ra, rb = root(a), root(b)
         diff = ra != rb
         if not diff.any():
@@ -2486,6 +2502,7 @@ def weld_seams(V, F):
     if not len(F):
         return rep, np.zeros(0, bool), 0
     T = Topo(F, n)
+    _tick()
     le = _local_edge(V, T)
     bv = np.unique(T.E[T.count == 1])
     if len(bv) >= 2:
@@ -2494,7 +2511,10 @@ def weld_seams(V, F):
         lb = (SEAM * le[bv]).tolist()
         kd = KDTree(len(bv))
         for i, p in enumerate(P):
+            if i % 20000 == 0:
+                _tick()
             kd.insert(p, i)
+        _tick()
         kd.balance()
         a, b = [], []
         for i, p in enumerate(P):
@@ -2508,6 +2528,7 @@ def weld_seams(V, F):
             grp = _components(len(bv), np.array(a), np.array(b))
             rep[bv] = bv[grp]
     for _ in range(4):
+        _tick()
         G = rep[F]
         keep = (G[:, 0] != G[:, 1]) & (G[:, 1] != G[:, 2]) & (G[:, 2] != G[:, 0])
         Tg = Topo(G[keep], n)

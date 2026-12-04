@@ -50,12 +50,34 @@ def _start_step(st, stage: str) -> None:
 _JOB: dict = {}     # the running job lives in memory only: never saved in the .blend
 
 
+ENDING_JOB = "ending the stopped run"
+
+
+def _worker_ending() -> bool:
+    """A stopped run whose worker is still ending (a long step on a big model): the panel stays
+    busy until it has ended, so no new step starts next to it."""
+    try:
+        return bool(S._mod("hardsurf").ending())
+    except Exception:                                     # noqa: BLE001
+        return False
+
+
 def job_running() -> bool:
-    return "on_done" in _JOB
+    return "on_done" in _JOB or _worker_ending()
 
 
 def job_label() -> str:
-    return _JOB.get("label", "") if job_running() else ""
+    if "on_done" in _JOB:
+        return _JOB.get("label", "")
+    return ENDING_JOB if _worker_ending() else ""
+
+
+def _redraw_when_ended():
+    """(Timer) the panel drawn again once a stopped run's worker has ended."""
+    if _worker_ending():
+        return 0.25
+    _redraw()
+    return None
 
 
 def _snapshot(st) -> tuple:
@@ -1837,6 +1859,8 @@ class FORGE_OT_stop_job(bpy.types.Operator):
             st.retopo = "todo"
             st.retopo_rep = "{}"
         st.error = "Stopped. Run the step again when ready (you can change the settings first)."
+        if _worker_ending() and not bpy.app.background:
+            bpy.app.timers.register(_redraw_when_ended, first_interval=0.25)
         _redraw()
         return {"FINISHED"}
 
