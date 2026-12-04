@@ -658,6 +658,7 @@ def execute(me, ids, side, ledger=None, as_run: bool = False) -> dict:
     if abs(shift) > 1e-6:
         m2.transform(Matrix.Translation((-shift, 0, 0)))
     taken_off = callable(getattr(rescue, "patch_lids", None)) and callable(getattr(rescue, "cut_out", None))
+    cut_pieces: list = []
     full = m2.copy() if as_run or taken_off else None   # (the whole body before the cut, as the run keeps it)
     rep: list = []
     if taken_off:
@@ -672,6 +673,7 @@ def execute(me, ids, side, ledger=None, as_run: bool = False) -> dict:
         # patched, the body mirrored, and each part rebuilt from the unmirrored original - here
         # the original part itself stands for its rebuild)
         mirror, why, note, kept, rebuilt = _taken_off(m2, full, ids, rep, side, mirror, blocked)
+        cut_pieces = list(pieces)                  # (the run's prints name the cut pieces only)
         pieces = pieces + rebuilt
         bpy_remove(full)
     elif as_run:
@@ -712,7 +714,8 @@ def execute(me, ids, side, ledger=None, as_run: bool = False) -> dict:
         why = f"not mirrored: {blocked or 'a cut failed'}"
     if mirror and not taken_off:
         density.symmetrize(m2, kept)
-    fps = {"body": fingerprint(m2), "pieces": {str(int(k)): fingerprint(pm) for k, pm, _p in pieces}}
+    printed = cut_pieces if taken_off else pieces
+    fps = {"body": fingerprint(m2), "pieces": {str(int(k)): fingerprint(pm) for k, pm, _p in printed}}
     if abs(shift) > 1e-6:
         m2.transform(Matrix.Translation((shift, 0, 0)))
         for _k, pm, _p in pieces:
