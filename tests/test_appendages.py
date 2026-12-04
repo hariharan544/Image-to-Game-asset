@@ -633,9 +633,10 @@ def test_a_tail_resting_on_the_ground_is_not_cut():
 def test_a_part_whose_cut_was_refused_is_not_cut_when_found_again(monkeypatch):
     """A part the skeleton-based finder found and whose cut the verdict refused is not cut when
     the mirror test finds it a second time (as a wider region grown from it, it took the hand
-    with a sword): the body is not mirrored, and the part has one row - its own. Without the
-    stand-in refusal, the real finders cut the curled tail at its root and the mirror goes on
-    (the director's bull: the skeleton-based finder's region now passes the verdict itself)."""
+    with a sword): it has one row - its own - and it never stops the mirror: it is rebuilt
+    from the original after the mirror (in the rebuild map, nothing cut). Without the stand-in
+    refusal, the real finders cut the curled tail at its root and the mirror goes on (the
+    director's bull: the skeleton-based finder's region now passes the verdict itself)."""
     import numpy as np
 
     import bodies
@@ -653,11 +654,13 @@ def test_a_part_whose_cut_was_refused_is_not_cut_when_found_again(monkeypatch):
                  "width": 0.04, "thickness": 0.04, "chain": [(0, 0, 0)] * 6, "verts": len(tail)}]
         monkeypatch.setattr(appendages, "from_object", lambda *a, **k: fake)
         plan = S.plan_parts(recompute=True, side="left")
-        assert body.data.get("forge_mirror_blocked") == "extra_l", body.data.get("forge_mirror_blocked")
-        assert plan["extra_l"].startswith("with the body (no clean cut)"), plan
+        assert "forge_mirror_blocked" not in body.data, body.data.get("forge_mirror_blocked")
+        assert plan["extra_l"] == "with the body (no clean cut): rebuilt after the mirror", plan
         assert not [k for k in plan if k.startswith("one-sided")], plan
         ids = density.read_split(body.data)
         assert ids is None or not (ids > 0).any()
+        rb = density.read_rebuild(body.data)
+        assert rb is not None and (rb[tail] > 0).all(), plan
     finally:
         bpy.ops.wm.read_homefile(use_empty=True)
 

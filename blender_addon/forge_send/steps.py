@@ -617,6 +617,8 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
             if not asym["symmetric"]:
                 blocked = retopo.not_symmetric_words(asym)
                 out[BODY_ROW] = f"NOT mirrored, {retopo.asym_reason(asym)}"
+                for n_ in [n_ for n_ in out if n_.endswith(" side differs")]:
+                    out[n_] = "kept as it is"            # (the body is not mirrored: no side is used)
                 if made_for == "auto":
                     # Symmetry 'auto' cuts nothing for a mirror that does not happen
                     ids[mirror_only] = 0
