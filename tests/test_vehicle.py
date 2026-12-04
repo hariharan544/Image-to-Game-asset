@@ -170,6 +170,19 @@ def test_v1_a_knot_on_a_thin_rod_is_pinched():
     assert none == 0 and np.array_equal(V0, V) and np.array_equal(F0, F)
 
 
+def test_v1_a_shell_of_two_faces_is_dropped():
+    """Two faces back to back (a reduction can leave such a pair) bound nothing: the reduction
+    drops them, counts them, and keeps the closed rod beside them (pinched at its knot)."""
+    V, F = _knot()
+    n = len(V)
+    V2 = np.vstack([V, [[0.1, 0.5, 0.0], [0.15, 0.5, 0.0], [0.1, 0.55, 0.0]]])
+    F2 = np.vstack([F, [[n, n + 1, n + 2], [n, n + 2, n + 1]]])
+    res, _L, counts = VH._reduce(V2, F2, len(F2))
+    assert counts.get("dropped") == 1 and res.V[:, 1].max() <= 0.1 + 1e-9    # only the rod is left
+    assert VH._open_and_broken(res.V, res.tris) == (0, 0)
+    assert np.bincount(H.shells(res.tris, len(res.V)))[H.shells(res.tris, len(res.V))].min() >= 4
+
+
 def test_v1_outline_moves_by_a_pinhole_size():
     """The outline's largest difference is how far a silhouette moved: a pinhole inside one
     counts one pixel, not how far it lies from the edge; a side grown 3 pixels counts 3."""

@@ -96,12 +96,12 @@ def _angles(P: np.ndarray) -> np.ndarray:
     for k in range(3):
         u = P[:, (k + 1) % 3] - P[:, k]
         w = P[:, (k + 2) % 3] - P[:, k]
-        out[:, k] = np.degrees(np.arctan2(np.linalg.norm(np.cross(u, w), axis=1), (u * w).sum(1)))
+        out[:, k] = np.degrees(np.arctan2(np.linalg.norm(H.cross3(u, w), axis=1), (u * w).sum(1)))
     return out
 
 
 def _normals(P: np.ndarray):
-    c = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
+    c = H.cross3(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
     a = np.linalg.norm(c, axis=1)
     return c / np.where(a > 0, a, 1.0)[:, None], 0.5 * a
 
@@ -1652,7 +1652,9 @@ def _reduce(V, F, share: int):
     mended again (under SLIVER_DEG, then under GUARD_DEG moving the surface up to its gate, so the
     few left lie where no change keeps the surface: along hard edges and narrow bends). When the mends
     took more than half the budget's tolerance, the guarded collapse runs once more aiming as
-    much higher. Hard edges are found last. Returns (Result, target edge, mend counts)."""
+    much higher. Rods and knots still thin are pinched; shells of fewer than 4 triangles (two
+    faces back to back, bounding nothing) are dropped. Hard edges are found last. Returns
+    (Result, target edge, mend counts)."""
     V, F = np.asarray(V, np.float64), np.asarray(F, np.int64)
     A = _area(V, F)
     L = math.sqrt(max(A, 1e-30) / (EQ_TRI * share))
@@ -1683,6 +1685,12 @@ def _reduce(V, F, share: int):
     if (corner_angles(V4, F4) < SLIVER_DEG).any():
         # ... and on a rod or knot thinner than that, a pinch
         V4, F4, counts["unknot"] = unknot(V4, F4, L, SURFACE * L)
+    # a shell of fewer than 4 triangles bounds nothing (two faces back to back): it goes
+    lab = H.shells(F4, len(V4))
+    small = np.bincount(lab, minlength=len(V4))[lab] < 4
+    if small.any() and not small.all():
+        counts["dropped"] = int(len(np.unique(lab[small])))
+        V4, F4 = _compact(V4, F4[~small])
     res = Result(V4, F4, np.zeros(len(F4), np.int64), np.zeros(1, bool), np.zeros((0, 2), np.int64), "V")
     res = H.finish(res)
     return res, L, counts

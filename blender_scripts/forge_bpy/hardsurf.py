@@ -192,9 +192,17 @@ def _unit(v: np.ndarray) -> np.ndarray:
     return v / np.where(n > 0, n, 1.0)
 
 
+def cross3(u: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """Row-wise cross products of (k, 3) arrays: the same numbers as np.cross, without its
+    per-call overhead (the reductions call it on many small batches)."""
+    u0, u1, u2 = u[:, 0], u[:, 1], u[:, 2]
+    w0, w1, w2 = w[:, 0], w[:, 1], w[:, 2]
+    return np.stack([u1 * w2 - u2 * w1, u2 * w0 - u0 * w2, u0 * w1 - u1 * w0], 1)
+
+
 def _cross_area(V: np.ndarray, F: np.ndarray):
     """(unit normals, areas) of triangles F."""
-    c = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    c = cross3(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
     a = np.linalg.norm(c, axis=1)
     return c / np.where(a > 0, a, 1.0)[:, None], 0.5 * a
 
@@ -206,7 +214,7 @@ def corner_angles(V: np.ndarray, F: np.ndarray) -> np.ndarray:
     for k in range(3):
         u = P[:, (k + 1) % 3] - P[:, k]
         w = P[:, (k + 2) % 3] - P[:, k]
-        out[:, k] = np.degrees(np.arctan2(np.linalg.norm(np.cross(u, w), axis=1), (u * w).sum(1)))
+        out[:, k] = np.degrees(np.arctan2(np.linalg.norm(cross3(u, w), axis=1), (u * w).sum(1)))
     return out
 
 
@@ -1164,7 +1172,8 @@ def _guard_bad(V, F, a_i, b_i, guard, cosf, area_eps, longest=np.inf, flab=None,
             b = (an <= area_eps) | ((nn * no).sum(1) < cosf)
         else:
             b = (an <= area_eps) | ((nn * no).sum(1) < cosf) | ((angn < guard) & (angn < ango - 1e-9))
-        b |= (_longest(V, Fn) > longest) & (_longest(V, Fn) > _longest(V, Fo) + 1e-12)
+        ln = _longest(V, Fn)
+        b |= (ln > longest) & (ln > _longest(V, Fo) + 1e-12)
         off = np.abs((nn * (V[a_i[rep]] - V[b_i[rep]])).sum(1))
         if mend:
             # a thin face costs more than a tilt: only keep the surface within half its gate
