@@ -226,6 +226,15 @@ def _clean_view(context) -> None:
             area.spaces.active.shading.color_type = "MATERIAL"
 
 
+def _best_why(r, side_why: str) -> None:
+    """A side Best chose ('Best: left (12% less noise)') is mirrored from with Best's reason,
+    not 'as asked': the run's row says which half and why."""
+    ms = r.get("mirror_side") or {}
+    head = f"Best: {ms.get('used')} ("
+    if ms.get("why") == "as asked" and side_why.startswith(head) and side_why.endswith(")"):
+        ms["why"] = side_why[len(head):-1]
+
+
 def _show_side(st, side) -> None:
     """Preview the body built from one side (mirrored); '' shows the original."""
     for p in S.parts():
@@ -294,6 +303,7 @@ class FORGE_OT_step(bpy.types.Operator):
                 if r is not None:
                     r["symmetry"] = bool(o.get("forge_symmetry_x"))
                     r["asymmetry_pct"] = round(100 * float(o.get("forge_asymmetry", 1.0)), 1)
+                    _best_why(r, st.get("side_why") or "")
             S.clay_lows()
             _clean_view(bpy.context)
             _save_rep(st, "retopo_rep", rep)
@@ -326,6 +336,7 @@ class FORGE_OT_step(bpy.types.Operator):
                 if r is not None:
                     r["symmetry"] = bool(o.get("forge_symmetry_x"))
                     r["asymmetry_pct"] = round(100 * float(o.get("forge_asymmetry", 1.0)), 1)
+                    _best_why(r, st.get("side_why") or "")
             parts.update(rep.get("parts", {}))
             have = {o.get("forge_part") for o in S.lows()}
             merged["parts"] = {k: v for k, v in parts.items() if k in have}
@@ -838,7 +849,7 @@ def _retopo_rows(rep):
         if ms.get("used"):
             # the side mirrored from and why: asked, the cleaner half (Best, 'auto'), or the other
             # half when a part could not be cut out of the asked one
-            out += _row("BLANK1", f"Mirrored from the {ms['used']} ({ms.get('why') or 'as asked'})")
+            out += _row("BLANK1", f"Mirrored from {ms['used']}: {ms.get('why') or 'as asked'}")
         if "symmetry" in r:
             if r["symmetry"] and r.get("asymmetry_pct", 0) >= 1:
                 out += _row("BLANK1", f"mirrored, then fitted ({r['asymmetry_pct']}% one-sided)")

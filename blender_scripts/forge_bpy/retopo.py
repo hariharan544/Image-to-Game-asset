@@ -504,7 +504,7 @@ def best_side(me, budget: int | None = None) -> tuple:
     if hi <= 0 or (hi - min(nz.values())) / hi < NOISE_TIE:
         return "left", "both halves alike"
     s = "left" if nz["left"] < nz["right"] else "right"
-    return s, f"{round(100 * (hi - nz[s]) / hi)}% less surface noise"
+    return s, f"{round(100 * (hi - nz[s]) / hi)}% less noise"
 
 
 def _symmetric_part(me, ids, k: int) -> bool:

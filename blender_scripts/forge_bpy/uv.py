@@ -360,11 +360,12 @@ def _uvgami_ready(obj) -> dict:
     me = obj.data
 
     def count():
-        return int(rescue.stacked_faces(me).sum()) + int(rescue.doubled_points(me).sum())
+        tol = rescue.same_spot_tolerance(me, rescue.UVGAMI_FLOOR)       # (UVgami's absolute floor)
+        return int(rescue.stacked_faces(me).sum()) + int(rescue.doubled_points(me, tol).sum())
     n = count()
     if not n:
         return {"fixed": {}, "stacked": 0}
-    fixed = rescue.tidy(me)
+    fixed = rescue.tidy(me, floor=rescue.UVGAMI_FLOOR)
     return {"fixed": {k: v for k, v in fixed.items() if v}, "stacked": count()}
 
 

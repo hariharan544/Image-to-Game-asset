@@ -657,13 +657,24 @@ def execute(me, ids, side, ledger=None, as_run: bool = False) -> dict:
     shift = density.mirror_plane(m2) if mirror else 0.0
     if abs(shift) > 1e-6:
         m2.transform(Matrix.Translation((-shift, 0, 0)))
-    full = m2.copy() if as_run else None           # (the whole body before the cut, as the run keeps it)
+    taken_off = callable(getattr(rescue, "patch_lids", None)) and callable(getattr(rescue, "cut_out", None))
+    full = m2.copy() if as_run or taken_off else None   # (the whole body before the cut, as the run keeps it)
     rep: list = []
+    if taken_off:
+        rescue._write_int(m2, "forge_src_index", np.arange(1, len(m2.vertices) + 1))
     pieces = rescue.split_off(m2, ids, rep) if ids is not None else []
     blocked = me.get("forge_mirror_blocked")
     why = note = ""
     kept = side                                    # the side mirrored from (the run may take the other)
-    if as_run:
+    if taken_off:
+        # (the product's rule since every one-sided part comes off before the mirror: only the
+        # body itself not symmetric keeps it unmirrored; every part is cut or cut out, each root
+        # patched, the body mirrored, and each part rebuilt from the unmirrored original - here
+        # the original part itself stands for its rebuild)
+        mirror, why, note, kept, rebuilt = _taken_off(m2, full, ids, rep, side, mirror, blocked)
+        pieces = pieces + rebuilt
+        bpy_remove(full)
+    elif as_run:
         from forge_bpy import retopo
         symmetric = getattr(retopo, "_symmetric_part", None)
         lids = getattr(retopo, "_lids_mirror_onto_skin", None)
@@ -699,7 +710,7 @@ def execute(me, ids, side, ledger=None, as_run: bool = False) -> dict:
     elif mirror and (rep or blocked):
         mirror = False
         why = f"not mirrored: {blocked or 'a cut failed'}"
-    if mirror:
+    if mirror and not taken_off:
         density.symmetrize(m2, kept)
     fps = {"body": fingerprint(m2), "pieces": {str(int(k)): fingerprint(pm) for k, pm, _p in pieces}}
     if abs(shift) > 1e-6:
@@ -711,6 +722,74 @@ def execute(me, ids, side, ledger=None, as_run: bool = False) -> dict:
             "shift": float(shift), "fps": fps, "allow": None, "qr_symmetry": None, "tau": None, "spare": [],
             "executor": "shim, deciding as the run" if as_run else "shim", "note": note,
             "kept_side": kept if mirror else ""}
+
+
+def _taken_off(m2, full, ids, rep, side, mirror, blocked) -> tuple:
+    """The run's mirror under the rule that every one-sided part comes off first (retopo.
+    _qr_one_try): not mirrored only when the plan found the body itself not symmetric
+    (forge_mirror_blocked) or a part can be cut out of neither half; else each part to rebuild
+    (the plan's forge_rebuild, and a planned cut that was refused unless it is its own mirror
+    image) is cut out of the body, every root's lid on the kept half patched into the surface,
+    and the body mirrored. The rebuilt parts are stood for by the original parts themselves
+    (rescue.extract with the run's plugs). (mirror, why, note, kept, [(k, mesh)])."""
+    import numpy as np
+    from forge_bpy import density, rescue, retopo
+    kept = side
+    if not mirror:
+        if "forge_src_index" in m2.attributes:
+            m2.attributes.remove(m2.attributes["forge_src_index"])
+        return False, "", "", kept, []
+    if blocked:
+        if "forge_src_index" in m2.attributes:
+            m2.attributes.remove(m2.attributes["forge_src_index"])
+        return False, f"not mirrored: {blocked}", "", kept, []
+    rebuild = []
+    for k, _w in [(k, w) for k, w in rep if k]:
+        if not retopo._symmetric_part(full, ids, k):
+            rebuild.append((retopo.RB_CUT + int(k), ids == k))
+    rb = density.read_rebuild(full)
+    if rb is not None:
+        rebuild += [(int(k), rb == k) for k in sorted(int(x) for x in np.unique(rb) if x > 0)]
+    note = ""
+    if rebuild:
+        src_ix = rescue._read_int(m2, "forge_src_index") - 1
+        on = src_ix >= 0
+        masks = {}
+        for k, region in rebuild:
+            m = np.zeros(len(m2.vertices), bool)
+            m[on] = region[src_ix[on]]
+            masks[k] = m
+        before = m2.copy()
+        out_rep: list = []
+        rescue.cut_out(m2, masks, out_rep)
+        co_f = np.array([v.co[:] for v in full.vertices])
+        cell = 2.0 * retopo._median_edge(full)
+        stuck = {s: [k for k, _w in out_rep for kk, r in rebuild
+                     if kk == k and retopo._reaches(co_f, r, 1.0 if s == "left" else -1.0, cell)]
+                 for s in retopo.SIDES}
+        if stuck[kept]:
+            if not stuck[retopo.OTHER[kept]]:
+                kept = retopo.OTHER[kept]
+                note = f"mirrored from {kept}: a part could not be cut out"
+            else:
+                m2.clear_geometry()
+                bm = __import__("bmesh").new()
+                bm.from_mesh(before)
+                bm.to_mesh(m2)
+                bm.free()
+                bpy_remove(before)
+                if "forge_src_index" in m2.attributes:
+                    m2.attributes.remove(m2.attributes["forge_src_index"])
+                return False, "not mirrored: a part could not be cut out of the body", "", kept, []
+        bpy_remove(before)
+    rescue.patch_lids(m2, kept)
+    if "forge_src_index" in m2.attributes:
+        m2.attributes.remove(m2.attributes["forge_src_index"])
+    density.symmetrize(m2, kept)
+    t_cap = rescue._tree_of(m2)
+    made = [(int(k), rescue.extract(full, region, grow_rings=retopo.REBUILD_RINGS, name=f"zoo_rebuild_{k}",
+                                    inward=True, into=t_cap), None) for k, region in rebuild]
+    return True, "", note, kept, made
 
 
 def _free(ex) -> None:

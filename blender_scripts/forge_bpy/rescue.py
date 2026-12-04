@@ -637,15 +637,20 @@ def clean_seam(me, piece_obj) -> None:
     me.update()
 
 
-def same_spot_tolerance(me) -> float:
-    """Two points closer than this are the same point - for us and for UVgami, which puts its
-    UVs back by matching positions (its tolerance: 2e-6 of the largest coordinate, at least
-    1e-5); ours is a little wider so nothing it would find ambiguous survives."""
+UVGAMI_FLOOR = 1.5e-5        # UVgami's own same-spot tolerance is never under 1e-5 (absolute): ours a little wider
+
+
+def same_spot_tolerance(me, floor: float = 0.0) -> float:
+    """Two points closer than this are the same point: 1.5e-5 of the largest coordinate, so the
+    same points are welded at any scale (a model 100 times smaller, the same mesh). UVgami puts
+    its UVs back by matching positions (its tolerance: 2e-6 of the largest coordinate, at least
+    1e-5 absolute): Step 5 asks for its floor (UVGAMI_FLOOR) before UVgami runs, which only a
+    model under about 0.7 of a unit across ever needs."""
     if not len(me.vertices):
-        return 1e-5
+        return max(1e-5, floor)
     co = np.empty(len(me.vertices) * 3, np.float32)
     me.vertices.foreach_get("co", co)
-    return max(float(np.abs(co).max()) * 3e-6, 1.5e-5)
+    return max(float(np.abs(co).max()) * 1.5e-5, floor, 1e-30)
 
 
 def doubled_points(me, tol: float | None = None) -> np.ndarray:
@@ -795,7 +800,7 @@ def _rebuild_defects(bm, rings: int) -> None:
     _fill_openings(bm)
 
 
-def tidy(me, max_hole: int = 64) -> dict:
+def tidy(me, max_hole: int = 64, floor: float = 0.0) -> dict:
     """The clean-mesh gate. Small faults a remesh or a join can leave: points on the same spot
     (welded), faces lying on each other (the smaller dropped), zero-area faces, stray points
     and wire edges, small holes (filled). What is left is rebuilt locally, one ring wider
@@ -806,7 +811,7 @@ def tidy(me, max_hole: int = 64) -> dict:
     if not bm.verts:
         bm.free()
         return out
-    tol = same_spot_tolerance(me)
+    tol = same_spot_tolerance(me, floor)
     n0 = len(bm.verts)
     bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=tol)
     out["welded"] = n0 - len(bm.verts)
