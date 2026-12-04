@@ -162,7 +162,7 @@ def test_v2_reduction_failure(monkeypatch):
     def boom(*_a, **_k):
         raise RuntimeError("forced")
     monkeypatch.setattr(VH, "_reduce", boom)
-    _refused(_run(), "Reducing: stopped on an error", "the body")
+    _refused(_run(), "Reducing: stopped on an error", "the body and 4 wheels")
 
 
 def test_v2_checks_failure(monkeypatch):

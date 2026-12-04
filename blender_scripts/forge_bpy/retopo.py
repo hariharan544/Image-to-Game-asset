@@ -848,7 +848,8 @@ def _run_vehicle(args: dict):
     hs = {"rows": car.rows(), "vehicle": True, "pieces": pieces, "wheels": car.wheels_found,
           "holes": car.holes, "loose": car.loose, "sheets": car.sheets, "inside_faces": car.inside_faces,
           "tris": car.tris, "budget": car.budget, "gets_in": car.gets_in, "gates": car.gates,
-          "times": car.times, "peak_mb": car.peak, "refused": list(car.refused) if car.refused else None}
+          "times": car.times, "peak_mb": car.peak, "refused": list(car.refused) if car.refused else None,
+          "rung": car.rung, "tried": car.tried}
     return {"parts": report, "total_tris": sum(r["tris_after"] for r in report.values()), "hardsurface": hs}
 
 
