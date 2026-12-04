@@ -1,0 +1,1305 @@
+"""Vehicle Step 4 (design 6.1, HS2): a generated car made game-ready from its crumpled skin.
+
+A generated car arrives as one noisy skin of millions of triangles: hundreds of texture shells,
+holes, double walls, an inside, windows, grille and lights melted into the same surface, the
+wheels sometimes melted into the body. There are no clean panels to find, so it is rebuilt in
+stages, each checked before it is kept:
+
+1. Clean skin: the outer skin is made again as one closed surface from a signed distance grid
+   whose voxel is one outline pixel (PIXELS across the model): holes close, broken edges,
+   loose bits and double walls go. A part the closed surface lost outside it (an open sheet: a
+   spoiler, a mirror's shell) is made again as a thin solid one voxel thick on each side. What
+   lies deep inside the skin is the inside: it goes with 'Player gets in' off, and is made into
+   its own closed piece with it on. Grooves narrower than half a target edge are closed (a
+   closing of the grid): they only make thin triangles; the bakes bring them back.
+2. Wheels: every round shape standing on the ground (a tyre's lower arc within ROUND of its
+   radius of a circle, about an axis across the car) is cut out of the skin as its own piece,
+   its pivot at the wheel centre and its spin axis across the car.
+3. Each piece gets its share of the budget by the area seen from outside, and is reduced to it:
+   Blender's collapse to a few times its share, then Forge's guarded collapse (no corner under
+   SLIVER_DEG made), then thin triangles are mended by flips, snaps and collapses that each
+   move the surface less than MEND target edges.
+4. Hard edges (SHARP_DEG and more) are sharp and seam; normals are weighted by face area and
+   corner angle.
+
+Every stage is checked before it is kept: a closed surface with no edge of three faces, the
+outline from 8 views within OUTLINE_PX pixels (p99) of the original's, the surface within
+SURFACE target edges (p99), no corner under SLIVER_DEG, at most THIN_SHARE_MAX of the triangles
+with one under GUARD_DEG, the triangles within BUDGET_TOL of the budget. A stage that fails says
+what and where in plain words, and nothing of the run is written: the mesh stays as it was.
+
+Panel lines, grille, badges and lights come back in the detail and colour bakes (Steps 6 and 7)
+from the original model, which stays untouched.
+
+All work is done in the model's unit frame (its bounding box centre, its largest extent 1): the
+same model at any scale gives the same result. Blender does the grids, its collapse, the
+manifold booleans and the BVH trees, always on its own thread; the rest runs on a worker thread
+that Stop ends at its next look.
+"""
+from __future__ import annotations
+
+import math
+import time
+
+import numpy as np
+
+from . import hardsurf as H
+from .hardsurf import (EQ_TRI, GUARD_DEG, OUTLINE_PX, PIXELS, SLIVER_DEG, SURFACE, Frame, Result, Topo,
+                       Stopped, _compact, _cross_area, _on_main, _tick, corner_angles)
+
+__all__ = ["Car", "Stopped", "car_steps", "rebuild_car", "find_wheels", "mend"]
+
+# ---------------------------------------------------------------------------------- thresholds
+VOXEL_PX = 1.0         # the clean skin's voxel, in outline pixels (PIXELS across the model)
+BAND = 3               # half width of the distance grids' narrow band, in voxels
+LOST = 2.0             # a source face further than this many voxels off the first skin was lost by it
+SHEET_VOXELS = 1.0     # ... lost outside it (an open sheet): made again this many voxels thick each side
+CLOSE = 0.25           # grooves narrower than twice this many target edges are closed (P2.8: slivers)
+CHIP_PX = 2.0          # a loose bit under this many outline pixels across is dropped
+CONTACT = 0.01         # a tyre stands within this share of the model size of the ground
+ROUND = 0.02           # a wheel's tread lies within this share of its radius of a circle (rms) ...
+ROUND_ARC = 120.0      # ... over this many degrees of its lower arc
+WHEEL_MIN = 0.02       # a wheel's radius is at least this share of the model size ...
+WHEEL_MAX = 0.25       # ... and at most this share
+WHEEL_GAP = 1.5        # the cut round a wheel lies this many voxels outside its tread
+WHEEL_SIDES = 64       # the cut is a round of this many sides
+SEED_X = 4.0           # a piece is first collapsed by Blender to this many times its share
+MEND = 0.5 * SURFACE   # a mend moves the surface at most this many target edges (half the gate)
+FOLD_DEG = 60.0        # a mend turning a face more than this folds the surface
+THIN_SHARE_MAX = 0.01  # at most this share of the triangles with a corner under GUARD_DEG (P14.4)
+BUDGET_TOL = 0.10      # the whole model's triangles within this share of the budget
+INSIDE_SCALE = 2.0     # what is never seen gets at least this many times the target edge
+OUTLINE_MAX = 2.0      # largest outline difference, pixels: one voxel of the skin plus one pixel of
+                       # the reduction (the p99 gate is OUTLINE_PX)
+SEEN_DIRS = 64         # directions the model is looked at from, for the budget shares
+NAMES = ("body", "inside")
+
+
+# ---------------------------------------------------------------------------------- mending
+
+def _angles(P: np.ndarray) -> np.ndarray:
+    """Corner angles (k, 3) in degrees of triangles given by their points P (k, 3, 3)."""
+    out = np.empty(P.shape[:2])
+    for k in range(3):
+        u = P[:, (k + 1) % 3] - P[:, k]
+        w = P[:, (k + 2) % 3] - P[:, k]
+        out[:, k] = np.degrees(np.arctan2(np.linalg.norm(np.cross(u, w), axis=1), (u * w).sum(1)))
+    return out
+
+
+def _normals(P: np.ndarray):
+    c = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
+    a = np.linalg.norm(c, axis=1)
+    return c / np.where(a > 0, a, 1.0)[:, None], 0.5 * a
+
+
+class _Mesh:
+    """A triangle mesh being mended: faces F (dead rows -1), each point's faces (as the pass
+    began; a point whose faces changed is locked for the rest of the pass)."""
+
+    def __init__(self, V, F):
+        self.V = np.asarray(V, np.float64).copy()
+        self.F = np.asarray(F, np.int64).copy()
+        self.index()
+
+    def index(self) -> None:
+        live = np.flatnonzero(self.F[:, 0] >= 0)
+        vf = self.F[live].ravel()
+        o = np.argsort(vf, kind="stable")
+        self.vf = live[o // 3]
+        self.ptr = np.searchsorted(vf[o], np.arange(len(self.V) + 1))
+        self.lock = np.zeros(len(self.V), bool)
+
+    def faces(self, v: int) -> list:
+        return [f for f in self.vf[self.ptr[v]:self.ptr[v + 1]].tolist() if self.F[f, 0] >= 0]
+
+    def ring(self, v: int) -> set:
+        out = set()
+        for f in self.faces(v):
+            out.update(self.F[f].tolist())
+        out.discard(v)
+        return out
+
+
+def _try_collapse(M: _Mesh, u: int, v: int, move: float, cosf: float, eps: float):
+    """Half-edge collapse u -> v (no point moves): (new local min corner, changes) or None."""
+    Fu = M.faces(u)
+    both = [f for f in Fu if v in M.F[f].tolist()]
+    if len(both) != 2:
+        return None
+    ru, rv = M.ring(u), M.ring(v)
+    opp = set()
+    for f in both:
+        opp.update(x for x in M.F[f].tolist() if x != u and x != v)
+    if ru & rv != opp:
+        return None                                  # (the link condition)
+    # u must be inside the surface: every edge at u has two faces
+    cnt: dict = {}
+    for f in Fu:
+        for x in M.F[f].tolist():
+            if x != u:
+                cnt[x] = cnt.get(x, 0) + 1
+    if any(c != 2 for c in cnt.values()):
+        return None
+    keep = [f for f in Fu if f not in both]
+    if not keep:
+        return None
+    Fo = M.F[keep]
+    Fn = np.where(Fo == u, v, Fo)
+    Po, Pn = M.V[Fo], M.V[Fn]
+    no, _ao = _normals(Po)
+    nn, an = _normals(Pn)
+    if (an <= eps).any() or ((nn * no).sum(1) < cosf).any():
+        return None
+    if np.abs((nn * (M.V[u] - M.V[v])).sum(1)).max() > move:
+        return None
+    old = min(_angles(M.V[M.F[Fu]]).min(), 180.0)
+    new = _angles(Pn).min()
+    if new <= old + 1e-9:
+        return None
+    return new, ("collapse", u, v, keep, Fn, both)
+
+
+def _opposite(M: _Mesh, a: int, b: int):
+    """The two faces on edge a-b, oriented (a, b, c) and (b, a, d): (f1, c, f2, d) or None."""
+    fs = [f for f in M.faces(a) if b in M.F[f].tolist()]
+    if len(fs) != 2:
+        return None
+    out = []
+    for f in fs:
+        t = M.F[f].tolist()
+        i = t.index(a)
+        if t[(i + 1) % 3] == b:
+            out.append(("ab", f, t[(i + 2) % 3]))
+        else:
+            out.append(("ba", f, t[(i + 1) % 3]))
+    kinds = {k for k, _f, _x in out}
+    if kinds != {"ab", "ba"}:
+        return None
+    f1, c = next((f, x) for k, f, x in out if k == "ab")
+    f2, d = next((f, x) for k, f, x in out if k == "ba")
+    if c == d:
+        return None
+    return f1, c, f2, d
+
+
+def _try_flip(M: _Mesh, a: int, b: int, move: float, cosf: float, eps: float, snap: bool):
+    """Flip edge a-b to c-d; with `snap`, c also moves onto a-b (a thin cap lying along it)."""
+    o = _opposite(M, a, b)
+    if o is None:
+        return None
+    f1, c, f2, d = o
+    if d in M.ring(c):
+        return None
+    P = M.V
+    pc = P[c]
+    if snap:
+        ab = P[b] - P[a]
+        t = float(np.clip(((pc - P[a]) @ ab) / max(ab @ ab, 1e-300), 0.05, 0.95))
+        pc = P[a] + t * ab
+        if np.linalg.norm(pc - P[c]) > move:
+            return None
+    else:
+        if H._seg_gap(P[[a]], P[[b]], P[[c]], P[[d]])[0] > move:
+            return None
+    new = np.array([[a, d, c], [d, b, c]])
+    Pn = P[new].copy()
+    Pn[:, 2] = pc
+    nn, an = _normals(Pn)
+    old_f = [f1, f2]
+    no, ao = _normals(P[M.F[old_f]])
+    ref = H._unit((no * ao[:, None]).sum(0, keepdims=True))[0] if not snap else no[1]
+    if (an <= eps).any() or (nn @ ref < cosf).any():
+        return None
+    around = []
+    if snap:
+        around = [f for f in M.faces(c) if f != f1]
+        Fa = M.F[around]
+        Pa = P[Fa].copy()
+        Pa[Fa == c] = pc
+        na, aa = _normals(Pa)
+        n0, _a0 = _normals(P[Fa])
+        if len(around) and ((aa <= eps).any() or ((na * n0).sum(1) < cosf).any()):
+            return None
+    else:
+        Pa = np.zeros((0, 3, 3))
+    old = _angles(P[M.F[old_f + around]]).min()
+    nw = min(_angles(Pn).min(), _angles(Pa).min() if len(Pa) else 180.0)
+    if nw <= old + 1e-9:
+        return None
+    return nw, ("flip", f1, f2, new, c, pc if snap else None, around)
+
+
+def _apply(M: _Mesh, op) -> None:
+    if op[0] == "collapse":
+        _k, u, v, keep, Fn, both = op
+        touched = set(M.F[keep].ravel().tolist()) | set(M.F[both].ravel().tolist())
+        M.F[keep] = Fn
+        M.F[both] = -1
+    else:
+        _k, f1, f2, new, c, pc, around = op
+        touched = set(M.F[[f1, f2] + list(around)].ravel().tolist())
+        M.F[f1], M.F[f2] = new[0], new[1]
+        if pc is not None:
+            M.V[c] = pc
+    M.lock[list(touched)] = True
+
+
+def mend(V, F, L: float, below: float = SLIVER_DEG, share: float = 0.0, rounds: int = 200, move=None):
+    """Thin triangles mended in place (P2.8, P14.4): every triangle with a corner under `below`
+    degrees (or, with `share`, until no more than that share of all triangles has one) gets
+    the best of: a flip of one of its edges, a snap of its widest corner onto the edge across
+    (a thin cap lying along an edge), or a collapse of one of its edges into an end. Each
+    change must raise the smallest corner round it, turn no face more than FOLD_DEG and move
+    the surface less than `move` (MEND target edges). A change that mends the triangle comes
+    first, then one that keeps the triangle count (a flip or snap before a collapse), then the
+    widest smallest corner. A thin triangle that no such change mends stays and is counted.
+    Worst first, the same order in every run.
+
+    Returns (points, triangles, counts) with unused points dropped."""
+    M = _Mesh(V, F)
+    move = MEND * L if move is None else float(move)
+    cosf = math.cos(math.radians(FOLD_DEG))
+    eps = 1e-10 * L * L
+    done = {"flips": 0, "snaps": 0, "collapses": 0, "rounds": 0}
+    for _r in range(rounds):
+        _tick()
+        live = np.flatnonzero(M.F[:, 0] >= 0)
+        mn = np.round(_angles(M.V[M.F[live]]).min(1), 9)
+        bad = mn < below
+        if share > 0.0 and bad.sum() <= share * len(live):
+            break
+        if not bad.any():
+            break
+        order = live[bad][np.lexsort((live[bad], mn[bad]))]
+        M.index()
+        did = 0
+        for f in order.tolist():
+            if M.F[f, 0] < 0:
+                continue
+            t = M.F[f].tolist()
+            if M.lock[t].any():
+                continue
+            P = M.V[t]
+            ang = _angles(P[None])[0]
+            best = None
+            cands = []
+            for k in range(3):
+                a, b = t[(k + 1) % 3], t[(k + 2) % 3]          # the edge across corner k
+                cands.append(("flip", a, b, False))
+                if ang[k] > 90.0:
+                    cands.append(("flip", a, b, True))
+                cands.append(("collapse", a, b, None))
+                cands.append(("collapse", b, a, None))
+            for kind, a, b, snap in cands:
+                # every point the change would touch must be free this round
+                if kind == "collapse":
+                    if M.lock[list(M.ring(a) | {a})].any():
+                        continue
+                    r = _try_collapse(M, a, b, move, cosf, eps)
+                else:
+                    o = _opposite(M, a, b)
+                    if o is None:
+                        continue
+                    pts = {a, b, o[1], o[3]} | (M.ring(o[1]) if snap else set())
+                    if M.lock[list(pts)].any():
+                        continue
+                    r = _try_flip(M, a, b, move, cosf, eps, snap)
+                if r is None:
+                    continue
+                rank = (r[0] >= below, kind != "collapse", r[0])
+                if best is None or rank[:2] > best[0][:2] or (rank[:2] == best[0][:2] and r[0] > best[0][2] + 1e-9):
+                    best = (rank, r[1], kind, snap)
+            if best is None:
+                continue
+            _apply(M, best[1])
+            did += 1
+            if best[2] == "collapse":
+                done["collapses"] += 1
+            elif best[3]:
+                done["snaps"] += 1
+            else:
+                done["flips"] += 1
+        done["rounds"] += 1
+        if not did:
+            break
+    Fl = M.F[M.F[:, 0] >= 0]
+    Vc, Fc = _compact(M.V, Fl)
+    return Vc, Fc, done
+
+
+# ----------------------------------------------------------------------------- Blender's side
+
+def _temp_object(name: str, V, F=None):
+    """A temporary object of points V (and triangles F), linked to the scene. (Main thread.)"""
+    import bpy
+    V = np.asarray(V, np.float32).reshape(-1, 3)
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(len(V))
+    me.vertices.foreach_set("co", V.ravel())
+    if F is not None and len(F):
+        F = np.asarray(F, np.int32).reshape(-1, 3)
+        me.loops.add(F.size)
+        me.loops.foreach_set("vertex_index", F.ravel())
+        me.polygons.add(len(F))
+        me.polygons.foreach_set("loop_start", np.arange(0, F.size, 3, dtype=np.int32))
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def _drop(*obs) -> None:
+    import bpy
+    for ob in obs:
+        if ob is None:
+            continue
+        me = ob.data
+        bpy.data.objects.remove(ob)
+        if me is not None and me.users == 0:
+            bpy.data.meshes.remove(me)
+
+
+def _evaluated(ob, attr: str = ""):
+    """(points, triangles, the float point attribute `attr` or None) of ob with its modifiers."""
+    import bpy
+    dg = bpy.context.evaluated_depsgraph_get()
+    out = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
+    try:
+        co, tr = H.read_arrays(out)
+        val = None
+        a = out.attributes.get(attr) if attr else None
+        if a is not None:
+            val = np.empty(len(out.vertices), np.float32)
+            a.data.foreach_get("value", val)
+    finally:
+        bpy.data.meshes.remove(out)
+    return co, tr, val
+
+
+def _tree_of(name: str):
+    import bpy
+    ng = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    return ng, ng.nodes.new("NodeGroupInput"), ng.nodes.new("NodeGroupOutput")
+
+
+def _sdf_main(V, F, h: float, *, points=None, radius: float = 0.0, level: float = 0.0):
+    """(Main thread.) The surface at distance `level` (outside: positive) of a signed distance
+    grid of voxel h: of the mesh V, F (none when F is None), joined with balls of `radius` round
+    `points`. Returns (points, triangles)."""
+    import bpy
+    band = int(math.ceil(abs(level) / h)) + BAND
+    ob = _temp_object("forge_vh_src", V if F is not None else np.zeros((0, 3)), F)
+    po = _temp_object("forge_vh_pts", points) if points is not None and len(points) else None
+    ng, gi, go = _tree_of("forge_vh_sdf")
+    try:
+        N, Lk = ng.nodes, ng.links
+        last = None
+        if F is not None:
+            sdf = N.new("GeometryNodeMeshToSDFGrid")
+            sdf.inputs["Voxel Size"].default_value = h
+            sdf.inputs["Band Width"].default_value = band
+            Lk.new(gi.outputs[0], sdf.inputs["Mesh"])
+            last = sdf.outputs[0]
+        if po is not None:
+            info = N.new("GeometryNodeObjectInfo")
+            info.inputs["Object"].default_value = po
+            m2p = N.new("GeometryNodeMeshToPoints")
+            m2p.inputs["Radius"].default_value = radius
+            Lk.new(info.outputs["Geometry"], m2p.inputs["Mesh"])
+            p2s = N.new("GeometryNodePointsToSDFGrid")
+            p2s.inputs["Radius"].default_value = radius
+            p2s.inputs["Voxel Size"].default_value = h
+            Lk.new(m2p.outputs["Points"], p2s.inputs["Points"])
+            if last is None:
+                last = p2s.outputs[0]
+            else:
+                un = N.new("GeometryNodeSDFGridBoolean")
+                un.operation = "UNION"                    # (one many-input socket)
+                Lk.new(last, un.inputs[1])
+                Lk.new(p2s.outputs[0], un.inputs[1])
+                last = un.outputs[0]
+        if last is None:
+            return np.zeros((0, 3)), np.zeros((0, 3), np.int64)
+        g2m = N.new("GeometryNodeGridToMesh")
+        g2m.inputs["Threshold"].default_value = level
+        g2m.inputs["Adaptivity"].default_value = 0.0
+        Lk.new(last, g2m.inputs["Grid"])
+        Lk.new(g2m.outputs[0], go.inputs[0])
+        mod = ob.modifiers.new("forge_vh", "NODES")
+        mod.node_group = ng
+        co, tr, _v = _evaluated(ob)
+    finally:
+        _drop(ob, po)
+        bpy.data.node_groups.remove(ng)
+    return co, tr
+
+
+def _distance_main(P, Vs, Fs, h: float) -> np.ndarray:
+    """(Main thread.) The signed distance (negative inside, held at BAND voxels beyond the band)
+    of the closed mesh Vs, Fs at each point P, from its grid of voxel h."""
+    import bpy
+    at = _temp_object("forge_vh_at", P)
+    sk = _temp_object("forge_vh_skin", Vs, Fs)
+    ng, gi, go = _tree_of("forge_vh_dist")
+    try:
+        N, Lk = ng.nodes, ng.links
+        info = N.new("GeometryNodeObjectInfo")
+        info.inputs["Object"].default_value = sk
+        sdf = N.new("GeometryNodeMeshToSDFGrid")
+        sdf.inputs["Voxel Size"].default_value = h
+        sdf.inputs["Band Width"].default_value = BAND
+        Lk.new(info.outputs["Geometry"], sdf.inputs["Mesh"])
+        smp = N.new("GeometryNodeSampleGrid")
+        smp.data_type = "FLOAT"
+        Lk.new(sdf.outputs[0], smp.inputs["Grid"])
+        Lk.new(N.new("GeometryNodeInputPosition").outputs[0], smp.inputs["Position"])
+        st = N.new("GeometryNodeStoreNamedAttribute")
+        st.data_type = "FLOAT"
+        st.domain = "POINT"
+        st.inputs["Name"].default_value = "forge_vh_d"
+        Lk.new(gi.outputs[0], st.inputs["Geometry"])
+        Lk.new(smp.outputs[0], st.inputs["Value"])
+        Lk.new(st.outputs[0], go.inputs[0])
+        mod = at.modifiers.new("forge_vh", "NODES")
+        mod.node_group = ng
+        _co, _tr, val = _evaluated(at, "forge_vh_d")
+    finally:
+        _drop(at, sk)
+        bpy.data.node_groups.remove(ng)
+    if val is None or len(val) != len(P):
+        raise RuntimeError("the distance grid could not be read")
+    return val.astype(np.float64)
+
+
+def _cut_main(V, F, cuts):
+    """(Main thread.) Manifold booleans of the closed mesh V, F with the closed cut meshes
+    `cuts`: (the mesh less all of them, [the mesh within each])."""
+    skin = _temp_object("forge_vh_skin", V, F)
+    cobs = [_temp_object("forge_vh_cut", cv, cf) for cv, cf in cuts]
+    try:
+        for c in cobs:
+            m = skin.modifiers.new("forge_vh_cut", "BOOLEAN")
+            m.operation = "DIFFERENCE"
+            m.solver = "MANIFOLD"
+            m.object = c
+        body = _evaluated(skin)[:2]
+        skin.modifiers.clear()
+        inner = []
+        for c in cobs:
+            m = skin.modifiers.new("forge_vh_cut", "BOOLEAN")
+            m.operation = "INTERSECT"
+            m.solver = "MANIFOLD"
+            m.object = c
+            inner.append(_evaluated(skin)[:2])
+            skin.modifiers.remove(m)
+    finally:
+        _drop(skin, *cobs)
+    return body, inner
+
+
+# ----------------------------------------------------------------------------- small helpers
+
+def _peak_mb() -> float:
+    """The process's peak memory so far, in MB (0 where it cannot be read)."""
+    import sys
+    try:
+        import resource
+        r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return r / 2 ** 20 if sys.platform == "darwin" else r / 1024
+    except Exception:                                    # noqa: BLE001  (Windows)
+        pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + \
+                       [(k, ctypes.c_size_t) for k in ("PeakWorkingSetSize", "WorkingSetSize",
+                                                       "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                                                       "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
+                                                       "PagefileUsage", "PeakPagefileUsage")]
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb)
+        return pmc.PeakWorkingSetSize / 2 ** 20
+    except Exception:                                    # noqa: BLE001
+        return 0.0
+
+
+def _area(V, F) -> float:
+    return float(_cross_area(V, F)[1].sum()) if len(F) else 0.0
+
+
+def _volume(V, F) -> float:
+    P = V[F]
+    return float(np.einsum("ij,ij->i", P[:, 0], np.cross(P[:, 1], P[:, 2])).sum() / 6.0)
+
+
+def _labelled_shells(F, n: int):
+    """(shell label per face, the labels in a fixed order: by their smallest point)."""
+    lab = H.shells(F, n)
+    return lab, np.unique(lab)
+
+
+def _samples(V, F, step: float) -> np.ndarray:
+    """Points over the triangles F no further than `step` apart: their corners and, on a
+    triangle longer than `step`, a grid of points across it."""
+    if not len(F):
+        return np.zeros((0, 3))
+    P = V[F]
+    e = np.max([np.linalg.norm(P[:, k] - P[:, (k + 1) % 3], axis=1) for k in range(3)], axis=0)
+    n = np.maximum(1, np.ceil(e / step)).astype(np.int64)
+    out = [V[np.unique(F)]]
+    for k in np.unique(n[n > 1]).tolist():
+        B = np.array([(i / k, j / k, 1.0 - (i + j) / k) for i in range(k + 1) for j in range(k + 1 - i)])
+        out.append(np.einsum("bk,fkd->fbd", B, P[n == k]).reshape(-1, 3))
+    return np.concatenate(out)
+
+
+def _clean_shells(V, F, h: float):
+    """A grid's mesh without its tiny shells (under CHIP_PX outline pixels across) and its cavity
+    walls (closed shells facing inward: never seen). Returns (points, triangles, shells dropped)."""
+    if not len(F):
+        return V, F, 0
+    lab, ids = _labelled_shells(F, len(V))
+    keep = np.zeros(len(F), bool)
+    dropped = 0
+    for s in ids.tolist():
+        m = lab == s
+        P = V[np.unique(F[m])]
+        if float(np.linalg.norm(P.max(0) - P.min(0))) < CHIP_PX / PIXELS or _volume(V, F[m]) <= 0.0:
+            dropped += 1
+            continue
+        keep |= m
+    Vc, Fc = _compact(V, F[keep]) if keep.any() else (np.zeros((0, 3)), np.zeros((0, 3), np.int64))
+    return Vc, Fc, dropped
+
+
+def _open_and_broken(V, F):
+    T = Topo(F, len(V))
+    return int((T.count == 1).sum()), int((T.count > 2).sum())
+
+
+def _fit(text: str) -> str:
+    return H._fit(text)
+
+
+# ----------------------------------------------------------------------------- outline check
+
+def _mask(P2, F, W: int, Hh: int) -> np.ndarray:
+    """The pixels a mesh covers (P2: its points in pixels): those whose centre a triangle covers,
+    and those its edges pass through, so a thin part (an open sheet seen edge on) is drawn at
+    least one pixel wide, as the outline of a closed skin of it is."""
+    m = H._raster(P2, F, W, Hh)
+    T = Topo(F, len(P2))
+    a, b = P2[T.E[:, 0]], P2[T.E[:, 1]]
+    n = np.maximum(1, np.ceil(2.0 * np.abs(b - a).max(1))).astype(np.int64)
+    rep = np.repeat(np.arange(len(n)), n + 1)
+    t = (np.arange(len(rep)) - np.repeat(np.cumsum(n + 1) - (n + 1), n + 1)) / np.repeat(n, n + 1)
+    Q = np.floor(a[rep] + t[:, None] * (b[rep] - a[rep])).astype(np.int64)
+    ok = (Q[:, 0] >= 0) & (Q[:, 0] < W) & (Q[:, 1] >= 0) & (Q[:, 1] < Hh)
+    m[Q[ok, 1], Q[ok, 0]] = True
+    return m
+
+
+def _views(V, F):
+    """The 8 views of the outline check fixed on the source: per view (u, w, origin, W, H, mask)."""
+    px = 1.0 / PIXELS
+    out = []
+    for d in H.VIEWS:
+        _tick()
+        u, w = H._basis(d)
+        A2 = np.stack([V @ u, V @ w], 1) / px
+        lo = A2.min(0) - 8.0
+        W, Hh = (int(math.ceil(x)) for x in (A2.max(0) + 8.0 - lo))
+        out.append((u, w, lo, W, Hh, _mask(A2 - lo, F, W, Hh)))
+    return out
+
+
+def _outline_vs(views, V, F) -> dict:
+    """p99 and largest pixel distance between the outline of V, F and the source's (views)."""
+    px = 1.0 / PIXELS
+    dists = []
+    for u, w, lo, W, Hh, ma in views:
+        _tick()
+        B2 = np.stack([V @ u, V @ w], 1) / px - lo
+        mb = _mask(B2, F, W, Hh)
+        oa, ob = H._outline(ma), H._outline(mb)
+        dists.append(np.concatenate([H._dist_to(ob)[oa], H._dist_to(oa)[ob]]))
+    d = np.concatenate(dists) if dists else np.zeros(1)
+    return {"p99": float(np.percentile(d, 99)) if len(d) else 0.0, "max": int(d.max()) if len(d) else 0}
+
+
+# ----------------------------------------------------------------------------- wheels
+
+class Wheel:
+    """A wheel found on the skin (unit frame): its centre, radius, the side coordinates of its
+    inner and outer faces and the axes (a: along the car, s: across it)."""
+
+    def __init__(self, centre, R: float, xi: float, xo: float, a: int, s: int, rms: float):
+        self.centre = np.asarray(centre, np.float64)
+        self.R = float(R)
+        self.xi, self.xo = float(xi), float(xo)
+        self.a, self.s = a, s
+        self.rms = float(rms)
+        self.name = ""
+
+    @property
+    def side(self) -> float:
+        return 1.0 if self.xo >= self.xi else -1.0
+
+
+def _clusters(P2: np.ndarray, cell: float) -> np.ndarray:
+    """Labels of 2D points joined when their cells (of size `cell`) touch, corners included."""
+    c = np.floor((P2 - P2.min(0)) / cell).astype(np.int64)
+    big = int(c[:, 1].max()) + 3
+    key = c[:, 0] * big + c[:, 1]
+    uk, inv = np.unique(key, return_inverse=True)
+    a, b = [], []
+    for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1)):
+        q = uk + dx * big + dy
+        pos = np.minimum(np.searchsorted(uk, q), len(uk) - 1)
+        hit = uk[pos] == q
+        a.append(np.flatnonzero(hit))
+        b.append(pos[hit])
+    lab = H._components(len(uk), np.concatenate(a), np.concatenate(b))
+    return lab[inv]
+
+
+def find_wheels(V, F, h: float) -> list:
+    """The wheels of a closed skin (unit frame, z up): every cluster of points standing on the
+    ground whose lower envelope, seen along the axis across the car, lies on a circle (rms
+    within ROUND of its radius over ROUND_ARC degrees of its lower arc) of a radius between
+    WHEEL_MIN and WHEEL_MAX of the model size, touching the ground. Its outer face is the
+    outermost point within 0.9 radius of its axis; its inner face lies as far inside its middle."""
+    V = np.asarray(V, np.float64)
+    if not len(V):
+        return []
+    lo, hi = V.min(0), V.max(0)
+    ext = hi - lo
+    size = float(ext.max())
+    a = 1 if ext[1] >= ext[0] else 0
+    s = 1 - a
+    z0 = float(lo[2])
+    P = V[V[:, 2] < z0 + CONTACT * size]
+    if not len(P):
+        return []
+    lab = _clusters(P[:, [a, s]], 2.0 * h)
+    ids = np.unique(lab)
+    mids = np.array([[np.round(P[lab == k, a].mean() / h), np.round(P[lab == k, s].mean() / h)] for k in ids])
+    order = ids[np.lexsort((mids[:, 1], mids[:, 0]))]
+    half_arc = math.radians(0.5 * ROUND_ARC)
+    out = []
+    for k in order.tolist():
+        _tick()
+        Q = P[lab == k]
+        sl, sh = float(Q[:, s].min()), float(Q[:, s].max())
+        ms = 0.5 * (sl + sh)
+        ac = 0.5 * float(Q[:, a].min() + Q[:, a].max())
+        B = V[(np.abs(V[:, s] - ms) < 0.25 * max(sh - sl, 2.0 * h)) & (np.abs(V[:, a] - ac) < WHEEL_MAX * size)]
+        bins = np.floor((B[:, a] - ac) / h).astype(np.int64)
+        ub, ib = np.unique(bins, return_inverse=True)
+        zmin = np.full(len(ub), np.inf)
+        np.minimum.at(zmin, ib, B[:, 2])
+        ea = (ub + 0.5) * h + ac
+        w = max(0.5 * float(Q[:, a].max() - Q[:, a].min()), 2.0 * h)
+        R = zc = None
+        for _ in range(8):
+            m = np.abs(ea - ac) < w
+            if m.sum() < 5:
+                R = None
+                break
+            y_, z_ = ea[m], zmin[m]
+            sol = np.linalg.lstsq(np.stack([y_, z_, np.ones_like(y_)], 1), y_ ** 2 + z_ ** 2, rcond=None)[0]
+            ac, zc = 0.5 * float(sol[0]), 0.5 * float(sol[1])
+            R = math.sqrt(max(float(sol[2]) + ac * ac + zc * zc, 0.0))
+            w = R * math.sin(half_arc)
+        if R is None or not (WHEEL_MIN * size <= R <= WHEEL_MAX * size):
+            continue
+        if abs(zc - R - z0) > CONTACT * size:
+            continue                                     # (not standing on the ground)
+        m = np.abs(ea - ac) < w
+        if m.sum() < 0.8 * (2.0 * w / h):
+            continue                                     # (the lower arc is not whole)
+        rms = float(np.sqrt(np.mean((np.hypot(ea[m] - ac, zmin[m] - zc) - R) ** 2)))
+        if rms > ROUND * R:
+            continue
+        side = 1.0 if ms >= 0.5 * (lo[s] + hi[s]) else -1.0
+        inr = np.hypot(V[:, a] - ac, V[:, 2] - zc) < 0.9 * R
+        xs = V[inr, s] * side
+        xs = xs[xs >= ms * side]
+        if not len(xs):
+            continue
+        xo = float(xs.max()) * side
+        xi = 2.0 * ms - xo
+        if abs(xo - xi) < 2.0 * h:
+            continue
+        c = np.zeros(3)
+        c[a], c[s], c[2] = ac, ms, zc
+        out.append(Wheel(c, R, xi, xo, a, s, rms / R))
+    _name_wheels(out, lo, hi)
+    return out
+
+
+def _name_wheels(wheels: list, lo, hi) -> None:
+    """Plain names: front/back (and middle) along the car, left/right across it. The car faces
+    the negative end of its length (Forge's front, -Y); facing -Y its left is +X, facing -X it
+    is -Y."""
+    if not wheels:
+        return
+    a, s = wheels[0].a, wheels[0].s
+    mid_s = 0.5 * (lo[s] + hi[s])
+    for left in (True, False):
+        side = [w for w in wheels if ((w.centre[s] > mid_s) == (a == 1)) == left]
+        side.sort(key=lambda w: w.centre[a])
+        for i, w in enumerate(side):
+            if i == 0:
+                where = "front"
+            elif i == len(side) - 1:
+                where = "back"
+            else:
+                where = "middle" if len(side) == 3 else f"middle {i}"
+            w.name = f"{where} {'left' if left else 'right'} wheel"
+
+
+def _cylinder(w: Wheel, lo, hi, h: float):
+    """The closed cut round wheel w: a round of WHEEL_SIDES sides, WHEEL_GAP voxels outside its
+    tread, from as far inside its inner face to beyond the car's side."""
+    n = WHEEL_SIDES
+    r = w.R + WHEEL_GAP * h
+    x0 = w.xi - w.side * WHEEL_GAP * h
+    x1 = (hi[w.s] if w.side > 0 else lo[w.s]) + w.side * 0.05
+    t = 2.0 * math.pi * np.arange(n) / n
+    ring = np.zeros((n, 3))
+    ring[:, w.a] = w.centre[w.a] + r * np.cos(t)
+    ring[:, 2] = w.centre[2] + r * np.sin(t)
+    A, B = ring.copy(), ring.copy()
+    A[:, w.s], B[:, w.s] = x0, x1
+    ca, cb = w.centre.copy(), w.centre.copy()
+    ca[w.s], cb[w.s] = x0, x1
+    Vc = np.concatenate([A, B, [ca, cb]])
+    Fc = []
+    for i in range(n):
+        j = (i + 1) % n
+        Fc += [[i, j, n + j], [i, n + j, n + i], [2 * n, j, i], [2 * n + 1, n + i, n + j]]
+    Fc = np.array(Fc, np.int64)
+    if _volume(Vc, Fc) < 0.0:
+        Fc = Fc[:, ::-1].copy()
+    return Vc, Fc
+
+
+# ----------------------------------------------------------------------------- the car
+
+class CarPiece:
+    """One piece of the rebuilt car: the body, a wheel or the inside. V, F: as it came to the
+    reduction (unit frame); result: the reduced piece (world units after the run); pivot and
+    axis: a wheel's centre and spin axis (world)."""
+
+    def __init__(self, name: str, kind: str, V, F, wheel: Wheel | None = None):
+        self.name, self.kind = name, kind
+        self.V, self.F = V, F
+        self.wheel = wheel
+        self.area = _area(V, F)
+        self.seen = 0.0
+        self.share = 0
+        self.L = 0.0
+        self.result = None
+        self.pivot = None
+        self.axis = None
+        self.checks: dict = {}
+        self.mends: dict = {}
+
+
+class Car:
+    """What the vehicle Step 4 did with a model: the pieces, what the clean skin closed and
+    dropped, the wheels, the checks, the times and peak memory per stage, and the rows."""
+
+    def __init__(self):
+        self.frame = None
+        self.budget = 0
+        self.gets_in = False
+        self.pieces: list = []
+        self.holes = 0
+        self.loose = 0
+        self.sheets = 0
+        self.cavities = 0
+        self.inside_faces = 0
+        self.wheels_found = 0
+        self.wheel_why = ""
+        self.tris = 0
+        self.gates: dict = {}
+        self.times: dict = {}
+        self.peak: dict = {}
+        self.refused = None          # (what failed, where) when nothing of the run may be kept
+        self.done: list = []         # rows of the stages that passed
+
+    @property
+    def results(self) -> list:
+        return [p.result for p in self.pieces]
+
+    def refuse(self, what: str, where: str = "") -> "Car":
+        self.refused = (what, where)
+        return self
+
+    def rows(self) -> list:
+        """(level, text) rows, each at most 44 characters; level 'ok', 'warn', 'bad' or ''."""
+        out = []
+        if self.refused is not None:
+            what, where = self.refused
+            out.append(("bad", "Vehicle: not rebuilt, mesh kept as it was"))
+            out.append(("bad", _fit(f"  {what}")))
+            if where:
+                out.append(("", _fit(f"  ({where})")))
+        out += self.done
+        return out
+
+
+def _say_rows(C: Car, *rows) -> None:
+    C.done += [(lv, _fit(t)) for lv, t in rows]
+
+
+def _clock(C: Car, stage: str, t: float) -> None:
+    C.times[stage] = round(time.time() - t, 2)
+    C.peak[stage] = round(_peak_mb(), 1)
+
+
+# ----------------------------------------------------------------------------- the work
+
+def car_steps(sources, budget: int, *, gets_in: bool = False):
+    """Generator: the vehicle Step 4 for a whole model. `sources` is a list of (world points,
+    triangles, material per triangle or None), one per mesh; `budget` the triangles for all of
+    them together; `gets_in` keeps the inside as its own piece. Yields progress text, often
+    (the work runs on a thread of its own); returns a Car. Nothing is changed in Blender.
+    Closing it stops the work."""
+    return (yield from H._threaded(_car_work, sources, budget, gets_in=gets_in))
+
+
+def rebuild_car(sources, budget: int, *, gets_in: bool = False) -> Car:
+    """car_steps run to its end (tests, scripts)."""
+    gen = car_steps(sources, budget, gets_in=gets_in)
+    while True:
+        try:
+            next(gen)
+        except StopIteration as stop:
+            return stop.value
+
+
+def _car_work(sources, budget: int, *, gets_in: bool = False, say=lambda _t: None) -> Car:
+    C = Car()
+    C.budget = int(budget)
+    C.gets_in = bool(gets_in)
+    t_all = time.time()
+    srcs = [(np.asarray(co, np.float64).reshape(-1, 3), np.asarray(tr, np.int64).reshape(-1, 3), mt)
+            for co, tr, mt in sources]
+    off = np.cumsum([0] + [len(s[0]) for s in srcs])
+    allco = np.concatenate([s[0] for s in srcs]) if srcs else np.zeros((0, 3))
+    allF = np.concatenate([s[1] + off[i] for i, s in enumerate(srcs)]) if srcs else np.zeros((0, 3), np.int64)
+    if not len(allF) or C.budget < 1:
+        return C.refuse("Clean skin: the model has no faces" if not len(allF) else "Triangles: no budget")
+    fr = Frame(allco)
+    C.frame = fr
+    U = fr.to(allco)
+    del allco
+    h = VOXEL_PX / PIXELS
+
+    # ------------------------------------------------------------------------ 1. clean skin
+    t = time.time()
+    say("Vehicle: cleaning the skin")
+    rep, keep, _merged = H.weld_seams(U, allF)
+    Fw = rep[allF][keep]
+    lab, ids = _labelled_shells(Fw, len(U))
+    lo_s = np.full((len(U), 3), np.inf)
+    hi_s = np.full((len(U), 3), -np.inf)
+    for k in range(3):
+        np.minimum.at(lo_s, lab, U[Fw[:, k]])
+        np.maximum.at(hi_s, lab, U[Fw[:, k]])
+    diag = np.linalg.norm(hi_s[ids] - lo_s[ids], axis=1)
+    chips = ids[diag < CHIP_PX / PIXELS]
+    C.loose = int(len(chips))
+    live = ~np.isin(lab, chips)
+    Fs = Fw[live]
+    del Fw, lab, lo_s, hi_s
+    T = Topo(Fs, len(U))
+    ov = T.E[T.count == 1]
+    C.holes = int(len(np.unique(H._components(len(U), ov[:, 0], ov[:, 1])[np.unique(ov)]))) if len(ov) else 0
+    del T, ov
+    _tick()
+    say("Vehicle: clean skin, first pass")
+    tt = time.time()
+    Vk, Fk = _on_main(lambda: _sdf_main(U, Fs, h))
+    if not len(Fk):
+        _clock(C, "skin", t)
+        return C.refuse("Clean skin: no closed surface came out")
+    used = np.unique(Fs)
+    say("Vehicle: clean skin, what it lost")
+    dv = np.zeros(len(U))
+    dv[used] = _on_main(lambda: _distance_main(U[used], Vk, Fk, h))
+    df = dv[Fs]
+    lost_out = df.min(1) > LOST * h
+    lost_in = df.max(1) < -LOST * h
+    del dv, df
+    C.inside_faces = int(lost_in.sum())
+    C.times["skin_first"] = round(time.time() - tt, 2)
+    tt = time.time()
+    pts = None
+    if lost_out.any():
+        _sl, sid = _labelled_shells(Fs[lost_out], len(U))
+        C.sheets = int(len(sid))
+        pts = _samples(U, Fs[lost_out], 0.5 * h)
+    # the closing: never wider than the outline may move (OUTLINE_MAX pixels)
+    L0 = math.sqrt(max(_area(Vk, Fk), 1e-30) / (EQ_TRI * C.budget))
+    close = min(CLOSE * L0, OUTLINE_MAX * h)
+    C.gates["close_px"] = round(close / h, 3)
+    if pts is not None:
+        # the open sheets: balls SHEET_VOXELS round every point of them, joined to the skin
+        say("Vehicle: clean skin, open sheets")
+        Vk, Fk = _on_main(lambda: _sdf_main(U, Fs, h, points=pts, radius=SHEET_VOXELS * h))
+    if close >= 0.5 * h:
+        # each shell grown by `close`, then shrunk back: grooves in it narrower than twice
+        # that fill; two shells are never joined (a gap between parts shows in the outline)
+        say("Vehicle: clean skin, closing grooves")
+        Vk, Fk, _c = _clean_shells(Vk, Fk, h)
+        lab, ids = _labelled_shells(Fk, len(Vk))
+        parts = []
+        for k, sid in enumerate(ids.tolist()):
+            Vp, Fp = _compact(Vk, Fk[lab == sid])
+            Vg, Fg = _on_main(lambda: _sdf_main(Vp, Fp, h, level=close))
+            Vp, Fp = _on_main(lambda: _sdf_main(Vg, Fg, h, level=-close))
+            parts.append((Vp, Fp))
+            del Vg, Fg
+        off = np.cumsum([0] + [len(p[0]) for p in parts])
+        Vk = np.concatenate([p[0] for p in parts]) if parts else np.zeros((0, 3))
+        Fk = np.concatenate([p[1] + off[i] for i, p in enumerate(parts)]) if parts else np.zeros((0, 3), np.int64)
+        del parts
+    del pts
+    C.times["skin_close"] = round(time.time() - tt, 2)
+    tt = time.time()
+    Vk, Fk, C.cavities = _clean_shells(Vk, Fk, h)
+    n_open, n_bad = _open_and_broken(Vk, Fk)
+    if not len(Fk) or n_open or n_bad:
+        _clock(C, "skin", t)
+        return C.refuse(f"Clean skin: not closed ({n_open} open, {n_bad} broken edges)")
+    say("Vehicle: clean skin, checking the outline")
+    views = _views(U, Fs)
+    o = _outline_vs(views, Vk, Fk)
+    C.gates["skin_outline_px"], C.gates["skin_outline_max_px"] = o["p99"], o["max"]
+    C.times["skin_check"] = round(time.time() - tt, 2)
+    if o["p99"] > OUTLINE_PX or o["max"] > OUTLINE_MAX:
+        _clock(C, "skin", t)
+        return C.refuse(_fit(f"Clean skin: outline {o['p99']:.0f} px off (max {o['max']})"))
+    inside = None
+    if C.gets_in and lost_in.any():
+        say("Vehicle: the inside")
+        pts = _samples(U, Fs[lost_in], 0.5 * h)
+        Vi, Fi = _on_main(lambda: _sdf_main(None, None, h, points=pts, radius=SHEET_VOXELS * h))
+        del pts
+        Vi, Fi, _c = _clean_shells(Vi, Fi, h)
+        if len(Fi):
+            n_open, n_bad = _open_and_broken(Vi, Fi)
+            if n_open or n_bad:
+                _clock(C, "skin", t)
+                return C.refuse(f"Inside: not closed ({n_open} open, {n_bad} broken edges)", "the inside")
+            inside = (Vi, Fi)
+    holes = f"Clean skin: {C.holes:,} holes closed" if C.holes else "Clean skin: closed, no holes"
+    _say_rows(C, ("ok", holes))
+    if C.loose:
+        _say_rows(C, ("", f"Loose bits: {C.loose:,} dropped"))
+    if C.sheets:
+        _say_rows(C, ("", f"Open sheets: {C.sheets:,} made thin solids"))
+    if C.gets_in:
+        _say_rows(C, ("", "Inside: kept as its own piece" if inside is not None else "Inside: none found"))
+    elif C.inside_faces:
+        _say_rows(C, ("", "Inside: removed (player does not get in)"))
+    _clock(C, "skin", t)
+
+    # ------------------------------------------------------------------------ 2. wheels
+    t = time.time()
+    say("Vehicle: finding the wheels")
+    lo, hi = Vk.min(0), Vk.max(0)
+    wheels = find_wheels(Vk, Fk, h)
+    C.wheels_found = len(wheels)
+    pieces = []
+    if wheels:
+        say(f"Vehicle: cutting {len(wheels)} wheels")
+        cuts = [_cylinder(w, lo, hi, h) for w in wheels]
+        try:
+            (Vb, Fb), inner = _on_main(lambda: _cut_main(Vk, Fk, cuts))
+            pieces = _wheel_pieces(Vb, Fb, inner, wheels, h)
+        except Stopped:
+            raise
+        except Exception as exc:                         # noqa: BLE001  (said, not raised)
+            pieces, C.wheel_why = [], f"the cut failed ({H._plain(exc)})"
+        if not C.wheel_why and isinstance(pieces, str):
+            pieces, C.wheel_why = [], pieces
+    if pieces:
+        _say_rows(C, ("ok", f"Wheels: {len(wheels)} found, each its own piece"))
+    else:
+        pieces = [CarPiece("the body", "body", Vk, Fk)]
+        if wheels:
+            _say_rows(C, ("warn", f"Wheels: {len(wheels)} found, left in the body"), ("", f"  ({C.wheel_why})"))
+        else:
+            _say_rows(C, ("warn", "Wheels: none found on the ground"))
+    if inside is not None:
+        pieces.append(CarPiece("the inside", "inside", *inside))
+    C.pieces = pieces
+    _clock(C, "wheels", t)
+
+    # ------------------------------------------------------------------------ 3. shares, reduction
+    t = time.time()
+    say("Vehicle: sharing the budget")
+    seen = _seen_areas([p for p in pieces if p.kind != "inside"], L0)
+    for p, sa in zip([p for p in pieces if p.kind != "inside"], seen):
+        p.seen = float(sa)
+    wts = np.array([max(p.seen, p.area / INSIDE_SCALE ** 2) for p in pieces])
+    shares = np.floor(C.budget * wts / wts.sum()).astype(np.int64)
+    shares[int(np.argmax(wts))] += C.budget - int(shares.sum())
+    for p, sh in zip(pieces, shares.tolist()):
+        p.share = max(int(sh), 4)
+    _clock(C, "shares", t)
+    t = time.time()
+    for i, p in enumerate(pieces):
+        say(f"Vehicle: reducing {p.name} ({i + 1} of {len(pieces)})")
+        p.result, p.L, p.mends = _reduce(p.V, p.F, p.share)
+    _clock(C, "reduce", t)
+
+    # ------------------------------------------------------------------------ 4. checks
+    t = time.time()
+    say("Vehicle: checking the result")
+    for p in pieces:
+        _tick()
+        r = p.result
+        ang = corner_angles(r.V, r.tris)
+        n_open, n_bad = _open_and_broken(r.V, r.tris)
+        surf = H.surface_error(p.V, p.F, r.V, r.tris, p.L)
+        p.checks = {"tris": int(len(r.tris)), "under8": int((ang < SLIVER_DEG).sum()),
+                    "thin_share": float((ang.min(1) < GUARD_DEG).mean()) if len(ang) else 0.0,
+                    "min_deg": float(ang.min()) if len(ang) else 180.0, "open": n_open, "broken": n_bad,
+                    "surface": surf["p99"], "surface_max": surf["max"], "sharp": int(len(r.sharp))}
+    C.tris = int(sum(p.checks["tris"] for p in pieces))
+    whole = H._assemble([p.result for p in pieces])
+    o = _outline_vs(views, whole.V, whole.tris)
+    C.gates.update({"outline_px": o["p99"], "outline_max_px": o["max"],
+                    "under8": int(sum(p.checks["under8"] for p in pieces)),
+                    "thin_share": float(sum(p.checks["thin_share"] * p.checks["tris"] for p in pieces) / max(C.tris, 1)),
+                    "surface": float(max(p.checks["surface"] for p in pieces)),
+                    "open": int(sum(p.checks["open"] for p in pieces)),
+                    "broken": int(sum(p.checks["broken"] for p in pieces))})
+    _clock(C, "checks", t)
+    C.times["total"] = round(time.time() - t_all, 2)
+    C.peak["total"] = round(_peak_mb(), 1)
+    for p in pieces:
+        k = p.checks
+        if k["open"] or k["broken"]:
+            return C.refuse(_fit(f"Not closed: {k['open']} open, {k['broken']} broken edges"), p.name)
+        if k["under8"]:
+            return C.refuse(_fit(f"Slivers: {k['under8']} corners under 8 degrees"), p.name)
+        if k["thin_share"] > THIN_SHARE_MAX:
+            return C.refuse(_fit(f"Thin triangles: {100 * k['thin_share']:.1f}% under 15 degrees"), p.name)
+        if k["surface"] > SURFACE:
+            return C.refuse(_fit(f"Surface: {k['surface']:.2f} target edges off"), p.name)
+    if o["p99"] > OUTLINE_PX or o["max"] > OUTLINE_MAX:
+        return C.refuse(_fit(f"Outline: {o['p99']:.0f} px off from 8 views (max {o['max']})"))
+    if abs(C.tris / C.budget - 1.0) > BUDGET_TOL:
+        return C.refuse(_fit(f"Triangles: {C.tris:,} of {C.budget:,}"))
+    _say_rows(C, ("", "Both sides kept (no mirror)"),
+              ("ok", f"Triangles: {C.tris:,} of {C.budget:,}"),
+              ("ok", "Outline: within 1 pixel from 8 views"),
+              ("ok", "Slivers: none under 8 degrees"),
+              ("ok", f"Thin triangles: {100 * C.gates['thin_share']:.1f}% under 15 degrees"),
+              ("ok", f"Surface: within {C.gates['surface']:.2f} of a target edge"),
+              ("", "Hard edges (60 degrees+): sharp and seam"),
+              ("", "Panel lines, lights: baked in Steps 6, 7"))
+    # world units: points back, a wheel's pivot at its centre, its spin axis across the car
+    for p in pieces:
+        p.result.V = fr.back(p.result.V)
+        p.L *= fr.s
+        if p.wheel is not None:
+            p.pivot = fr.back(p.wheel.centre[None])[0]
+            ax = np.zeros(3)
+            ax[p.wheel.s] = 1.0
+            p.axis = ax
+    return C
+
+
+def _wheel_pieces(Vb, Fb, inner, wheels: list, h: float):
+    """The body and wheel pieces after the cut, each checked: closed, no edge of three faces, a
+    wheel holding its centre. A bit of a wheel the cut left on the body (outside the cut round
+    its tread) goes with that wheel. Returns the pieces, or the reason (text) they are not used."""
+    Vb, Fb = np.asarray(Vb, np.float64), np.asarray(Fb, np.int64)
+    if not len(Fb):
+        return "nothing of the body was left"
+    lab, ids = _labelled_shells(Fb, len(Vb))
+    areas = np.array([_area(Vb, Fb[lab == s]) for s in ids])
+    main = ids[int(np.argmax(areas))]
+    extra = [[] for _ in wheels]
+    body_keep = lab == main
+    for s in ids.tolist():
+        if s == main:
+            continue
+        P = Vb[np.unique(Fb[lab == s])]
+        home = -1
+        for j, w in enumerate(wheels):
+            r = np.hypot(P[:, w.a] - w.centre[w.a], P[:, 2] - w.centre[2])
+            x = (P[:, w.s] - w.xi) * w.side
+            if (r <= w.R + 3.0 * WHEEL_GAP * h).all() and (x >= -2.0 * WHEEL_GAP * h).all():
+                home = j
+                break
+        if home >= 0:
+            extra[home].append(Fb[lab == s])
+        else:
+            body_keep |= lab == s
+    Vbody, Fbody = _compact(Vb, Fb[body_keep])
+    n_open, n_bad = _open_and_broken(Vbody, Fbody)
+    if n_open or n_bad:
+        return f"the body is not closed after the cut ({n_open + n_bad} edges)"
+    out = [CarPiece("the body", "body", Vbody, Fbody)]
+    for j, (w, (Vw, Fw)) in enumerate(zip(wheels, inner)):
+        Vw, Fw = np.asarray(Vw, np.float64), np.asarray(Fw, np.int64)
+        if extra[j]:
+            Fx = np.concatenate(extra[j])
+            Vx, Fx = _compact(Vb, Fx)
+            Fw = np.concatenate([Fw, Fx + len(Vw)])
+            Vw = np.concatenate([Vw, Vx])
+        if not len(Fw):
+            return f"nothing came out for the {w.name}"
+        n_open, n_bad = _open_and_broken(Vw, Fw)
+        if n_open or n_bad:
+            return f"the {w.name} is not closed after the cut"
+        lo, hi = Vw.min(0), Vw.max(0)
+        if ((w.centre < lo - h) | (w.centre > hi + h)).any():
+            return f"the {w.name} does not hold its centre"
+        out.append(CarPiece(w.name, "wheel", Vw, Fw, w))
+    return out
+
+
+def _seen_areas(pieces: list, step: float) -> np.ndarray:
+    """The area of each piece seen from outside: rays `step` apart from SEEN_DIRS directions
+    over the whole sphere; the mean area a piece shows, times 4 (a convex shape seen whole
+    shows a quarter of its area on average), so a piece seen whole counts its full area."""
+    from mathutils import Vector
+    if not pieces:
+        return np.zeros(0)
+    V = np.concatenate([p.V for p in pieces])
+    off = np.cumsum([0] + [len(p.V) for p in pieces])
+    F = np.concatenate([p.F + off[i] for i, p in enumerate(pieces)])
+    pid = np.concatenate([np.full(len(p.F), i) for i, p in enumerate(pieces)])
+    tree = H._tree(V, F)
+    lo, hi = V.min(0), V.max(0)
+    c = 0.5 * (lo + hi)
+    R = 0.5 * float(np.linalg.norm(hi - lo)) + step
+    corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]) - c
+    hits = np.zeros(len(pieces))
+    for d in H.view_dirs(SEEN_DIRS):
+        _tick()
+        u, w = H._basis(d)
+        pu, pw = corners @ u, corners @ w
+        xs = np.arange(math.floor(pu.min() / step), math.ceil(pu.max() / step) + 1) * step
+        ys = np.arange(math.floor(pw.min() / step), math.ceil(pw.max() / step) + 1) * step
+        base = c - d * (R + step)
+        dv = Vector(d.tolist())
+        for x in xs.tolist():
+            row = base + x * u
+            for y in ys.tolist():
+                hit = tree.ray_cast(Vector((row + y * w).tolist()), dv, 2.0 * R + 2.0 * step)
+                if hit[2] is not None:
+                    hits[pid[hit[2]]] += 1
+    return 4.0 * hits * step * step / SEEN_DIRS
+
+
+def _delaunay(V, F) -> int:
+    """Delaunay flips on near-flat edges (hardsurf's flip pass) until none helps: how many."""
+    cosf = math.cos(math.radians(FOLD_DEG))
+    flab = np.zeros(len(F), np.int64)
+    ck = np.zeros(0, np.int64)
+    done = 0
+    for _ in range(200):
+        _tick()
+        k = H._flip_pass(V, F, flab, ck, len(V), cosf)
+        done += k
+        if not k:
+            break
+    return done
+
+
+def split_long(V, F, longest: float, passes: int = 64):
+    """Flats made even (P2.8): a quadric collapse fills a flat with a few needles across it.
+    Delaunay flips first, then every edge longer than `longest` is split in its middle (the
+    longest first, no two in one face at a time), flips again, until no edge is longer. A
+    middle of an edge lies on the surface on a flat, and within the collapse's own error
+    elsewhere. Returns (points, triangles)."""
+    V = np.asarray(V, np.float64).copy()
+    F = np.asarray(F, np.int64).copy()
+    for _ in range(passes):
+        _delaunay(V, F)
+        T = Topo(F, len(V))
+        el = np.linalg.norm(V[T.E[:, 0]] - V[T.E[:, 1]], axis=1)
+        cand = np.flatnonzero((el > longest) & (T.count == 2))
+        if not len(cand):
+            break
+        f0, f1 = H._edge_faces(T, len(F))
+        order = cand[np.lexsort((cand, -np.round(el[cand] / longest, 9)))]
+        used = np.zeros(len(F), bool)
+        pick = []
+        for e in order.tolist():
+            a, b = f0[e], f1[e]
+            if used[a] or used[b]:
+                continue
+            used[a] = used[b] = True
+            pick.append(e)
+        pick = np.array(pick, np.int64)
+        m = len(V) + np.arange(len(pick))
+        V = np.concatenate([V, 0.5 * (V[T.E[pick, 0]] + V[T.E[pick, 1]])])
+        new = []
+        for faces in (f0[pick], f1[pick]):
+            Fo = F[faces]
+            p, q = T.E[pick, 0][:, None], T.E[pick, 1][:, None]
+            on = (Fo == p) | (Fo == q)
+            k = np.argmax(~on, axis=1)                   # the corner across the edge
+            r = Fo[np.arange(len(faces)), k]
+            x = Fo[np.arange(len(faces)), (k + 1) % 3]
+            y = Fo[np.arange(len(faces)), (k + 2) % 3]
+            F[faces] = np.stack([x, m, r], 1)
+            new.append(np.stack([m, y, r], 1))
+        F = np.concatenate([F] + new)
+    _delaunay(V, F)
+    return V, F
+
+
+def _reduce(V, F, share: int):
+    """A closed piece reduced to `share` triangles: Blender's collapse to SEED_X times it, thin
+    triangles mended, Forge's guarded collapse to the share (no corner under SLIVER_DEG made),
+    mended again (under SLIVER_DEG, then down to THIN_SHARE_MAX under GUARD_DEG). When the mends
+    took more than half the budget's tolerance, the guarded collapse runs once more aiming as
+    much higher. Hard edges are found last. Returns (Result, target edge, mend counts)."""
+    V, F = np.asarray(V, np.float64), np.asarray(F, np.int64)
+    A = _area(V, F)
+    L = math.sqrt(max(A, 1e-30) / (EQ_TRI * share))
+    seed = int(SEED_X * share)
+    co, tr = (V, F) if len(F) <= seed else H.blender_collapse(V, F, seed)
+    co, tr = split_long(co, tr, H.LONG * L)
+    V1, F1, m1 = mend(co, tr, L)
+    n = len(V1)
+    counts = {"seed": int(len(tr)), "mend_seed": m1}
+
+    def down(target):
+        Fc, _l, _c, rounds = H.guarded_collapse(V1, F1, np.zeros(len(F1), np.int64), np.zeros(n, bool),
+                                                np.full(n, -1, np.int64), np.zeros((0, 3), np.int64), target, L,
+                                                guard=SLIVER_DEG)
+        V2, F2 = _compact(V1, Fc)
+        V3, F3, m3 = mend(V2, F2, L)
+        V4, F4, m4 = mend(V3, F3, L, below=GUARD_DEG, share=THIN_SHARE_MAX)
+        return V4, F4, {"target": int(target), "guarded": int(len(Fc)), "rounds": int(rounds), "mend8": m3, "mend15": m4}
+
+    V4, F4, mm = down(min(share, len(F1)))
+    if len(F4) < share * (1.0 - 0.5 * BUDGET_TOL) and len(F1) > share:
+        V4, F4, mm = down(min(int(round(share * share / max(len(F4), 1))), len(F1)))
+    counts.update(mm)
+    if (corner_angles(V4, F4) < SLIVER_DEG).any():
+        # the last few: a mend that may move the surface up to its gate
+        V4, F4, counts["mend_last"] = mend(V4, F4, L, move=SURFACE * L)
+    res = Result(V4, F4, np.zeros(len(F4), np.int64), np.zeros(1, bool), np.zeros((0, 2), np.int64), "V")
+    res = H.finish(res)
+    return res, L, counts
