@@ -810,8 +810,10 @@ def _rebuilt_rows(r) -> list:
         title = name[4:] if name.startswith("the ") else name
         title = title[:1].upper() + title[1:]
         if j.get("rung"):
-            out += _row(WARN if j["rung"] in ("W4", "original") else "BLANK1",
+            out += _row(WARN if j["rung"] in ("W4", "original", "mirrored") else "BLANK1",
                         f"{title}: {words.get(j['rung'], j['rung'])}")
+            if j.get("unchecked"):
+                out += _row("BLANK1", "(kept all the same: check its join)")
         elif j.get("kept", True):
             out += _row("BLANK1", f"{name}: lost in the remesh, rebuilt")
         else:
@@ -861,8 +863,9 @@ def _retopo_rows(rep):
             out += _joint_rows(r)
         out += _rebuilt_rows(r)
         if r.get("over_budget"):
+            what = "undo the mirror" if r.get("over_keeps") == "mirror" else "crumple the joint"
             out += _row(WARN, f"{r['over_budget']:,} tris over the budget, left as is: reducing would "
-                              "crumple the joint. To fit, lower Triangles a little and run again")
+                              f"{what}. To fit, lower Triangles a little and run again")
         for how in r.get("piece_fallbacks", []):
             out += _row(WARN, f"a part got no Quad Remesher result: {how} used")
         for why in r.get("split_kept", []):

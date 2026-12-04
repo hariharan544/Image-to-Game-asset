@@ -368,6 +368,7 @@ REBUILT_ROW = "with the body (no clean cut): rebuilt after the mirror"
 KEPT_ROW = "with the body (no clean cut): the mirror keeps it"
 TWIN_ROW = "with the body (one of a pair, its twin differs)"
 BUMP_ROW = "one-sided, rebuilt after the mirror"
+TWIN_REBUILT_ROW = "its twin differs: both rebuilt after the mirror"
 BODY_ROW = "the body"                  # the plan's row for the body itself, when not mirrored
 
 
@@ -609,11 +610,13 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                                              take=lambda m: to_rebuild(m)[0])
             for m, name in bumps:
                 # a bump that is mostly a region the finder named (a tail resting on a leg, its
-                # twin test fooled by the body under it) takes that name and row
+                # twin test fooled by the body under it) takes that name and row; each twin of a
+                # pair of another shape (a horn and a stub) is one too, rebuilt with its pair
+                row = TWIN_REBUILT_ROW if name.startswith("twin on the") else BUMP_ROW
                 name = next((n for n, am in every if (am & m).sum() > 0.3 * m.sum() and n not in rb_names.values()
                              and n not in names.values()), name)
                 add_rebuild(name, m)
-                out[name] = BUMP_ROW
+                out[name] = row
             if not asym["symmetric"]:
                 blocked = retopo.not_symmetric_words(asym)
                 out[BODY_ROW] = f"NOT mirrored, {retopo.asym_reason(asym)}"
@@ -626,7 +629,7 @@ def plan_parts(recompute: bool = False, side: str = "", paint: bool = True, budg
                     rb_ids[:] = 0
                     rb_names, rb_cells = {}, {}
                     for n_ in list(out):
-                        if out[n_] in (REBUILT_ROW, BUMP_ROW,
+                        if out[n_] in (REBUILT_ROW, BUMP_ROW, TWIN_REBUILT_ROW,
                                        "separate: one-sided, cut off for the mirror"):
                             out[n_] = "with the body (not mirrored)"
         dens.write_rebuild(me, rb_ids, rb_names, rb_cells)
