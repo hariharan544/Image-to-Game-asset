@@ -70,6 +70,10 @@ WHEEL_MIN = 0.02       # a wheel's radius is at least this share of the model si
 WHEEL_MAX = 0.25       # ... and at most this share
 WHEEL_GAP = 1.5        # the cut round a wheel lies this many voxels outside its tread
 WHEEL_SIDES = 64       # the cut is a round of this many sides
+ROUND_VOXELS = 2.0     # a wheel turned is held to the surface gate, never finer than this many
+                       # voxels: the skin rounds a sharp edge (a rim's lip, the tread's shoulder)
+                       # by up to a voxel, differently at each angle to its grid, so the same edge
+                       # turned a quarter can lie up to two voxels from where it was
 TREAD = 0.8            # a wheel's tyre lies beyond this share of its radius from its axis (its rim
                        # and spokes within: a 35-series tyre's rim is three quarters of its radius)
 SEED_X = 4.0           # a piece is first collapsed by Blender to this many times its share
@@ -631,48 +635,38 @@ def _distance_main(P, Vs, Fs, h: float) -> np.ndarray:
     return val.astype(np.float64)
 
 
-def _tidy_main(V, F, h: float):
-    """(Main thread.) A boolean's result without its degenerate triangles: where the cut grazed
-    the surface it can leave triangles of no area, and an edge of four faces where they meet.
-    Edges shorter than a thousandth of the voxel h collapse and faces of no area dissolve
-    (Blender's own: the volume does not change); the rest is as it was. Only when there are any."""
-    import bmesh
-    import bpy
+def _no_fins(V, F):
+    """A boolean's result without its fins: where the cut grazed the surface it can leave a
+    triangle twice, back to back (a sheet of no thickness, its edges shared by four faces). Copies
+    of a triangle facing opposite ways cancel in pairs (the solid's volume does not change); what
+    is left of them is kept once per copy facing the same way, which a plain doubled face leaves
+    once. The points no face uses go too. Returns (points, triangles, how many faces went)."""
     V, F = np.asarray(V, np.float64), np.asarray(F, np.int64)
     if not len(F):
-        return V, F
-    eps = 1e-3 * h
-    P = V[F]
-    area = 0.5 * np.linalg.norm(np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]), axis=1)
-    if area.min() >= eps * eps:
-        return V, F
-    me = bpy.data.meshes.new("forge_vh_tidy")
-    try:
-        me.vertices.add(len(V))
-        me.vertices.foreach_set("co", V.astype(np.float32).ravel())
-        me.loops.add(F.size)
-        me.loops.foreach_set("vertex_index", F.astype(np.int32).ravel())
-        me.polygons.add(len(F))
-        me.polygons.foreach_set("loop_start", np.arange(0, F.size, 3, dtype=np.int32))
-        me.update()
-        bm = bmesh.new()
-        try:
-            bm.from_mesh(me)
-            bmesh.ops.dissolve_degenerate(bm, dist=eps, edges=bm.edges[:])
-            bmesh.ops.triangulate(bm, faces=bm.faces[:])
-            bm.to_mesh(me)
-        finally:
-            bm.free()
-        return H.read_arrays(me)
-    finally:
-        bpy.data.meshes.remove(me)
+        return V, F, 0
+    _u, inv, cnt = np.unique(np.sort(F, 1), axis=0, return_inverse=True, return_counts=True)
+    inv = inv.ravel()
+    if cnt.max() < 2:
+        return V, F, 0
+    a, b, c = F[:, 0], F[:, 1], F[:, 2]
+    turn = np.sign((b - a) * (c - a) * (c - b))           # +1 / -1: which way the corners run
+    net = np.zeros(len(cnt), np.int64)
+    np.add.at(net, inv, turn)
+    keep = cnt[inv] < 2
+    for g in np.flatnonzero(cnt > 1):
+        if net[g] == 0:
+            continue
+        same = np.flatnonzero((inv == g) & (turn == np.sign(net[g])))
+        keep[same[0]] = True                    # a doubled face (no fin) is kept, once
+    gone = int((~keep).sum())
+    V2, F2 = _compact(V, F[keep])
+    return V2, F2, gone
 
 
-def _cut_main(V, F, cuts, shapes=None, h: float = 0.0):
+def _cut_main(V, F, cuts, shapes=None):
     """(Main thread.) Manifold booleans of the closed mesh V, F with the closed meshes `cuts` and
     `shapes` (per cut, a list of closed solids, joined; the cuts when None): (the mesh less all
-    the cuts, [the mesh within each joined shape]), each tidied (_tidy_main) when the voxel h is
-    given."""
+    the cuts, [the mesh within each joined shape])."""
     skin = _temp_object("forge_vh_skin", V, F)
     cobs, parts = [], []
     try:
@@ -698,8 +692,6 @@ def _cut_main(V, F, cuts, shapes=None, h: float = 0.0):
             m.solver = "MANIFOLD"
             m.object = c
         body = _evaluated(skin)[:2]
-        if h > 0.0:
-            body = _tidy_main(*body, h)
         skin.modifiers.clear()
         inner = []
         for c in sobs:
@@ -708,8 +700,6 @@ def _cut_main(V, F, cuts, shapes=None, h: float = 0.0):
             m.solver = "MANIFOLD"
             m.object = c
             inner.append(_evaluated(skin)[:2])
-            if h > 0.0:
-                inner[-1] = _tidy_main(*inner[-1], h)
             skin.modifiers.remove(m)
     finally:
         _drop(skin, *cobs, *parts)
@@ -1744,6 +1734,8 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
         # wheel is what of the skin lies within its own shape turned about its axis (a band the
         # closing fused over the tread, above the axle, belongs to neither)
         cuts = [_cylinder(w, lo, hi, h) for w in wheels]
+        round_max = max(SURFACE * L0, ROUND_VOXELS * h)
+        C.gates["wheel_round_allowed"] = round(round_max / L0, 3)                 # (target edges)
         bands = [_band_points(w, lo, hi, h) for w in wheels]
         sd = _on_main(lambda: _distance_main(np.concatenate([b[0] for b in bands]), Vk, Fk, h))
         shapes, at = [], 0
@@ -1757,8 +1749,8 @@ def _car_stages(C: Car, sources, budget: int, gets_in: bool, pixels: int, say) -
             C.wheel_why = f"the {w.name} could not be measured"
         else:
             try:
-                (Vb, Fb), inner = _on_main(lambda: _cut_main(Vk, Fk, cuts, shapes, h))
-                pieces = _wheel_pieces(Vb, Fb, inner, wheels, h, SURFACE * L0)
+                (Vb, Fb), inner = _on_main(lambda: _cut_main(Vk, Fk, cuts, shapes))
+                pieces = _wheel_pieces(Vb, Fb, inner, wheels, h, round_max)
             except Stopped:
                 raise
             except Exception as exc:                     # noqa: BLE001  (said, not raised)
@@ -1919,13 +1911,14 @@ def _checks(C: Car, pieces: list, views, pixels: int):
 
 
 def _wheel_pieces(Vb, Fb, inner, wheels: list, h: float, round_max: float = math.inf):
-    """The body and wheel pieces after the cut, each checked: closed, no edge of three faces, a
-    wheel holding its centre and round (its tyre turned a quarter and half a turn about its axis
-    lies within `round_max` of itself, p99: the surface gate). A bit the cut left on the body
-    round a wheel (outside the cut round its tread) is part of neither: it would not turn with
-    the wheel, and the wheel would not be round with it; it goes (the outline check sees it if it
-    showed). Returns the pieces, or the reason (text) they are not used."""
-    Vb, Fb = np.asarray(Vb, np.float64), np.asarray(Fb, np.int64)
+    """The body and wheel pieces after the cut (without fins: _no_fins), each checked: closed, no
+    edge of three faces, a wheel holding its centre and round (its tyre turned a quarter and half
+    a turn about its axis lies within `round_max` of itself, p99: the surface gate, never finer
+    than ROUND_VOXELS). A bit the cut left on the body round a wheel (outside the cut round its
+    tread) is part of neither: it would not turn with the wheel, and the wheel would not be round
+    with it; it goes (the outline check sees it if it showed). Returns the pieces, or the reason
+    (text) they are not used."""
+    Vb, Fb, _n = _no_fins(Vb, Fb)
     if not len(Fb):
         return "nothing of the body was left"
     lab, ids = _labelled_shells(Fb, len(Vb))
@@ -1952,7 +1945,7 @@ def _wheel_pieces(Vb, Fb, inner, wheels: list, h: float, round_max: float = math
     out = [CarPiece("the body", "body", Vbody, Fbody)]
     for w, (Vw, Fw) in zip(wheels, inner):
         _tick()
-        Vw, Fw = np.asarray(Vw, np.float64), np.asarray(Fw, np.int64)
+        Vw, Fw, _n = _no_fins(Vw, Fw)
         if not len(Fw):
             return f"nothing came out for the {w.name}"
         n_open, n_bad = _open_and_broken(Vw, Fw)

@@ -5,9 +5,11 @@ gone with 'Player gets in' off and kept as its own closed piece with it on; the 
 melted into the body) are pieces of their own, named plainly, each pivot within 5% of the
 wheel's radius of its middle and its spin axis across the car, and round (its tyre turned a
 quarter and half a turn about its pivot lies within the surface gate of itself, the melted wheel
-too, whose tread the body held); the triangles within 10% of the
-budget; no corner under 8 degrees and at most 1% thin triangles on curves; the outline within
-1 pixel (p99); every edge of 60 degrees or more is sharp; the rows at most 44 characters.
+too, whose tread the body held; the run's own check never finer than ROUND_VOXELS); the
+triangles within 10% of the budget; no corner under 8 degrees and at most 1% thin triangles on
+curves; the outline within 1 pixel (p99); every edge of 60 degrees or more is sharp; the rows at
+most 44 characters, wrapped between words; a refusal says its number, its limit and where. A
+rod thinner than a voxel (an antenna) is kept.
 
 V2: a stage made to fail refuses the run with a plain row naming it, and Step 4 then leaves the
 new mesh exactly the original.
@@ -136,7 +138,7 @@ def test_v1_wheels_are_round(car):
     the body above its axle. Each wheel, as cut, turned a quarter and half a turn about its pivot,
     lies within the surface gate of itself (the gate the reduction then keeps it within)."""
     h = 1.0 / PX                                                                 # (unit frame)
-    assert car.gates["wheel_round"] <= H.SURFACE, car.gates
+    assert car.gates["wheel_round"] <= car.gates["wheel_round_allowed"], car.gates
     for p in car.pieces:
         if p.kind != "wheel":
             continue
@@ -225,6 +227,22 @@ def test_v1_a_shell_of_two_faces_is_dropped():
     assert counts.get("dropped") == 1 and res.V[:, 1].max() <= 0.1 + 1e-9    # only the rod is left
     assert VH._open_and_broken(res.V, res.tris) == (0, 0)
     assert np.bincount(H.shells(res.tris, len(res.V)))[H.shells(res.tris, len(res.V))].min() >= 4
+
+
+def test_v1_a_cut_leaves_no_fin():
+    """Where the wheel cut grazes the surface, the boolean can leave a triangle twice, back to
+    back (a fin: its edges have four faces, so the piece is not closed). The fin goes and the
+    solid is closed again; a face doubled the same way round is kept once (it is no fin)."""
+    V = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], float)
+    F = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]])
+    fin = np.vstack([F, [[1, 2, 3], [1, 3, 2]]])
+    assert VH._open_and_broken(V, fin)[1] > 0
+    V2, F2, gone = VH._no_fins(V, fin)
+    assert gone == 2 and VH._open_and_broken(V2, F2) == (0, 0)
+    V3, F3, gone3 = VH._no_fins(V, np.vstack([F, [[2, 3, 1]]]))
+    assert gone3 == 1 and VH._open_and_broken(V3, F3) == (0, 0)
+    V4, F4, gone4 = VH._no_fins(V, F)
+    assert gone4 == 0 and np.array_equal(F4, F)
 
 
 def test_v1_outline_moves_by_a_pinhole_size():
