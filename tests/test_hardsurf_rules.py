@@ -154,7 +154,8 @@ def test_cut_follows_a_line_not_the_faces():
 def test_the_work_comes_back_often_and_stops_when_closed(monkeypatch):
     """A step that runs for seconds without a word (as a big body's collapse does): the
     generator still comes back every fraction of a second, so Blender gets its turn between;
-    closing it (the panel's Stop) in that step ends the work."""
+    closing it (the panel's Stop) in that step hands the panel back within STOP_WAIT, and the
+    work ends soon after (ending() says so until then)."""
     co, tris = _toy()
     real = H.seen_faces
     monkeypatch.setattr(H, "seen_faces", lambda *a, **k: (time.sleep(3.0), real(*a, **k))[1])
@@ -167,12 +168,18 @@ def test_the_work_comes_back_often_and_stops_when_closed(monkeypatch):
         last = now
     gen.close()
     assert max(gaps) < 1.5, max(gaps)
+    while H.ending():
+        time.sleep(0.05)
     gen = H.model_steps([(co, tris, None)], 6000)
     while "looking from every side" not in next(gen):
         pass
     t = time.time()
     gen.close()                                        # (the panel's Stop, in the long step)
-    assert time.time() - t < 10.0
+    took = time.time() - t
+    assert took < H.STOP_WAIT + 0.5, took
+    while H.ending() and time.time() - t < 30.0:       # (the step's 3 s, then its next look)
+        time.sleep(0.05)
+    assert not H.ending()
     assert not any(th.name == "forge-hardsurf" and th.is_alive() for th in threading.enumerate())
 
 
