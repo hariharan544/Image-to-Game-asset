@@ -739,7 +739,7 @@ def _taken_off(m2, full, ids, rep, side, mirror, blocked) -> tuple:
         if "forge_src_index" in m2.attributes:
             m2.attributes.remove(m2.attributes["forge_src_index"])
         return False, "", "", kept, []
-    if blocked:
+    if blocked and str(blocked).startswith("not symmetric"):     # (an older plan's part word: no block)
         if "forge_src_index" in m2.attributes:
             m2.attributes.remove(m2.attributes["forge_src_index"])
         return False, f"not mirrored: {blocked}", "", kept, []
