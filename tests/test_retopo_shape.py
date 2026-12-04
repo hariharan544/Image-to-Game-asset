@@ -873,11 +873,14 @@ def _inside(tree, p, eps=1e-7):
     return votes >= 2
 
 
-def _root_faces(fin, orig, root, rad, half=None):
+def _root_faces(fin, orig, root, rad, half=None, part=None):
     """What shows at a part's root on the final mesh: the faces within 2.5 radii of the root
     that are not buried inside another shell -> (count, wrong-facing against the original,
     p95 distance to the original in radii, shells among them, crossing faces in one shell).
-    half (x0, sign): only the faces on that half of the plane x = x0."""
+    half (x0, sign): only the faces on that half of the plane x = x0. part k: one more item,
+    (p95 of the shown faces that are not the part's own - the body's and the joint's -, p95
+    of the part's own shown there, p95 of the part's own faces beyond the root zone): the
+    part's own fit at its quad size, read where no root is."""
     import numpy as np
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
@@ -908,7 +911,19 @@ def _root_faces(fin, orig, root, rad, half=None):
     nset = set(near.tolist())
     cross = {i for i, j in t_fin.overlap(t_fin) if i != j and flab[i] == flab[j] and not polys[i] & polys[j]
              and (i in nset or j in nset)}
-    return len(vis), wrong, float(np.percentile(dist, 95)) if dist else 0.0, len(shells), len(cross)
+    out = (len(vis), wrong, float(np.percentile(dist, 95)) if dist else 0.0, len(shells), len(cross))
+    if part is None:
+        return out
+    from forge_bpy import density
+    fit = density.read_fit_src(fin)
+    own = np.array([all(fit[v] == density.FIT_PART + part for v in p.vertices) for p in fin.polygons])
+    away = np.flatnonzero(own & (np.linalg.norm(cen - np.array(root[:]), axis=1) >= 2.5 * rad))
+    d_away = [t_orig.find_nearest(Vector(cen[i]))[3] / rad for i in away]
+
+    def p95(a):
+        return float(np.percentile(a, 95)) if len(a) else 0.0
+    return out + ((p95([d for i, d in zip(vis, dist) if not own[i]]), p95([d for i, d in zip(vis, dist) if own[i]]),
+                   p95(d_away)),)
 
 
 @pytest.mark.parametrize("case,budget,defaults,fit", [("curl", 30000, False, 0.1), ("curl", 30000, True, 0.1),
@@ -955,8 +970,12 @@ def test_tail_root_is_one_skin_or_a_clean_attach(monkeypatch, case, budget, defa
     assert not r["method"].endswith("+decimate"), r            # never decimated after the joint
     root = Vector(plugs[-1][0:3]) + Vector((shift, 0.0, 0.0))
     rad = float(plugs[-1][6])
-    n, wrong, p95, shells, cross = _root_faces(fin, orig, root, rad)
-    assert n > 50 and wrong <= 2 and p95 < fit, (joint, n, wrong, p95)
+    n, wrong, p95, shells, cross, (body_p95, part_p95, own_p95) = _root_faces(fin, orig, root, rad, part=1)
+    # the body and the joint follow the original at the root; the part's own faces there as
+    # closely as the part does where no root is (at a coarse count a thin tail chords its own
+    # round shape: that is its quad size, not the root), half as much again (the weld's rule)
+    assert n > 50 and wrong <= 2 and body_p95 < fit, (joint, n, wrong, p95, body_p95)
+    assert part_p95 < max(fit, rescue.JOINT_FIT_SLACK * own_p95), (joint, part_p95, own_p95)
     if joint == "welded":
         assert shells == 1 and cross <= 2, (shells, cross)          # one skin, nothing crossing
 

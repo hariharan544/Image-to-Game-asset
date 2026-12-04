@@ -1287,6 +1287,7 @@ def attach(target, piece_obj) -> None:
 # ------------------------------------------------------------------ one skin at a cut root
 
 OPEN_LAYER = "forge_open"
+SIDE_LAYER = "forge_weld_side"  # which mesh a face came from in a weld: 2 the body, 1 the part
 JOINT_ROOM = 1                 # rings of faces each side gives up so the bridge has room
 JOINT_CUTS = 1                 # rings put back across the bridge (tried first; then none)
 # the joints tried in turn: (rings put back, the middle ring seated on the fold)
@@ -1698,7 +1699,8 @@ def _seat_on_fold(mids, rim_b, rim_p, t_full) -> int:
 def _joint_faults(bm, band: set, t_full, before: int, rad: float = 0.0):
     """Why the welded joint is not acceptable, or None: it added open or broken edges, a
     joint face has a needle corner, faces the other way than the original surface, crosses
-    another face, or stands off the original farther than the faces around it do."""
+    another face, or stands off the original farther than the better fitted side round it
+    (the body's faces or the part's) does."""
     import math
     from mathutils.bvhtree import BVHTree
     bm.normal_update()
@@ -1735,10 +1737,16 @@ def _joint_faults(bm, band: set, t_full, before: int, rad: float = 0.0):
         # it follows the original as closely as the remeshed faces around the joint do (their
         # own chord error, half as much again; at least JOINT_FIT of the part's radius): nearly
         # every joint face (19 in 20) within that, and none farther than twice that
+        # (read on each side apart, the better fitted side is the measure: the joint is laid
+        # on the original itself, so a coarse part - a thin tail at a low count chords its own
+        # flare - never excuses a joint chording across the fold where it meets the body)
         def off(f) -> float:
             hit = t_full.find_nearest(f.calc_center_median())
             return hit[3] if hit[0] is not None else 0.0
-        around = [off(f) for f in ring]
+        sl = bm.faces.layers.int.get(SIDE_LAYER)
+        sides = [[off(f) for f in ring if f[sl] == k] for k in (2, 1)] if sl is not None else []
+        sides = [a for a in sides if a] or [[off(f) for f in ring]]
+        around = min(sides, key=lambda a: float(np.percentile(a, 95)))
         joint = [off(f) for f in bfaces]
         typical = max(JOINT_FIT * rad, JOINT_FIT_SLACK * float(np.percentile(around, 95)))
         worst = max(2 * JOINT_FIT * rad, JOINT_FIT_SLACK * max(around))
@@ -1857,6 +1865,9 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None,
             lay = bm_.edges.layers.int.get(OPEN_LAYER) or bm_.edges.layers.int.new(OPEN_LAYER)
             for e in bm_.edges:
                 e[lay] = 0
+            fl = bm_.faces.layers.int.get(SIDE_LAYER) or bm_.faces.layers.int.new(SIDE_LAYER)
+            for f in bm_.faces:
+                f[fl] = 2 if bm_ is bb else 1
         before = _bad_edges(bb) + _bad_edges(bp)
         # the body opens where the part's solid covers it, the part where it is plug (inside
         # the body), each flood-filled from the joint
@@ -1901,6 +1912,7 @@ def _weld(target, piece_obj, src_me, cap_me, full_me, trees: dict | None = None,
                 why = _bridge(work, t_full, before, cuts, rad, seat, join)
                 if why is None:
                     work.edges.layers.int.remove(work.edges.layers.int.get(OPEN_LAYER))
+                    work.faces.layers.int.remove(work.faces.layers.int.get(SIDE_LAYER))
                     work.to_mesh(target.data)
                     target.data.update()
                     return None, loops

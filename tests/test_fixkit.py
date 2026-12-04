@@ -289,12 +289,34 @@ def test_step4_records_the_fit_source_and_keeps_only_low_data(bull):
     from forge_bpy import density, retopo
     fit, r = bull["fit"], bull["rep"]
     vals = {int(k): int(n) for k, n in zip(*np.unique(fit, return_counts=True))}
-    assert r["joint"] == "welded" and r["fit_target"]["mirror"] == "left", (r["joint"], r["fit_target"])
-    # the body mirrored, the weld band on the whole original, the tail on its own piece; no
-    # point without a record (a welded joint leaves no lid and no plug)
-    assert vals.get(density.FIT_MIRRORED, 0) > 1000 and vals.get(density.FIT_WHOLE, 0) > 20, vals
-    assert vals.get(density.FIT_PART + 1, 0) > 50 and vals.get(density.FIT_NONE, 0) == 0, vals
-    assert set(vals) == {1, 2, 4}, vals
+    welded = r["joint"] == "welded"
+    assert (welded or r["joint"].startswith("attached:")) and r["fit_target"]["mirror"] == "left", (
+        r["joint"], r["fit_target"])
+    # the body mirrored, the tail on its own piece. One skin: the weld band on the whole
+    # original and no point without a record (a welded joint leaves no lid and no plug).
+    # The tail attached (its joint not clean at this count): no band, and the only points
+    # without a record are hidden in the other shell - the tail's plug in the body, the
+    # body's points on the patched root under the tail
+    assert vals.get(density.FIT_MIRRORED, 0) > 1000 and vals.get(density.FIT_PART + 1, 0) > 50, vals
+    if welded:
+        assert vals.get(density.FIT_WHOLE, 0) > 20 and vals.get(density.FIT_NONE, 0) == 0, vals
+        assert set(vals) == {1, 2, 4}, vals
+    else:
+        import test_retopo_shape as T
+        from mathutils.bvhtree import BVHTree
+
+        from forge_bpy.appendages import _components
+        co, faces = bull["low"]["co"], bull["low"]["faces"]
+        ev = np.array([(f[i], f[i - 1]) for f in faces for i in range(len(f))], np.int64)
+        lab = _components(len(co), ev[:, 0], ev[:, 1])
+        trees = {s: BVHTree.FromPolygons([tuple(c) for c in co.tolist()], [f for f in faces if lab[f[0]] == s])
+                 for s in np.unique(lab).tolist()}
+        assert len(trees) == 2, len(trees)
+        off = np.flatnonzero(fit == density.FIT_NONE)
+        assert 0 < len(off) < vals[density.FIT_PART + 1], vals
+        shows = [int(i) for i in off if not any(T._inside(t, co[i]) for s, t in trees.items() if s != lab[i])]
+        assert not shows, f"{len(shows)} point(s) without a record show"
+        assert set(vals) == {0, 1, 4}, vals
     assert r["low_fp"] == bull["low_fp_now"] and r["fit_target"]["x0"] == pytest.approx(0.0, abs=0.02)
     # only what the low needs: no high-only attribute, mesh or object property
     assert not [a for a in bull["attrs"] if a.startswith("forge_") and a not in retopo.LOW_ATTRS], bull["attrs"]
@@ -1810,13 +1832,14 @@ def _push_in(low, at, depth):
     _write(low, bm)
 
 
-def test_auto_fix_lifts_deep_dents_on_triangle_heavy_step4_output(bull):
-    """The bull's Step 4 output (nearly all triangles) with a dent 12 tol deep at five seeded
-    spots, its findings selected. Snap to original's point-by-point put-back lifts some only part
-    of the way and refuses others (it would fold them); Auto fix then goes on to Smooth on
-    surface for what Snap left, so wherever Snap or Smooth alone takes the dent away, Auto fix
-    does too (at four spots of the five here), adds nothing, and its first row names the dent.
-    Where nothing takes it away, Auto fix says so and changes nothing."""
+def test_auto_fix_lifts_deep_dents_on_step4_output(bull):
+    """The bull's Step 4 output with a dent 12 tol deep at five seeded spots, its findings
+    selected. Snap to original's point-by-point put-back can lift a dent only part of the way
+    or refuse it (it would fold it); Auto fix then goes on to Smooth on surface for what Snap
+    left, so wherever Snap or Smooth alone takes the dent away, Auto fix does too (at four
+    spots of the five here), never fewer than Snap, adds nothing, and its first row names the
+    dent. Where nothing takes it away, Auto fix says so and changes nothing. (Step 4 now
+    gives the bull as clean quads, no longer reduced to triangles: Snap alone lifts all four.)"""
     from forge_bpy import fixkit as F
     low, _high = _rebuild(bull)
     co = bodies_coords(low)
@@ -1846,7 +1869,7 @@ def test_auto_fix_lifts_deep_dents_on_triangle_heavy_step4_output(bull):
             _object_mode()
         assert gone[at, "auto"] or not (gone[at, "snap"] or gone[at, "smooth"]), (at, gone)
     assert sum(gone[at, "auto"] for at in spots) >= 4, gone
-    assert sum(gone[at, "snap"] for at in spots) < sum(gone[at, "auto"] for at in spots), gone
+    assert sum(gone[at, "snap"] for at in spots) <= sum(gone[at, "auto"] for at in spots), gone
 
 
 def bodies_coords(ob):
