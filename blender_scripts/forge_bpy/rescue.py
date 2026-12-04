@@ -96,7 +96,8 @@ def extract(src_me, region: np.ndarray, grow_rings: int = 2, name: str = "forge_
     sets the planned plug (see _plug; tried in turn by _hide_plugs). inward: the rescue's plugs
     (each open root extruded inward) also with no grown rings (a part with no clean cut, rebuilt
     after the mirror: the skin under it is whole, nothing to overlap), each along its ring's
-    axis to under the skin of `into` (a BVH tree of the body), when given."""
+    axis to under the skin of `into` (a BVH tree of the body), when given, and only as deep as
+    every point of it stays inside that body (a plug never shows)."""
     from mathutils import Vector
     grown = _dilate(region, src_me, grow_rings) if grow_rings else region
     bm = bmesh.new()
@@ -163,7 +164,26 @@ def extract(src_me, region: np.ndarray, grow_rings: int = 2, name: str = "forge_
                     hit = into.ray_cast(root, -out, 8.0 * radius)
                     below = float(hit[3]) / radius if hit[0] is not None and hit[1].dot(-out) < 0.0 else 0.0
             # plug: two rings going into the body, narrowing, then closed
-            for depth, shrink in ((below + 0.6, 0.85), (below + 1.2, 0.6)):
+            steps = ((0.6, 0.85), (1.2, 0.6))
+            keep = 1.0
+            if into is not None:
+                # only as deep as it stays hidden: every point of it inside the body, else half
+                # as deep, a quarter, else no plug (the root closed where it is). Measured: a
+                # root as wide as the limb under it (a shield on a forearm, a pad on a shoulder,
+                # a cape on the legs) put its plug out through the limb's far side
+                def _plug_at(f):
+                    pts = []
+                    for v in ring:
+                        rel = v.co - root
+                        rel -= out * rel.dot(out)
+                        s = 1.0
+                        for d, sh in steps:
+                            s *= sh
+                            pts.append(root - out * (radius * (below + d * f)) + rel * s)
+                    return pts
+                keep = next((f for f in (1.0, 0.5, 0.25)
+                             if all(_parity_inside(into, p, 1e-5 * radius) for p in _plug_at(f))), 0.0)
+            for depth, shrink in (((below + d * keep, s) for d, s in steps) if keep > 0.0 else ()):
                 res = _extrude_edges(bm, edges)
                 new_v = [g for g in res["geom"] if isinstance(g, bmesh.types.BMVert)]
                 for v in new_v:

@@ -559,6 +559,19 @@ def test_a_rebuilt_part_s_plug_stops_under_the_skin_not_at_the_far_wall(scale):
         pz = np.array([v.co[2] for v in pm.vertices]) / scale
         root_z = pm["forge_plug"][2] / scale
         assert root_z > 1.0 and pz.min() < 1.0 and pz.min() > 0.0, (root_z, pz.min())
+        # a root wider than the body is thick (a shield on a forearm, a cape on the legs): its
+        # plug stays inside the body, shallower, never out through the far side
+        flat = _ball(scale, "plug_flat")
+        pieces.append(flat)
+        flat.transform(__import__("mathutils").Matrix.Diagonal((1.0, 1.0, 0.25, 1.0)))
+        flat.update()
+        tree = rescue._tree_of(flat)
+        cf = np.array([v.co[:] for v in flat.vertices]) / scale
+        pm = rescue.extract(flat, cf[:, 2] > 0.2, grow_rings=0, name="plug_thin", inward=True, into=tree)
+        pieces.append(pm)
+        pts = [v.co.copy() for v in pm.vertices][int(pm["forge_plug_first"]):]
+        eps = 1e-5 * pm["forge_plug"][6]
+        assert pts and all(rescue._parity_inside(tree, q, eps) for q in pts), len(pts)
     finally:
         for m in pieces + [body, shell]:
             bpy.data.meshes.remove(m)
