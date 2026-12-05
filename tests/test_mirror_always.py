@@ -501,11 +501,11 @@ def test_a_lid_that_cannot_be_shaped_leaves_the_mesh_as_it_was(monkeypatch, scal
     real = rescue._shape_lid
     refuse = {"x": True, "y": True}
 
-    def shape(bm, comp, rad, free):
+    def shape(bm, comp, rad, free, near=None):
         c = np.mean([v.co[:] for f in comp for v in f.verts], axis=0)
         if refuse["x" if c[0] > c[1] else "y"]:
             return False
-        return real(bm, comp, rad, free)
+        return real(bm, comp, rad, free, near)
     monkeypatch.setattr(rescue, "_shape_lid", shape)
     for refused in ({"x": True, "y": True}, {"x": True, "y": False}):
         refuse.update(refused)

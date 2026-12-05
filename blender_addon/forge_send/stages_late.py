@@ -102,8 +102,8 @@ def _finish(result=None, error=None) -> None:
         st.error = "Result discarded: an earlier step was changed while this was running. Run it again."
     elif done:
         try:
+            st.error = ""                                 # (a done handler may say why it undid the run)
             done(st, result)
-            st.error = ""
         except Exception as exc:                          # noqa: BLE001 - shown in the panel
             st.error = f"{type(exc).__name__}: {exc}"
             traceback.print_exc()
@@ -257,6 +257,18 @@ def _best_why(r, side_why: str) -> None:
         ms["why"] = side_why[len(head):-1]
 
 
+def _timed_out(st, rep) -> bool:
+    """Step 4 reached its time limit: the run put every mesh back as it came in; here it is
+    undone as Stop undoes it, and the panel's first row names the slow part (44 at most)."""
+    t = (rep or {}).get("timed_out")
+    if not t:
+        return False
+    S.stop_cleanup("retopo")
+    st.retopo, st.retopo_rep = "todo", "{}"
+    st.error = f"{t.get('row') or 'Step 4 took too long'}. Nothing was changed: run it again."
+    return True
+
+
 def _show_side(st, side) -> None:
     """Preview the body built from one side (mirrored); '' shows the original."""
     for p in S.parts():
@@ -313,6 +325,8 @@ class FORGE_OT_step(bpy.types.Operator):
 
         def done(st, rep):
             S._mod("retopo").STATUS["text"] = ""
+            if _timed_out(st, rep):
+                return
             body = S.body_low()
             if body is not None and not hard:         # where the triangles went, by body region
                 try:
@@ -351,6 +365,8 @@ class FORGE_OT_step(bpy.types.Operator):
 
         def done(st, rep):
             S._mod("retopo").STATUS["text"] = ""
+            if _timed_out(st, rep):
+                return
             merged = json.loads(old)
             parts = merged.get("parts", {})
             for o in S.lows():

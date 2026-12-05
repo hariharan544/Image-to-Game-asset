@@ -1104,13 +1104,77 @@ def _qr_part(obj, quads: int, args: dict, timeout: float):
         STATUS["text"] = label
 
 
+STEP_LIMIT = 1800.0      # seconds Step 4 as a whole may take (args 'step_limit'): reached, it is undone.
+                         # Twice the panel's longest single remesher wait (qr_timeout 900 s): a 5-million-
+                         # triangle body remeshes in minutes, its parts join in seconds each
+AT = {"what": ""}        # what Step 4 is working on now, in plain words (the time limit's row)
+
+
+def _at(what: str) -> None:
+    AT["what"] = what
+
+
+def _part_words(k, name) -> str:
+    """A part by its name in the parts plan, in plain words ('the left extra part')."""
+    from .appendages import plain_name
+    return f"the {plain_name(name)}" if name and not str(name).startswith("part_") else f"one-sided part {k}"
+
+
+def limit_row(minutes: int, what: str) -> str:
+    """The time limit's row: the slow part named, in at most 44 characters."""
+    row = f"Over {minutes} min at {what or 'Step 4'}"
+    return row if len(row) <= 44 else f"Over {minutes} min: Step 4 too slow"
+
+
 def _run_qr(args: dict):
+    """Generator: every part through Quad Remesher. Step 4 as a whole has a time limit
+    (`step_limit` seconds, else STEP_LIMIT): reached, the running
+    work is closed (its temporaries freed, as by Stop), every mesh goes back exactly as it came
+    in, and the report says which part was too slow ('timed_out', with its row)."""
     lows, budgets = _targets(args)
     timeout = float(args.get("qr_timeout", 300))
+    limit = float(args.get("step_limit", STEP_LIMIT))
     report: dict = {}
-    for obj in lows:
-        yield from _qr_one(obj, budgets[obj.name], args, timeout, report)
-    return {"parts": report, "total_tris": sum(r["tris_after"] for r in report.values())}
+    came_in = {o.name: o.data.copy() for o in lows}          # (exactly as each mesh came in)
+    names_in = {o.name: o.data.name for o in lows}
+    props_in = {o.name: {k: (o[k].to_dict() if hasattr(o[k], "to_dict") else o[k].to_list()
+                             if hasattr(o[k], "to_list") else o[k]) for k in o.keys()} for o in lows}
+
+    def put_back(o) -> None:
+        _replace_mesh(o, came_in[o.name].copy())
+        o.data.name = names_in[o.name]
+        for k in [k for k in o.keys() if k not in props_in[o.name]]:
+            del o[k]
+        for k, v in props_in[o.name].items():
+            o[k] = v
+    t0 = time.time()
+    _at("")
+    try:
+        for obj in lows:
+            _at(f"the {_short(obj.name)} remesh" if len(lows) > 1 else "the body remesh")
+            gen = _qr_one(obj, budgets[obj.name], args, timeout, report)
+            try:
+                while True:
+                    try:
+                        wait = next(gen)
+                    except StopIteration:
+                        break
+                    if time.time() - t0 > limit:
+                        gen.close()                       # (its finally frees what it made)
+                        for o in lows:
+                            put_back(o)
+                        minutes = max(1, int(round(limit / 60)))
+                        return {"parts": {}, "total_tris": 0,
+                                "timed_out": {"minutes": minutes, "what": AT["what"],
+                                              "seconds": round(time.time() - t0, 1),
+                                              "row": limit_row(minutes, AT["what"])}}
+                    yield wait
+            finally:
+                gen.close()
+        return {"parts": report, "total_tris": sum(r["tris_after"] for r in report.values())}
+    finally:
+        for me in came_in.values():
+            bpy.data.meshes.remove(me)
 
 
 # ---- small one-sided parts with no clean cut, rebuilt after the mirror (forge_rebuild) ----
@@ -1149,9 +1213,14 @@ def _co(me):
 
 
 def _faces_tree(me, faces):
-    """A BVH tree of some faces of a mesh (faces: a bool per face)."""
+    """A BVH tree of some faces of a mesh (faces: a bool per face). All of them: built through
+    a bmesh (rescue._tree_of: no Python list per point and face)."""
     import numpy as np
     from mathutils.bvhtree import BVHTree
+    faces = np.asarray(faces, bool)
+    if len(faces) and faces.all():
+        from .rescue import _tree_of
+        return _tree_of(me)
     co = _co(me)
     ls = np.empty(len(me.polygons), np.int64)
     me.polygons.foreach_get("loop_start", ls)
@@ -1172,6 +1241,94 @@ def _region_faces(me, region):
     lv = np.empty(len(me.loops), np.int64)
     me.loops.foreach_get("vertex_index", lv)
     return np.minimum.reduceat(region[lv].astype(np.int8), ls) > 0 if len(ls) else np.zeros(0, bool)
+
+
+NEAR_MARGIN = 2 * 2.0 + 1.0  # (twice REBUILD_NEAR, + 1) the original round a part is taken this many of the
+                         # part's quad edges past it: no check looks further than twice REBUILD_NEAR
+                         # past the part, so every nearest point it asks for lies inside
+WELD_LOOPS = 1.5 * 4.0   # the weld cuts its loops within 1.5 of its reach (4 root radii, rescue._weld) of a
+                         # root: every point it asks the original about lies within this many root radii
+NEAR = "forge_near"      # a window's own record: (centre xyz, the radius within which it stands for the whole)
+
+
+def _near_window(me, centre, reach: float, close: bool = False, name: str = "forge_near"):
+    """The faces of `me` with a corner within `reach` of `centre` as a new mesh, and per vertex
+    of the new mesh the vertex of `me` it is (_submesh, index). A part's checks ask for the
+    nearest point of the original only round the part: on a multi-million-face original a
+    tree of the whole costs minutes and gigabytes per part, a window of it a fraction of a
+    second. `close`: the openings the window's cut made are filled (ray parity needs a closed
+    surface; the fill lies on the window's rim, NEAR_MARGIN past anything judged). The window
+    records where it stands for the whole (NEAR: within reach - NEAR_MARGIN / 2 of its centre
+    every point's nearest original point lies inside it)."""
+    import numpy as np
+
+    from . import rescue as R
+    co = _co(me)
+    take = np.linalg.norm(co - np.asarray(centre, np.float64), axis=1) < reach
+    ls = np.empty(len(me.polygons), np.int64)
+    me.polygons.foreach_get("loop_start", ls)
+    lv = np.empty(len(me.loops), np.int64)
+    me.loops.foreach_get("vertex_index", lv)
+    faces = np.maximum.reduceat(take[lv].astype(np.int8), ls) > 0 if len(ls) else np.zeros(0, bool)
+    sub, used = R._submesh(me, take, faces=faces, index=True)
+    sub.name = name
+    if close and len(sub.polygons):
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(sub)
+            rim = [e for e in bm.edges if e.is_boundary]
+            if rim:
+                res = bmesh.ops.holes_fill(bm, edges=rim, sides=0)
+                ng = [f for f in res.get("faces", []) if len(f.verts) > 3]
+                if ng:
+                    bmesh.ops.triangulate(bm, faces=ng)
+                bm.to_mesh(sub)          # (holes_fill adds faces only: the points stay as they were)
+                sub.update()
+        finally:
+            bm.free()
+    return sub, used
+
+
+class _Near:
+    """One part's window on the original (`full`, its `region` carried over) and on the body as
+    the remesher got it (`body`, closed): all a part's checks need, taken round the part - its
+    points, and every root out to where the weld cuts (WELD_LOOPS root radii) - NEAR_MARGIN of
+    its quad edges further. Sizes are the part's own: the same window at any
+    scale. free() removes both meshes."""
+
+    def __init__(self, full_me, body_me, region, plugs, edge: float, tag: str = ""):
+        import numpy as np
+        region = np.asarray(region, bool)
+        pts = _co(full_me)[region]
+        c = pts.mean(axis=0) if len(pts) else np.zeros(3)
+        r = float(np.linalg.norm(pts - c, axis=1).max()) if len(pts) else 0.0
+        for p in plugs or []:
+            if p:
+                r = max(r, float(np.linalg.norm(np.asarray(p[:3]) - c)) + WELD_LOOPS * _plug_radius(p))
+        self.centre, self.reach = c, r + NEAR_MARGIN * edge
+        self.full, used = _near_window(full_me, c, self.reach, name=f"forge_near_full{tag}")
+        self.region = region[used]
+        self.full[NEAR] = [*map(float, c), self.reach - 0.5 * NEAR_MARGIN * edge]
+        self.body = None
+        if body_me is not None:
+            self.body, _u = _near_window(body_me, c, self.reach, close=True, name=f"forge_near_body{tag}")
+            self.body[NEAR] = list(self.full[NEAR])
+
+    def free(self) -> None:
+        for m in (self.full, self.body):
+            if m is not None:
+                bpy.data.meshes.remove(m)
+        self.full = self.body = None
+
+
+def _within_window(full_me, pts):
+    """Per point: does `full_me` (a window, NEAR) stand for the whole original there? Every point
+    on a whole mesh."""
+    import numpy as np
+    w = full_me.get(NEAR)
+    if w is None:
+        return np.ones(len(pts), bool)
+    return np.linalg.norm(np.asarray(pts, np.float64) - np.array(w[:3]), axis=1) < float(w[3])
 
 
 def _dist(tree, pts):
@@ -1218,7 +1375,10 @@ def _taken_place(me, full_me, region, edge, pts=None, band: float | None = None)
         ko.insert(p, i)
     ko.balance()
     band = REBUILD_NEAR * edge if band is None else float(band)
+    seen = _within_window(full_me, pts)     # (a window of the original answers only round its part)
     for i, p in enumerate(pts.tolist()):
+        if not seen[i]:
+            continue
         j = ko.find(p)[1]
         if region[j] and (band <= 0 or kr.find(co_o[j])[2] > band):
             out[i] = True
@@ -1238,8 +1398,14 @@ def _mark_uncut(me, full_me, uncut: dict) -> None:
     import numpy as np
     pts = _co(me)
     mir = pts * np.array([-1.0, 1.0, 1.0])
+    edge = _median_edge(me) or 1e-3                     # (the remesher's quad size: the window's margin)
     for k, region in sorted(uncut.items()):
-        m = _taken_place(me, full_me, region, 1.0, band=0.0) | _taken_place(me, full_me, region, 1.0, pts=mir, band=0.0)
+        near = _Near(full_me, None, region, [], edge, tag=f"u{int(k)}")      # (the original round the part)
+        try:
+            m = _taken_place(me, near.full, near.region, 1.0, band=0.0) | \
+                _taken_place(me, near.full, near.region, 1.0, pts=mir, band=0.0)
+        finally:
+            near.free()
         name = f"{UNCUT}{int(k)}"
         if name in me.attributes:
             me.attributes.remove(me.attributes[name])
@@ -1540,6 +1706,7 @@ def _rebuild_one(obj, k, pme, plugs, region, quads, args, timeout, body_me, full
                 return "it could not be joined", dict(rec, tried=tried)
             how = "fused"
         rec.update(joint=how, tried=tried) if tried else rec.update(joint=how)
+        yield 0.0                                         # (Stop gets its turn between the stages)
         d1 = _defects(obj.data)
         if any(x > y for x, y in zip(d1, d0)):
             R.tidy(obj.data)                                 # (the final gate's own tidy, judged now)
@@ -1549,13 +1716,16 @@ def _rebuild_one(obj, k, pme, plugs, region, quads, args, timeout, body_me, full
             return "its join left openings", rec
         if d1[3] > d0[3]:
             return "its join left faces on faces", rec
+        yield 0.0
         fit = _part_fit(obj.data, full_me, region, body_me, e_p)
         rec["fit"] = {"p95": round(fit["p95"], 3), "max": round(fit["max"], 3)}
         if fit["p95"] > REBUILD_FIT[0] or fit["max"] > REBUILD_FIT[1]:
             return "its rebuilt shape is off the original", rec
+        yield 0.0
         bad, rec["join"] = _join_faults(obj.data, full_me, body_me, plugs, e_p)
         if bad:
             return bad, rec
+        yield 0.0
         if C.tri_count(obj) > budget * REBUILD_OVER:
             return "it would go over the triangle budget", rec
         # the points on and round the part were fitted to the original as it is
@@ -1608,29 +1778,46 @@ def _doubled(me, edge: float, pts) -> float:
     of the mesh within SHEET of `edge` along their normal, in front or behind, sharing no corner
     with them: a second sheet of skin."""
     import numpy as np
-    from mathutils.bvhtree import BVHTree
+    from mathutils import Vector
     from mathutils.kdtree import KDTree
+
+    from .rescue import _tree_of
     if not len(me.polygons) or not len(pts) or edge <= 0:
         return 0.0
-    co = _co(me)
-    polys = [tuple(p.vertices) for p in me.polygons]
-    tree = BVHTree.FromPolygons([tuple(c) for c in co.tolist()], polys)
+    pts = np.asarray(pts, np.float64)
+    reach = REBUILD_NEAR * edge
+    # (only faces whose centre lies in the points' box, grown by the reach, can be near one: the
+    # rest are never looked at - a Python loop over every face of a multi-million-face original
+    # took a quarter of an hour)
+    fc = np.empty(len(me.polygons) * 3, np.float64)
+    me.polygons.foreach_get("center", fc)
+    fc = fc.reshape(-1, 3)
+    lo, hi = pts.min(axis=0) - reach, pts.max(axis=0) + reach
+    cand = np.flatnonzero(((fc >= lo) & (fc <= hi)).all(axis=1))
+    if not len(cand):
+        return 0.0
     kd = KDTree(len(pts))
-    for i, p in enumerate(np.asarray(pts).tolist()):
+    for i, p in enumerate(pts.tolist()):
         kd.insert(p, i)
     kd.balance()
-    reach = REBUILD_NEAR * edge
+    cand = [int(f) for f in cand if kd.find(fc[f])[2] <= reach]
+    if not cand:
+        return 0.0
+    tree = _tree_of(me)                     # (built in C through a bmesh: hit indices are face indices)
+    fn = np.empty(len(me.polygons) * 3, np.float64)
+    me.polygons.foreach_get("normal", fn)
+    fn = fn.reshape(-1, 3)
+    fa = np.empty(len(me.polygons), np.float64)
+    me.polygons.foreach_get("area", fa)
+    polys = me.polygons
     out = 0.0
-    for f in me.polygons:
-        c = f.center
-        if kd.find(c)[2] > reach:
-            continue
-        n = f.normal
-        own = set(polys[f.index])
+    for f in cand:
+        c, n = Vector(fc[f]), Vector(fn[f])
+        own = set(polys[f].vertices)
         for sgn in (1.0, -1.0):
             hit = tree.ray_cast(c + n * (sgn * 1e-4 * edge), n * sgn, SHEET * edge)
-            if hit[0] is not None and hit[2] != f.index and not (own & set(polys[hit[2]])):
-                out += f.area
+            if hit[0] is not None and hit[2] != f and not (own & set(polys[hit[2]].vertices)):
+                out += float(fa[f])
                 break
     return out
 
@@ -1787,6 +1974,13 @@ def _join_part(obj, k, pme, plugs, region, quads, args, timeout, body_me, full_m
     rec = {"part": int(k), "tried": []}
     edge = _local_edge(obj.data, plugs[0]) or _median_edge(obj.data) or 1e-3
     e_p = _piece_edge(edge, plugs[0])
+    # every check below asks the original, and the body as the remesher got it, only round this
+    # part: a window of each (_Near), never the whole multi-million-face meshes
+    STATUS["text"] = f"{_short(obj.name)}: one-sided part {k}: the original round it"
+    yield 0.0
+    near = _Near(full_me, body_me, region, plugs, e_p, tag=str(k))
+    full_me, body_me, region = near.full, near.body, near.region
+    trees = {}                                        # (the capped body's tree: this part's window)
     src = keep_tmp(pme.copy())                        # (the part as the original has it, with its plugs)
     piece = bpy.data.objects.new(f"{obj.name}_rebuild{k}", pme)
     piece.matrix_world = obj.matrix_world.copy()
@@ -1821,6 +2015,7 @@ def _join_part(obj, k, pme, plugs, region, quads, args, timeout, body_me, full_m
             rec["rung"], rec["joint"] = "laid", "with the body"
             fitted_near()
             return rec
+        yield 0.0                                         # (Stop gets its turn between the stages)
         if twin:
             _clear_place(obj, full_me, region, e_p, rec, band=0.0)
         elif uncut:
@@ -1831,9 +2026,11 @@ def _join_part(obj, k, pme, plugs, region, quads, args, timeout, body_me, full_m
                 return rec
         else:
             _clear_place(obj, full_me, region, e_p, rec)
+        yield 0.0
         d0 = _defects(obj.data)
         pts = _co(full_me)[np.asarray(region, bool)]
         sheet0 = _doubled(obj.data, e_p, pts)
+        yield 0.0
         if D.read_fit_src(obj.data) is None:
             D.write_fit_src(obj.data, D.FIT_MIRRORED)
         STATUS["text"] = f"{_short(obj.name)}: one-sided part {k} on its own"
@@ -1852,8 +2049,10 @@ def _join_part(obj, k, pme, plugs, region, quads, args, timeout, body_me, full_m
             keep = keep_tmp(obj.data.copy())
             how, tried = _weld_roots(obj, piece, src, plugs, body_me, full_me, trees, e_p)
             rec["tried"] += tried
+            yield 0.0
             if how:
                 why = _part_checks(obj, d0, full_me, region, body_me, e_p, plugs, budget, rec, True)
+                yield 0.0
                 if why:
                     _replace_mesh(obj, keep.copy())
                     rec["tried"].append(f"{how}: {why}")
@@ -1866,7 +2065,9 @@ def _join_part(obj, k, pme, plugs, region, quads, args, timeout, body_me, full_m
             keep = keep_tmp(obj.data.copy())
             sunk, shows = R.sunk_root(obj, piece, plugs[0]) if plugs[0] is not None else (0.0, 1.0)
             own_piece(keep_tmp(piece.data.copy()))
+            yield 0.0
             why = _part_checks(obj, d0, full_me, region, body_me, e_p, plugs, budget, rec, False, sheet0)
+            yield 0.0
             if why:
                 _replace_mesh(obj, keep.copy())
                 rec["tried"].append(f"own piece: {why}")
@@ -1901,14 +2102,17 @@ def _join_part(obj, k, pme, plugs, region, quads, args, timeout, body_me, full_m
         rec["rung"], rec["joint"] = "original", "own piece"
         keep = keep_tmp(obj.data.copy())
         own_piece(keep_tmp(red.copy()))
+        yield 0.0
         why = _part_checks(obj, d0, full_me, region, body_me, e_p, plugs, budget, rec, False, sheet0, shape=False)
         if not why:
             return rec
+        yield 0.0
         rec["tried"].append(f"original kept: {why}")
         _replace_mesh(obj, keep.copy())
         if _clear_place(obj, full_me, region, e_p, rec, band=0.0):
             d0, sheet0 = _defects(obj.data), _doubled(obj.data, e_p, pts)
         own_piece(keep_tmp(red.copy()))
+        yield 0.0
         why = _part_checks(obj, d0, full_me, region, body_me, e_p, plugs, budget, rec, False, sheet0, shape=False)
         if why:
             rec["unchecked"] = why                          # (kept all the same: never lost)
@@ -1920,6 +2124,7 @@ def _join_part(obj, k, pme, plugs, region, quads, args, timeout, body_me, full_m
             m = bpy.data.meshes.get(n)
             if m is not None and m.users == 0:
                 bpy.data.meshes.remove(m)
+        near.free()
 
 
 def _rebuild_lost(obj, rb_ids, full_me, args, timeout, budget, keep_tmp):
@@ -1948,13 +2153,18 @@ def _rebuild_lost(obj, rb_ids, full_me, args, timeout, budget, keep_tmp):
             out.append({"part": k, "kept": False, "why": "its size near the body could not be read"})
             continue
         e_p = _piece_edge(edge, plugs[0])
-        was = _part_fit(obj.data, full_me, region, None, e_p)
-        if was["p95"] <= REBUILD_FIT[0]:
-            continue                                        # the result has it: nothing to do
-        keep = keep_tmp(obj.data.copy())
-        quads = _quads_for(R.area(pme), e_p)
-        why, rec = yield from _rebuild_one(obj, k, pme, plugs, region, quads, args, timeout, None, full_me,
-                                           budget, keep_tmp, {}, weld_ok=False)
+        yield 0.0
+        near = _Near(full_me, None, region, plugs, e_p, tag=str(k))     # (the original round the part)
+        try:
+            was = _part_fit(obj.data, near.full, near.region, None, e_p)
+            if was["p95"] <= REBUILD_FIT[0]:
+                continue                                    # the result has it: nothing to do
+            keep = keep_tmp(obj.data.copy())
+            quads = _quads_for(R.area(pme), e_p)
+            why, rec = yield from _rebuild_one(obj, k, pme, plugs, near.region, quads, args, timeout, None,
+                                               near.full, budget, keep_tmp, {}, weld_ok=False)
+        finally:
+            near.free()
         if not why and rec.get("fit", {}).get("p95", math.inf) >= was["p95"]:
             why = "its rebuilt shape is no closer to the original"
         rec.update(was={"p95": round(was["p95"], 3), "max": round(was["max"], 3)}, kept=not why)
@@ -2346,6 +2556,7 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict):
         if ok and args.get("conform", True):
             # fit to the original: after a symmetric remesh this restores one-sided details
             STATUS["text"] = f"{_short(obj.name)}: fitting to the original, carving face creases"
+            _at("the fit to the original")
             yield 0.05
             _fit()
         shape = None
@@ -2490,6 +2701,7 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict):
                 for col in obj.users_collection:
                     col.objects.link(piece)
                 piece["forge_symmetry_x"] = False
+                _at(_part_words(k, part_names.get(str(k), "")))
                 STATUS["text"] = f"{_short(obj.name)}: thin part {k} on its own (tail...)"
                 okp = yield from _qr_part(piece, quads, args, timeout)
                 if okp:
@@ -2541,6 +2753,7 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict):
             trees: dict = {}
             names_rb = {k: n for k, _r, n in rebuild}
             for (k, pme, plugs, region), q in zip(rb_pieces, rb_settle()):
+                _at(_part_words(k if k < RB_CUT else k % RB_CUT, names_rb.get(k, "")))
                 rec = yield from _join_part(obj, k, pme, plugs, region, q, args, timeout, backup, full_backup,
                                             budget, keep_tmp, trees, uncut=k in uncut, twin=k >= RB_TWIN)
                 rec["name"] = names_rb.get(k, "")
@@ -2553,6 +2766,7 @@ def _qr_one_try(obj, budget: int, args: dict, timeout: float, report: dict):
             # thin-part rescue put the one-sided details back. A planned part still lost (a
             # share of it missing, _rebuild_lost) is rebuilt the same way; kept only when every
             # check passes and the part comes out closer to the original, else the mesh stays
+            _at("a part the remesh lost")
             rb_auto = yield from _rebuild_lost(obj, rb_ids, full_backup or backup, args, timeout, budget,
                                                keep_tmp)
             for j in rb_auto:

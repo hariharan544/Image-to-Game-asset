@@ -412,11 +412,13 @@ def _plug(bm, open_edges, depth: float = 1.0, width: float = 1.0, level: float |
     return (root, out, radius)
 
 
-def _submesh(me, keep: np.ndarray, faces: np.ndarray | None = None, on_rest: bool = False):
+def _submesh(me, keep: np.ndarray, faces: np.ndarray | None = None, on_rest: bool = False,
+             index: bool = False):
     """A new mesh of the faces whose vertices are all in `keep`, or of exactly the faces
     marked in `faces` when given (no loose vertices, no wire edges: only what faces use).
     on_rest: also return, per vertex of the new mesh, whether a face left out uses it too
-    (the vertices on the cut)."""
+    (the vertices on the cut). index: return instead, per vertex of the new mesh, the vertex of
+    `me` it is (ascending: the new mesh keeps `me`'s order)."""
     nl = len(me.loops)
     ls = np.empty(len(me.polygons), np.int32)
     me.polygons.foreach_get("loop_start", ls)
@@ -448,6 +450,8 @@ def _submesh(me, keep: np.ndarray, faces: np.ndarray | None = None, on_rest: boo
     out.polygons.foreach_set("loop_start", starts)
     out.update(calc_edges=True)
     out.validate(clean_customdata=False)
+    if index:
+        return out, used
     if on_rest:
         rest = np.zeros(len(me.vertices), bool)
         rest[lv[~np.repeat(allin, lt)]] = True
@@ -1078,6 +1082,7 @@ def _drop_cut_scraps(bm, tag, _unused=None, max_share: float = 0.05) -> int:
     part (the inner end of a part that was a separate shell overlapping the body): delete it.
     A shell outside (a horn base standing on the head), shells away from the cut, and big
     ones are never touched."""
+    from collections import deque
     total = len(bm.faces)
     seen: set = set()
     dropped = 0
@@ -1085,14 +1090,19 @@ def _drop_cut_scraps(bm, tag, _unused=None, max_share: float = 0.05) -> int:
     for e in [e for e in bm.edges if e.is_boundary and (e.verts[0][tag] or e.verts[1][tag])]:
         if not e.is_valid or not e.link_faces or e.link_faces[0] in seen:
             continue
-        shell, stack = set(), [e.link_faces[0]]
-        while stack and len(shell) <= cap:            # (big shells are never scraps: stop early)
-            f = stack.pop()
-            if f in shell:
-                continue
-            shell.add(f)
+        # (breadth first: a big shell, stopped at the cap, has taken in the faces round this
+        # opening, so the opening's other edges are seen and not flooded again - depth first it
+        # wandered off and every edge of a cut flooded a twentieth of a multi-million-face body
+        # again. A small shell is flooded whole either way: the same shells are judged)
+        f0 = e.link_faces[0]
+        shell, queue = {f0}, deque([f0])
+        while queue and len(shell) <= cap:            # (big shells are never scraps: stop early)
+            f = queue.popleft()
             for ed in f.edges:
-                stack.extend(g for g in ed.link_faces if g not in shell)
+                for g in ed.link_faces:
+                    if g not in shell:
+                        shell.add(g)
+                        queue.append(g)
         seen |= shell
         if len(shell) > cap:
             continue
@@ -2153,13 +2163,81 @@ def _edge_dots(edges) -> dict:
     return {e: e.link_faces[0].normal.dot(e.link_faces[1].normal) for e in edges if len(e.link_faces) == 2}
 
 
-def _shape_lid(bm, comp: list, rad: float, free: int) -> bool:
+LSQ_TOL = 1e-10           # a sparse least-squares solve stops when its normal residual is this share of where it began
+
+
+def _sparse_lstsq(ri, ci, va, n_rows: int, n_cols: int, b, x0):
+    """The least-squares solution of A x = b, A sparse (row ri, column ci, value va; b and x
+    one column per coordinate), by conjugate gradients on the normal equations (CGLS) from x0
+    (where the points are now). A dense solve of a lid's thin plate on a fine body (thousands
+    of points) took minutes and gigabytes; this takes a few entries per row. Where the system
+    has one answer it is the dense solver's; where it has many, the one nearest x0."""
+    def mul(x):
+        return np.stack([np.bincount(ri, va * x[ci, k], minlength=n_rows) for k in range(x.shape[1])], 1)
+
+    def mul_t(y):
+        return np.stack([np.bincount(ci, va * y[ri, k], minlength=n_cols) for k in range(y.shape[1])], 1)
+    x = np.array(x0, np.float64, copy=True)
+    r = b - mul(x)
+    s = mul_t(r)
+    p = s.copy()
+    gamma = (s * s).sum(axis=0)
+    stop = LSQ_TOL * np.sqrt(np.maximum(gamma, 1e-300))
+    for _ in range(max(10 * n_cols, 100)):
+        if (np.sqrt(gamma) <= stop).all():
+            break
+        q = mul(p)
+        qq = (q * q).sum(axis=0)
+        alpha = np.where(qq > 0, gamma / np.maximum(qq, 1e-300), 0.0)
+        x += alpha * p
+        r -= alpha * q
+        s = mul_t(r)
+        g2 = (s * s).sum(axis=0)
+        beta = np.where(gamma > 0, g2 / np.maximum(gamma, 1e-300), 0.0)
+        p = s + beta * p
+        gamma = g2
+    return x
+
+
+def _faces_near(bm, near: dict, centre, reach: float) -> list:
+    """The faces of `bm` that can come within `reach` of `centre`: those with a corner within
+    reach + the widest face's own size (near['co']: every point of bm, kept up to date by the
+    caller; near['size']: the widest face) - a face reaching that far in has a corner that near.
+    A crossing test needs no face further off: on a multi-million-face body a tree of the
+    whole costs minutes per lid, of these a fraction of a second."""
+    close = np.flatnonzero(np.linalg.norm(near["co"] - np.asarray(centre, np.float64), axis=1)
+                           < reach + near["size"])
+    return list({g for i in close.tolist() for g in bm.verts[i].link_faces})
+
+
+def _near_of(me, bm) -> dict:
+    """What _faces_near needs, for a bmesh made from `me` (its points first, in `me`'s order,
+    then those it added): every point, and the widest face (its longest edge times half its
+    corners: no two corners of a face lie further apart)."""
+    co = np.empty(len(me.vertices) * 3, np.float64)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    bm.verts.ensure_lookup_table()
+    extra = [v.co[:] for v in bm.verts[len(co):]]
+    if extra:
+        co = np.vstack([co, np.array(extra, np.float64)])
+    ev = np.empty(len(me.edges) * 2, np.int64)
+    me.edges.foreach_get("vertices", ev)
+    ev = ev.reshape(-1, 2)
+    longest = float(np.linalg.norm(co[ev[:, 0]] - co[ev[:, 1]], axis=1).max()) if len(ev) else 0.0
+    lt = np.empty(len(me.polygons), np.int64)
+    me.polygons.foreach_get("loop_total", lt)
+    return {"co": co, "size": longest * max(1.0, float(lt.max()) / 2.0 if len(lt) else 1.0)}
+
+
+def _shape_lid(bm, comp: list, rad: float, free: int, near: dict | None = None) -> bool:
     """One lid (its faces `comp`, refined) shaped as a thin plate (patch_lids): its inner points
     - and `free` rings of the body's points round it - put where the surface bends least (the
     uniform Laplacian over them and the next ring least, the two rings after held). Checked:
     no point further than PATCH_RISE ring radii from where it was, no fold the shaping made (two
     faces next to each other facing apart that did not before), no moved face crossing another
-    face. On refusal every point is back where it was. True when kept."""
+    face (`near`, _near_of: only the faces that can reach the moved ones are looked at; kept up
+    to date here). On refusal every point is back where it was. True when kept."""
     from mathutils.bvhtree import BVHTree
     cs = set(comp)
     verts = _in_order(bm, {v for f in comp for v in f.verts})
@@ -2177,17 +2255,24 @@ def _shape_lid(bm, comp: list, rad: float, free: int) -> bool:
     cols = rows + rings[free + 2]
     pos = {v: i for i, v in enumerate(cols)}
     nU = len(U)
-    A = np.zeros((len(rows), len(cols)))
+    ri, ci, va = [], [], []                                # (the Laplacian: a few entries per row)
     for r, v in enumerate(rows):
         nb = [w for w in (e.other_vert(v) for e in v.link_edges) if w in pos]
         if not nb:
             continue
-        A[r, r] = -1.0
+        ri.append(r)
+        ci.append(r)
+        va.append(-1.0)
         for w in nb:
-            A[r, pos[w]] += 1.0 / len(nb)
+            ri.append(r)
+            ci.append(pos[w])
+            va.append(1.0 / len(nb))
+    ri, ci, va = np.array(ri, np.int64), np.array(ci, np.int64), np.array(va, np.float64)
     X = np.array([v.co[:] for v in cols], np.float64)
     was = X[:nU].copy()
-    sol, *_ = np.linalg.lstsq(A[:, :nU], -A[:, nU:] @ X[nU:], rcond=None)
+    held = ci >= nU
+    rhs = -np.stack([np.bincount(ri[held], va[held] * X[ci[held], k], minlength=len(rows)) for k in range(3)], 1)
+    sol = _sparse_lstsq(ri[~held], ci[~held], va[~held], len(rows), nU, rhs, was)
     if not (np.isfinite(sol).all() and float(np.linalg.norm(sol - was, axis=1).max()) <= PATCH_RISE * rad):
         return False
     faces = list({g for v in U for g in v.link_faces})
@@ -2199,16 +2284,32 @@ def _shape_lid(bm, comp: list, rad: float, free: int) -> bool:
         f.normal_update()
     ok = not any(d < 0.0 and before.get(e, 1.0) >= 0.0 for e, d in _edge_dots(edges).items())
     if ok:
-        pts = [v.co.copy() for v in bm.verts]
-        ptree = BVHTree.FromPolygons(pts, [tuple(v.index for v in f.verts) for f in faces])
-        tree_all = BVHTree.FromBMesh(bm)
+        if near is None:
+            others = list(bm.faces)
+        else:
+            near["co"][[v.index for v in U]] = sol
+            fc = np.array([v.co[:] for f in faces for v in f.verts], np.float64)
+            c = fc.mean(axis=0)
+            others = _faces_near(bm, near, c, float(np.linalg.norm(fc - c, axis=1).max()))
+        idx = {}                                            # (a point of bm -> its place in the trees)
+        for f in faces + others:
+            for v in f.verts:
+                idx.setdefault(v.index, len(idx))
+        pts = [None] * len(idx)
+        for f in faces + others:
+            for v in f.verts:
+                pts[idx[v.index]] = v.co.copy()
+        ptree = BVHTree.FromPolygons(pts, [tuple(idx[v.index] for v in f.verts) for f in faces])
+        tree_all = BVHTree.FromPolygons(pts, [tuple(idx[v.index] for v in f.verts) for f in others])
         own = [set(v.index for v in f.verts) for f in faces]
-        ok = not any(not own[i] & set(v.index for v in bm.faces[j].verts) for i, j in ptree.overlap(tree_all))
+        ok = not any(not own[i] & set(v.index for v in others[j].verts) for i, j in ptree.overlap(tree_all))
     if not ok:
         for v, q in zip(U, was):
             v.co = q
         for f in faces:
             f.normal_update()
+        if near is not None:
+            near["co"][[v.index for v in U]] = was
     return ok
 
 
@@ -2297,9 +2398,10 @@ def _patch_pass(me, keep_side: str | None, only: set | None):
         bm.faces.index_update()
         bm.faces.ensure_lookup_table()
         bm.normal_update()
+        near = _near_of(me, bm) if todo else None       # (each lid's check looks only round it)
         for ci, rad, _cuts in todo:
             comp = [f for f in bm.faces if f[lay] == ci]
-            if not any(_shape_lid(bm, comp, rad, free) for free in range(PATCH_FREE + 1)):
+            if not any(_shape_lid(bm, comp, rad, free, near) for free in range(PATCH_FREE + 1)):
                 continue
             B = [v for f in comp for v in f.verts if v[tag] > 0]
             k = next((v[tag] for v in B), 1)
